@@ -1,0 +1,227 @@
+# Design notes
+
+The working record: what's settled and why, how it's built, and what's still open.
+The visual brief is [BRIEF.md](BRIEF.md).
+
+## What changed
+
+The first design posted system banners and nothing else. On that design macOS
+drew everything, so the only things left to design were the icon and the text.
+Peal now draws its own surface around the notch for whatever is live, and keeps
+system banners for arrivals and history. That reverses several earlier decisions:
+
+| Was | Now | Why |
+|---|---|---|
+| Swift, no dependencies | Rust, Apple bindings plus `serde` | A fast, small hook client and testable state code; AppKit is reached through `objc2` |
+| No daemon protocol | Unix socket, CLI to agent | Only the agent can draw the notch, and approvals need a reply |
+| Playback buttons cut | Buttons in the open notch | Banners were the wrong place for them; an open player is the right one |
+| No UI at all | The notch, plus settings inside it | Still no window, no menu bar item, no dock icon |
+
+## Settled
+
+**Rust, with AppKit and Core Animation, not SwiftUI.** SwiftUI can only be called
+from Swift. The UI is small (five notch states, two panels), so drawing it by hand
+costs less than a second toolchain and a Swift bridge would. `objc2` covers
+AppKit, Foundation, QuartzCore, UserNotifications and ServiceManagement.
+
+**Two binaries in one bundle.** `peal-agent` links AppKit. `peal`, the CLI, uses
+only the standard library and `serde_json`, so a hook spends a few milliseconds in
+it, not the time it takes to load AppKit. The CLI never posts anything itself, so
+bundle identity no longer matters for it.
+
+**Event-driven throughout.** Spotify posts `com.spotify.client.PlaybackStateChanged`
+on every change, and hooks push every Claude Code event. Peal never polls.
+
+**Album art costs one AppleScript call per track.** The Spotify event carries
+`Has Artwork` but no URL. Peal asks for `artwork url of current track` through
+`NSAppleScript` (in-process, not by spawning `osascript`) and caches the result by
+track ID.
+
+**One bundle.** The small banner icon is fixed per bundle, but album art and the
+Claude glyph tell the two apart far better than two small icons would. A second
+bundle would mean a second permission prompt. Each source gets its own
+`threadIdentifier` (`spotify`, `claude-<session>`) so Notification Center stacks
+them separately.
+
+**Ad-hoc signing.** Personal and reinstallable, no paid Apple account. Developer ID
+signing and notarization become necessary only if Peal ships as a binary.
+
+**Settings are one JSON file.** `~/.config/peal/config.json`. Foundation and
+`serde` both read JSON, so there's no TOML parser to add. The panel behind the
+gear and the file are two views of the same data.
+
+## Architecture
+
+```
+ Claude Code hook ─┐
+ any script ───────┤  stdin JSON / flags
+                   ▼
+           ┌──────────────┐   newline-delimited JSON    ┌──────────────────────────────┐
+           │  peal (CLI)  │ ──────────────────────────▶ │  peal-agent                  │
+           │  std + serde │ ◀────────────────────────── │                              │
+           └──────────────┘   reply (approvals only)    │  socket thread(s)            │
+                                                        │        │ main queue          │
+ Spotify ── PlaybackStateChanged (distributed) ───────▶ │        ▼                     │
+                                                        │  Store (pure Rust)           │
+                                                        │   sessions, track, pending   │
+                                                        │        │ NotchModel          │
+                                                        │        ▼                     │
+                                                        │  NotchController (AppKit/CA) │
+                                                        │  Banners (UserNotifications) │
+                                                        └──────────────────────────────┘
+```
+
+### Crates
+
+A Cargo workspace, split so the CLI links nothing from AppKit:
+
+- `crates/proto`: the message types shared by both sides, as `serde` structs with
+  a version field. No other dependencies.
+- `crates/cli`: the `peal` binary. Parses `notify`, `hook` and `install-hooks`,
+  talks to the socket, and starts the agent if it isn't running.
+- `crates/agent`: the `peal-agent` binary. Everything else.
+
+### Inside the agent
+
+- **Main thread:** the AppKit run loop. Every UI change happens here.
+- **Socket:** `std::os::unix::net::UnixListener` at
+  `~/Library/Application Support/Peal/peal.sock`, mode `0600`, inside a `0700`
+  directory, which is what keeps other users out. A second agent sees the
+  socket answering and exits. One short-lived thread per connection reads a single line
+  and hands it to the main queue. An approval keeps its connection open, and its
+  thread waits on a channel for the decision.
+- **Store:** plain Rust with no AppKit types. It holds the Claude sessions (keyed
+  by `session_id`, with project, title, state, pending approval and last event
+  time), the current track, and the queue of pending arrivals. Each event goes
+  through a reducer that returns a new `NotchModel`: what the left wing, right
+  wing, arrival and open panel show. All the behaviour lives here, and it's tested
+  without a display.
+- **NotchController:** renders a `NotchModel`. It keeps one panel per screen: the
+  notch on the built-in display, and on other displays a pill or nothing,
+  depending on the config. The panel is borderless and non-activating, joins all
+  Spaces, is allowed over full-screen apps, and sits above the menu bar. The shape
+  is a `CAShapeLayer` path, and state changes animate it with `CASpringAnimation`.
+  The window is resized to fit each state, so clicks outside the shape reach
+  whatever is underneath. Text uses `NSTextField` with the system font, icons are
+  SF Symbols, and the controls are real `NSButton`, `NSSwitch` and
+  `NSSegmentedControl` in the dark appearance.
+- **Geometry:** the notch height comes from `NSScreen.safeAreaInsets.top`, and its
+  width is the screen width minus `auxiliaryTopLeftArea` and
+  `auxiliaryTopRightArea`. The panel recomputes on
+  `NSApplicationDidChangeScreenParametersNotification`.
+- **Input:** tracking areas handle hover. A Carbon `RegisterEventHotKey` handles the
+  global shortcut and needs no permission. The panel can become key without
+  activating Peal, so arrow keys and Return work while your app stays in front.
+- **Spotify:** an `NSDistributedNotificationCenter` observer on the main queue. Art
+  is fetched with `NSURLSession`, off the main thread. The progress bar is one
+  `CABasicAnimation` per track, from the current position to the end over the
+  remaining time. That makes no per-second updates.
+- **Banners:** `UNUserNotificationCenter`, with the attachment image written to
+  `~/Library/Caches/Peal/` first, because attachments must be file URLs.
+- **Login item:** `SMAppService.mainApp.register()`.
+- **Config:** read at launch. A dispatch source watches the file for changes, and
+  the store re-reads it when they land.
+
+### Claude Code hooks
+
+`peal hook` handles every event and reads `hook_event_name` from stdin:
+
+| Event | What Peal does |
+|---|---|
+| `SessionStart` | Adds the session; project = basename of `cwd` |
+| `UserPromptSubmit` | Marks it working; clears a stale "waiting" |
+| `PreToolUse` | Marks it working, with the tool name |
+| `PermissionRequest` | Marks it waiting. When approving from the notch is on, holds the hook until Allow, Deny or a timeout. On a timeout it exits without a decision, so Claude Code shows its own prompt |
+| `PostToolUse` | Clears waiting if it was answered elsewhere |
+| `Notification` | Question or idle prompt: marks it waiting |
+| `Stop` | Marks it finished; it clears itself after 10 minutes |
+| `SessionEnd` | Removes the session |
+
+`peal install-hooks` merges these into `~/.claude/settings.json`. It keeps a
+backup and prints the diff.
+
+If the agent isn't running, the CLI starts it (`open -gj` on the bundle) and
+retries for up to a second. If that fails, it exits 0 with no output, so Claude
+Code falls back to its own behaviour. The CLI never blocks a session for longer
+than the approval timeout.
+
+### Build
+
+`build.sh` runs `cargo build --release`, then assembles `build/Peal.app` by hand:
+`Resources/Info.plist` (`LSUIElement`, `NSAppleEventsUsageDescription`), both
+binaries in `Contents/MacOS`, and `AppIcon.icns` generated from `Design/icon.png`
+with `iconutil` once that file exists. It ad-hoc signs the CLI first and the
+bundle second. `./build.sh install` also copies the app to `~/Applications` and
+symlinks `peal` into `~/.local/bin`. CI runs fmt, clippy, the tests and the
+bundle build on every push.
+
+Measured on the first build (a skeleton that only receives messages): the CLI is
+about 380 KB and links no frameworks; a notify round trip takes about 4 ms; the
+idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
+
+### Performance budget
+
+| | Target | How it's checked |
+|---|---|---|
+| Idle CPU | 0%, no idle wake-ups | Activity Monitor, Energy tab |
+| Memory | under 30 MB resident | Activity Monitor |
+| Hook round trip | under 10 ms (not counting approvals) | `time peal hook < sample.json` |
+| Animation | no main-thread work per frame | Core Animation in Instruments |
+
+## Open
+
+**An approval held in the notch may hide the editor's prompt.** While a
+`PermissionRequest` hook is held, Claude Code probably doesn't show its own
+prompt, so you can't answer from VS Code until the timeout. If that's how it
+behaves, the timeout length is the whole tradeoff. **Verify this first: it
+decides whether approving from the notch is worth having.**
+
+**Session titles.** The hook JSON carries `cwd` and `transcript_path`, but probably
+no title. The candidates are the first user prompt from the transcript (one read
+per session), or project name only.
+
+**Two alerts for one event.** An arrival in the notch plus a system banner is the
+same news twice. Check whether a notification can go into Notification Center
+without a banner. If it can't, choose: notch-only on the notched display and
+banners everywhere else.
+
+**Follow Focus.** Banners follow Focus by themselves. For the notch's own
+arrivals, `INFocusStatusCenter` may need an entitlement that ad-hoc signing can't
+grant.
+
+**Hide while sharing the screen.** There is no API that says "the screen is being
+shared", and recent macOS doesn't reliably respect `sharingType = .none`.
+
+**"No banner if that window is in front."** The front app's bundle ID is free.
+Matching the actual window needs window titles, which need Screen Recording
+permission. Start with the coarse check.
+
+**Level meter.** Reading Spotify's actual audio needs a Core Audio tap and a
+permission. Until then the bars are decorative and move only while music plays.
+
+**Covered menu bar items.** The wings cover roughly 70 pt beside the notch, which
+can hide the end of a long app menu or the first status items.
+
+**Glass on the pill.** macOS 26's glass view may not be in the `objc2` bindings
+yet. If it isn't, use a few `msg_send!` calls, falling back to
+`NSVisualEffectView`.
+
+## Risks
+
+**Ad-hoc signatures change on every rebuild.** TCC keys on bundle ID and signature,
+so rebuilding can re-prompt for Notification and Automation permission. This is
+development friction only.
+
+**Spotify's event is undocumented.** It has been stable for years and is widely
+relied on, but it isn't an API. The fallback is polling.
+
+**The notch is private real estate.** Nothing stops another notch app, or a future
+macOS feature, from drawing in the same place. Peal should step aside cleanly:
+it draws nothing when idle.
+
+## Deliberately not doing
+
+A preferences window, a menu bar item, a dock icon, Peal's own notification
+history (Notification Center has it), the Spotify Web API, playlist or queue
+browsing, players other than Spotify, and controlling Claude Code beyond
+approvals.

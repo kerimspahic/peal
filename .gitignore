@@ -1,0 +1,12 @@
+.DS_Store
+
+# build output — the bundle is assembled, never committed
+build/
+*.app/
+*.iconset/
+
+# generated from Design/icon.png by build.sh
+Resources/AppIcon.icns
+
+# cargo
+target/

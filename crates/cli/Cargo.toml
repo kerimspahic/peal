@@ -1,0 +1,14 @@
+[package]
+name = "peal-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "peal"
+path = "src/main.rs"
+
+[dependencies]
+peal-proto.workspace = true
+serde_json = "1.0.154"

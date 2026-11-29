@@ -1,0 +1,85 @@
+//! Messages from the `peal` CLI to `peal-agent`: one JSON [`Envelope`] per line
+//! over the Unix socket at [`socket_path`].
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Must match `CFBundleIdentifier` in `Resources/Info.plist`.
+pub const BUNDLE_ID: &str = "io.github.kerimspahic.peal";
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub v: u32,
+    #[serde(flatten)]
+    pub message: Message,
+}
+
+impl Envelope {
+    pub fn new(message: Message) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            message,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Message {
+    Notify(Notify),
+    /// A Claude Code hook's stdin, passed through untouched so the CLI never
+    /// needs updating when Claude Code adds fields.
+    Hook {
+        payload: serde_json::Value,
+    },
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Notify {
+    pub source: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+}
+
+pub fn socket_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/Peal/peal.sock"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notify_round_trips_as_one_flat_object() {
+        let envelope = Envelope::new(Message::Notify(Notify {
+            source: "backup".into(),
+            title: "Backup finished".into(),
+            subtitle: None,
+            body: Some("nightly-backup.sh".into()),
+        }));
+        let json = serde_json::to_string(&envelope).unwrap();
+        assert_eq!(
+            json,
+            r#"{"v":1,"kind":"notify","source":"backup","title":"Backup finished","body":"nightly-backup.sh"}"#
+        );
+        assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), envelope);
+    }
+
+    #[test]
+    fn hook_payload_is_kept_verbatim() {
+        let json = r#"{"v":1,"kind":"hook","payload":{"hook_event_name":"Stop","session_id":"abc","extra":[1,2]}}"#;
+        let envelope: Envelope = serde_json::from_str(json).unwrap();
+        let Message::Hook { payload } = envelope.message else {
+            panic!("expected a hook message");
+        };
+        assert_eq!(payload["hook_event_name"], "Stop");
+        assert_eq!(payload["extra"][1], 2);
+    }
+}
