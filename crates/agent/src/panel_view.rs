@@ -28,6 +28,8 @@ pub enum Tone {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
+    /// The session's ID, so a row that's new since the last build can slide in.
+    pub id: String,
     pub title: String,
     pub status: String,
     pub tone: Tone,
@@ -35,6 +37,9 @@ pub struct RowView {
     pub detail: Option<String>,
     pub open_label: Option<&'static str>,
     pub approval: Option<ApprovalView>,
+    /// The request Allow and Deny answer, so a click or Return lands on the
+    /// one that was on screen.
+    pub request: Option<u64>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -70,13 +75,16 @@ pub struct PanelView {
     pub selected: Option<usize>,
 }
 
-pub fn view(model: &PanelModel, tab: Tab, selected: Option<usize>) -> PanelView {
+/// The keyboard follows a session, not a row: rows reorder and leave as
+/// requests are answered elsewhere, and Return must never land on a
+/// request you didn't pick.
+pub fn view(model: &PanelModel, tab: Tab, selected: Option<&str>) -> PanelView {
     let rows: Vec<RowView> = model.sessions.iter().take(MAX_ROWS).map(row).collect();
     PanelView {
         tab,
         selected: selected
-            .filter(|_| tab == Tab::Claude && !rows.is_empty())
-            .map(|i| i.min(rows.len() - 1)),
+            .filter(|_| tab == Tab::Claude)
+            .and_then(|id| rows.iter().position(|row| row.id == id)),
         rows,
         more: model.sessions.len().saturating_sub(MAX_ROWS),
         music: model.music.as_ref().map(music),
@@ -85,32 +93,32 @@ pub fn view(model: &PanelModel, tab: Tab, selected: Option<usize>) -> PanelView 
 
 /// Where the keyboard lands: the oldest request the notch can answer, which
 /// sorts first, or else the top row.
-pub fn first_selection(model: &PanelModel) -> usize {
-    model
-        .sessions
+pub fn first_selection(model: &PanelModel) -> Option<String> {
+    let shown = &model.sessions[..model.sessions.len().min(MAX_ROWS)];
+    shown
         .iter()
-        .take(MAX_ROWS)
-        .position(|s| s.approval.is_some())
-        .unwrap_or(0)
+        .find(|s| s.approval.is_some())
+        .or(shown.first())
+        .map(|s| s.id.clone())
 }
 
-/// One row up or down, staying on the rows shown even if some have gone
-/// since the keyboard last moved.
-pub fn step(model: &PanelModel, selected: usize, up: bool) -> usize {
-    let last = model.sessions.len().min(MAX_ROWS).saturating_sub(1);
-    let selected = selected.min(last);
-    if up {
-        selected.saturating_sub(1)
+/// One row up or down from the selected session. If it has gone, the
+/// keyboard starts again where it would on opening.
+pub fn step(model: &PanelModel, selected: &str, up: bool) -> Option<String> {
+    let shown = &model.sessions[..model.sessions.len().min(MAX_ROWS)];
+    let Some(at) = shown.iter().position(|s| s.id == selected) else {
+        return first_selection(model);
+    };
+    let next = if up {
+        at.saturating_sub(1)
     } else {
-        (selected + 1).min(last)
-    }
+        (at + 1).min(shown.len() - 1)
+    };
+    Some(shown[next].id.clone())
 }
 
 fn row(session: &SessionRow) -> RowView {
-    let title = match &session.title {
-        Some(title) => format!("{} · {}", session.project, title),
-        None => session.project.clone(),
-    };
+    let title = crate::store::session_name(&session.folder, session.title.as_deref(), &session.id);
     let age = age(session.age);
     let (status, tone, detail) = match session.state {
         SessionState::Waiting => (
@@ -120,7 +128,9 @@ fn row(session: &SessionRow) -> RowView {
         ),
         SessionState::Working => (
             match &session.detail {
-                Some(detail) => format!("Working · {detail} · {age}"),
+                // The age goes first: the command can be long, and the line
+                // is truncated at its end.
+                Some(detail) => format!("Working · {age} · {detail}"),
                 None => format!("Working · {age}"),
             },
             Tone::Green,
@@ -137,11 +147,13 @@ fn row(session: &SessionRow) -> RowView {
         ),
     };
     RowView {
+        id: session.id.clone(),
         title,
         status,
         tone,
         detail,
         open_label: session.host.as_deref().map(open_label),
+        request: session.request,
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
                 "under a minute left".into()
@@ -220,8 +232,9 @@ mod tests {
             state,
             age: Duration::from_secs(age_secs),
             host: Some("com.microsoft.VSCode".into()),
-            cwd: "/p/peal".into(),
+            folder: "/p/peal".into(),
             approval: None,
+            request: None,
         }
     }
 
@@ -238,7 +251,7 @@ mod tests {
     #[test]
     fn working_row_names_the_tool_without_a_detail_box() {
         let row = row(&session(SessionState::Working, 400));
-        assert_eq!(row.status, "Working · Bash: git push · 6 min");
+        assert_eq!(row.status, "Working · 6 min · Bash: git push");
         assert_eq!(row.tone, Tone::Green);
         assert_eq!(row.detail, None);
     }
@@ -261,7 +274,7 @@ mod tests {
         s.title = None;
         s.host = Some("com.example.Term".into());
         let row = row(&s);
-        assert_eq!(row.title, "peal");
+        assert_eq!(row.title, "peal · a");
         assert_eq!(row.open_label, Some("Open"));
     }
 
@@ -289,27 +302,48 @@ mod tests {
         assert_eq!(row(&s).approval.unwrap().left, "under a minute left");
     }
 
+    fn with_id(id: &str, mut row: SessionRow) -> SessionRow {
+        row.id = id.into();
+        row
+    }
+
     #[test]
-    fn the_keyboard_starts_on_the_first_answerable_row_and_stays_in_range() {
-        let mut held = session(SessionState::Waiting, 0);
+    fn the_keyboard_starts_on_the_first_answerable_row_and_moves_by_session() {
+        let mut held = with_id("held", session(SessionState::Waiting, 0));
         held.approval = Some(APPROVAL_WAIT);
         let model = PanelModel {
-            sessions: vec![session(SessionState::Waiting, 0), held],
+            sessions: vec![with_id("plain", session(SessionState::Waiting, 0)), held],
             music: None,
         };
-        assert_eq!(first_selection(&model), 1);
-        assert_eq!(view(&model, Tab::Claude, Some(9)).selected, Some(1));
-        assert_eq!(view(&model, Tab::Music, Some(0)).selected, None);
-        assert_eq!(first_selection(&PanelModel::default()), 0);
-        assert_eq!(step(&model, 0, false), 1);
-        assert_eq!(step(&model, 1, false), 1);
-        assert_eq!(step(&model, 0, true), 0);
-        assert_eq!(step(&model, 7, true), 0);
-        assert_eq!(step(&PanelModel::default(), 0, false), 0);
-        assert_eq!(
-            view(&PanelModel::default(), Tab::Claude, Some(0)).selected,
-            None
-        );
+        assert_eq!(first_selection(&model).as_deref(), Some("held"));
+        assert_eq!(view(&model, Tab::Claude, Some("held")).selected, Some(1));
+        assert_eq!(view(&model, Tab::Music, Some("held")).selected, None);
+        assert_eq!(first_selection(&PanelModel::default()), None);
+        assert_eq!(step(&model, "plain", false).as_deref(), Some("held"));
+        assert_eq!(step(&model, "held", false).as_deref(), Some("held"));
+        assert_eq!(step(&model, "plain", true).as_deref(), Some("plain"));
+        assert_eq!(step(&model, "gone", true).as_deref(), Some("held"));
+        assert_eq!(step(&PanelModel::default(), "x", false), None);
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_session_when_rows_reorder_or_leave() {
+        let mut ls = with_id("ls", session(SessionState::Waiting, 60));
+        ls.approval = Some(APPROVAL_WAIT);
+        let mut rm = with_id("rm", session(SessionState::Waiting, 0));
+        rm.approval = Some(APPROVAL_WAIT);
+        let both = PanelModel {
+            sessions: vec![ls.clone(), rm.clone()],
+            music: None,
+        };
+        assert_eq!(view(&both, Tab::Claude, Some("ls")).selected, Some(0));
+        // `ls` was answered in the terminal: nothing is selected, rather
+        // than `rm` sliding up under the keyboard.
+        let only_rm = PanelModel {
+            sessions: vec![rm],
+            music: None,
+        };
+        assert_eq!(view(&only_rm, Tab::Claude, Some("ls")).selected, None);
     }
 
     #[test]

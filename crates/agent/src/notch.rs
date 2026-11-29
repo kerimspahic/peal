@@ -28,11 +28,13 @@ use objc2_app_kit::{
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
-use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
 use objc2_quartz_core::{
-    CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
-    CASpringAnimation, CATextLayer, CATransaction, CATransform3D, kCAAlignmentLeft,
+    CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
+    CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction, CATransform3D,
+    NSValueCATransform3DAdditions, kCAAlignmentLeft, kCAFillModeBackwards,
     kCAGravityResizeAspectFill, kCALineCapRound, kCAMediaTimingFunctionEaseInEaseOut,
+    kCAMediaTimingFunctionEaseOut,
 };
 
 use peal_proto::Decision;
@@ -41,7 +43,7 @@ use crate::banner::{Banner, Glyph, Image, Sound};
 use crate::claude::Kind;
 use crate::config::{self, Change, Config, NoNotch, OpenOn, Switch};
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
-use crate::store::{Left, NotchModel, PanelModel, Right};
+use crate::store::{Left, NotchModel, PanelModel, Right, SessionRow};
 
 /// The concave flare where the shape meets the menu bar.
 const EAR: CGFloat = 6.0;
@@ -62,10 +64,28 @@ pub const ARRIVAL_TIME: Duration = Duration::from_secs(4);
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
 const CANVAS_HEIGHT: CGFloat = 680.0;
-/// Close to SwiftUI's default spring (response 0.4 s, damping 0.8):
+/// The most lines a row's command or question wraps to, room permitting.
+const DETAIL_LINES: isize = 6;
+/// Laid out at most; anything longer is cut, and can't be allowed.
+const DETAIL_CHARS: usize = 2000;
+/// One line of the 12 pt monospaced detail.
+const DETAIL_LINE: CGFloat = 15.0;
+/// Springs as SwiftUI states them, converted with
 /// stiffness = (2π / response)², damping = 4π · ratio / response.
-const STIFFNESS: CGFloat = 247.0;
-const DAMPING: CGFloat = 25.0;
+/// Growing: response 0.45 s, ratio 0.82, a touch of overshoot.
+const STIFFNESS: CGFloat = 195.0;
+const DAMPING: CGFloat = 22.9;
+/// Shrinking: response 0.42 s, critically damped, so a closing panel settles
+/// into the wings without bouncing past them.
+const SHRINK_STIFFNESS: CGFloat = 224.0;
+const SHRINK_DAMPING: CGFloat = 29.9;
+/// Both springs are within half a point by then; their own settling time
+/// runs longer, and the window ignores the mouse until a spring finishes.
+const SPRING_TIME: f64 = 0.7;
+/// The shape leads; content follows once there is room for it.
+const CONTENT_DELAY: f64 = 0.06;
+const CONTENT_IN: f64 = 0.26;
+const CONTENT_OUT: f64 = 0.14;
 
 const CLAY: u32 = 0xE08A66;
 const CLAY_TEXT: u32 = 0xF0A07E;
@@ -85,7 +105,7 @@ const KEY_DOWN: u16 = 125;
 const KEY_UP: u16 = 126;
 
 /// Things that happen to the notch, all handled on the main thread.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Event {
     Entered,
     Moved,
@@ -100,14 +120,17 @@ pub enum Event {
     Action(Action),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Action {
     ShowClaude,
     ShowMusic,
     Close,
-    OpenSession(usize),
-    Allow(usize),
-    Deny(usize),
+    /// The session the button was drawn for.
+    OpenSession(String),
+    /// The session and request the button was drawn for, captured at the
+    /// click: the panel can be rebuilt before the click is handled.
+    Allow(String, u64),
+    Deny(String, u64),
     PlayPause,
     Next,
     Previous,
@@ -131,6 +154,7 @@ pub enum Effect {
     Spotify(&'static str),
     Answer {
         session: String,
+        request: u64,
         decision: Decision,
     },
     Configure(Change),
@@ -155,6 +179,35 @@ thread_local! {
     /// Only while the shortcut has the panel open. A panel that could always
     /// become key would take the keyboard from your app on every click.
     static KEYABLE: Cell<bool> = const { Cell::new(false) };
+    static TOKENS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A row's buttons carry the session (and request) they were drawn for in
+/// their identifier, so a click means what was on screen when it landed.
+fn mark(button: &NSButton, session: &str, request: Option<u64>) {
+    let mark = match request {
+        Some(request) => format!("{session}\u{1f}{request}"),
+        None => session.to_string(),
+    };
+    let _: () = unsafe { msg_send![button, setIdentifier: &*NSString::from_str(&mark)] };
+}
+
+fn drawn_for(button: &NSButton) -> Option<(String, Option<u64>)> {
+    let mark: Option<Retained<NSString>> = unsafe { msg_send![button, identifier] };
+    let mark = mark?.to_string();
+    Some(match mark.split_once('\u{1f}') {
+        Some((session, request)) => (session.to_string(), Some(request.parse().ok()?)),
+        None => (mark, None),
+    })
+}
+
+/// A number no earlier timer has seen, even one set by a notch or pill that
+/// a display change has since replaced.
+pub fn token() -> u64 {
+    TOKENS.with(|tokens| {
+        tokens.set(tokens.get() + 1);
+        tokens.get()
+    })
 }
 
 define_class!(
@@ -268,15 +321,21 @@ define_class!(
         }
         #[unsafe(method(openSession:))]
         fn open_session(&self, sender: &NSButton) {
-            crate::notch_event(Event::Action(Action::OpenSession(sender.tag().max(0) as usize)));
+            if let Some((session, _)) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::OpenSession(session)));
+            }
         }
         #[unsafe(method(allow:))]
         fn allow(&self, sender: &NSButton) {
-            crate::notch_event(Event::Action(Action::Allow(sender.tag().max(0) as usize)));
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::Allow(session, request)));
+            }
         }
         #[unsafe(method(deny:))]
         fn deny(&self, sender: &NSButton) {
-            crate::notch_event(Event::Action(Action::Deny(sender.tag().max(0) as usize)));
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::Deny(session, request)));
+            }
         }
         #[unsafe(method(playPause:))]
         fn play_pause(&self, _sender: &AnyObject) {
@@ -311,7 +370,11 @@ define_class!(
             if tag < 3
                 && let Some(tile) = unsafe { sender.superview() }
             {
-                tile.setAlphaValue(if on { 1.0 } else { 0.5 });
+                let (from, to) = if on { (0.5, 1.0) } else { (1.0, 0.5) };
+                if let Some(layer) = tile.layer() {
+                    layer.addAnimation_forKey(&fade(from, to, 0.0, 0.2), Some(ns_string!("fade")));
+                }
+                tile.setAlphaValue(to.into());
             }
             crate::notch_event(Event::Action(Action::Toggle(tag, on)));
         }
@@ -365,7 +428,11 @@ pub struct Notch {
     mtm: MainThreadMarker,
     panel: Retained<PealPanel>,
     canvas: Retained<NotchView>,
-    content: Option<Retained<NSView>>,
+    /// Holds the content, masked to the shape so nothing shows outside the
+    /// black while it grows or shrinks.
+    clip: Retained<NSView>,
+    clip_mask: Retained<CAShapeLayer>,
+    content: Option<(Retained<NSView>, Mode)>,
     actions: Retained<Actions>,
     shape: Retained<CAShapeLayer>,
     icon: Retained<CALayer>,
@@ -390,8 +457,13 @@ pub struct Notch {
     generation: Rc<Cell<u64>>,
     elapsed: Option<(Retained<NSTextField>, Duration, Instant)>,
     tick: u64,
-    /// The keyboard's row, while the shortcut has the panel open.
-    selected: Option<usize>,
+    /// The keyboard's session, and the request it had when selected,
+    /// while the shortcut has the panel open. A new request in that session
+    /// isn't selected until you move to it.
+    selected: Option<(String, Option<u64>)>,
+    /// Rows whose request is too long to show whole: Allow isn't offered,
+    /// since it would approve what you can't read.
+    too_long: Vec<String>,
     /// Whether the panel has the keyboard: opened by the shortcut, or showing
     /// settings, whose popups and switches want a key window.
     keyboard: bool,
@@ -471,6 +543,16 @@ impl Notch {
         shape.setOpacity(0.0);
         root.addSublayer(&shape);
 
+        let clip = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+        );
+        clip.setWantsLayer(true);
+        canvas.addSubview(&clip);
+        let clip_mask = CAShapeLayer::new();
+        clip_mask.setFrame(rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT));
+        unsafe { clip.layer()?.setMask(Some(&clip_mask)) };
+
         let mid_y = CANVAS_HEIGHT - height / 2.0;
         let left_x = CANVAS_WIDTH / 2.0 - notch_width / 2.0 - WING;
         let right_x = CANVAS_WIDTH / 2.0 + notch_width / 2.0;
@@ -540,6 +622,8 @@ impl Notch {
             mtm,
             panel,
             canvas,
+            clip,
+            clip_mask,
             content: None,
             actions,
             shape,
@@ -564,10 +648,13 @@ impl Notch {
             elapsed: None,
             tick: 0,
             selected: None,
+            too_long: Vec::new(),
             keyboard: false,
             config: Config::default(),
         };
-        notch.shape.setPath(Some(&notch.path(body)));
+        let path = notch.path(body);
+        notch.shape.setPath(Some(&path));
+        notch.clip_mask.setPath(Some(&path));
         notch.show_wings(false);
         notch.place_window(body);
         notch.panel.setIgnoresMouseEvents(true);
@@ -611,7 +698,7 @@ impl Notch {
             // mouse actually moving over the black shape opens the panel.
             Event::Entered => {
                 self.inside = true;
-                self.hover += 1;
+                self.hover = token();
             }
             Event::Moved => {
                 if self.config.notch.open_on == OpenOn::Hover && self.can_open() {
@@ -620,7 +707,7 @@ impl Notch {
             }
             Event::Exited => {
                 self.inside = false;
-                self.hover += 1;
+                self.hover = token();
                 let hover = self.hover;
                 self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
             }
@@ -673,7 +760,7 @@ impl Notch {
         if self.is_open() {
             return;
         }
-        self.arrival += 1;
+        self.arrival = token();
         self.mode = Mode::Arrival;
         let picture = picture(banner, &self.claude_glyph, &self.default_glyph);
         let body = Body {
@@ -682,7 +769,15 @@ impl Notch {
             radius: 22.0,
         };
         let content = self.arrival_view(body, &banner.title, &banner.line(), picture.as_deref());
-        self.set_content(Some(content));
+        // A second arrival over the first is a new screen, not a redraw.
+        if self
+            .content
+            .as_ref()
+            .is_some_and(|(_, mode)| *mode == Mode::Arrival)
+        {
+            self.set_content(None);
+        }
+        self.set_content(Some((content, Mode::Arrival)));
         self.show_wings(false);
         self.transition(body);
         let arrival = self.arrival;
@@ -734,7 +829,7 @@ impl Notch {
     /// request, and takes key focus without activating Peal, so the app you
     /// were in stays in front.
     fn open_for_keyboard(&mut self) {
-        self.selected = Some(panel_view::first_selection(&self.panel_model));
+        self.select(panel_view::first_selection(&self.panel_model));
         self.mode = Mode::Open(Tab::Claude);
         self.show_open(Tab::Claude, true);
         self.take_keyboard();
@@ -774,24 +869,31 @@ impl Notch {
             self.close();
             return None;
         }
-        let selected = self.selected?;
         match code {
             KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Claude) => {
-                let next = panel_view::step(&self.panel_model, selected, code == KEY_UP);
-                if next != selected {
-                    self.selected = Some(next);
+                let next = match self.selection() {
+                    Some(selected) => {
+                        panel_view::step(&self.panel_model, &selected, code == KEY_UP)
+                    }
+                    None => panel_view::first_selection(&self.panel_model),
+                };
+                if next != self.selection() {
+                    self.select(next);
                     self.show_open(Tab::Claude, true);
                 }
             }
+            // Only the session the keyboard is on: if it was answered
+            // elsewhere, Return does nothing until you pick another.
             KEY_RETURN | KEY_ENTER => {
-                let effect = self.act(Action::Allow(selected));
+                let selected = self.selection()?;
+                let request = self.selected.as_ref()?.1?;
+                let effect = self.answer(&selected, request, Decision::Allow);
                 let more = self
                     .panel_model
                     .sessions
                     .iter()
                     .take(panel_view::MAX_ROWS)
-                    .enumerate()
-                    .any(|(i, s)| i != selected && s.approval.is_some());
+                    .any(|s| s.id != selected && s.approval.is_some());
                 if effect.is_some() && !more {
                     self.close();
                 }
@@ -807,26 +909,21 @@ impl Notch {
             Action::ShowClaude => self.open(Some(Tab::Claude)),
             Action::ShowMusic => self.open(Some(Tab::Music)),
             Action::Close => self.close(),
-            Action::OpenSession(index) => {
-                let row = self.panel_model.sessions.get(index)?.clone();
+            Action::OpenSession(id) => {
+                let row = self
+                    .panel_model
+                    .sessions
+                    .iter()
+                    .find(|s| s.id == id)?
+                    .clone();
                 self.close();
                 return Some(Effect::Activate {
                     bundle_id: row.host?,
-                    folder: Some(row.cwd),
+                    folder: Some(row.folder),
                 });
             }
-            Action::Allow(index) | Action::Deny(index) => {
-                let row = self.panel_model.sessions.get(index)?;
-                row.approval?;
-                let decision = match action {
-                    Action::Allow(_) => Decision::Allow,
-                    _ => Decision::Deny,
-                };
-                return Some(Effect::Answer {
-                    session: row.id.clone(),
-                    decision,
-                });
-            }
+            Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
+            Action::Deny(id, request) => return self.answer(&id, request, Decision::Deny),
             Action::PlayPause => return Some(Effect::Spotify("playpause")),
             Action::Next => return Some(Effect::Spotify("next track")),
             Action::Previous => return Some(Effect::Spotify("previous track")),
@@ -859,6 +956,41 @@ impl Notch {
         None
     }
 
+    fn select(&mut self, id: Option<String>) {
+        self.selected = id.map(|id| {
+            let request = self.row(&id).and_then(|row| row.request);
+            (id, request)
+        });
+    }
+
+    /// The selected session, while it still shows the request it had when
+    /// it was selected.
+    fn selection(&self) -> Option<String> {
+        let (id, request) = self.selected.as_ref()?;
+        (self.row(id)?.request == *request).then(|| id.clone())
+    }
+
+    fn row(&self, id: &str) -> Option<&SessionRow> {
+        self.panel_model.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// Only the request that was on screen, and never Allow for one too long
+    /// to show whole.
+    fn answer(&self, id: &str, request: u64, decision: Decision) -> Option<Effect> {
+        let row = self.row(id)?;
+        row.approval?;
+        if row.request != Some(request)
+            || (decision == Decision::Allow && self.too_long.iter().any(|long| long == id))
+        {
+            return None;
+        }
+        Some(Effect::Answer {
+            session: row.id.clone(),
+            request,
+            decision,
+        })
+    }
+
     /// The panel's copy changes at once, so the owner's echo of it doesn't
     /// rebuild the controls.
     fn change(&mut self, change: Change) -> Option<Effect> {
@@ -879,13 +1011,27 @@ impl Notch {
                 });
             }
             NotchModel::Wings { left, right } => {
-                self.show_left(&left);
-                self.show_right(right);
-                self.transition(Body {
+                let wings = Body {
                     width: self.notch_width + 2.0 * WING,
                     height: self.height,
                     radius: 10.0,
-                });
+                };
+                self.show_left(&left);
+                self.show_right(right);
+                if self.body != wings {
+                    // Coming down from a panel or an arrival, the shape needs
+                    // longer to reach the wings than growing out of the notch.
+                    let delay = if self.body.height > self.height {
+                        0.2
+                    } else {
+                        0.06
+                    };
+                    for layer in [&self.icon, &self.dot].into_iter().chain(&self.bars) {
+                        appear(layer, delay);
+                    }
+                    appear(&self.label, delay);
+                }
+                self.transition(wings);
             }
         }
     }
@@ -893,12 +1039,21 @@ impl Notch {
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
-        let view = panel_view::view(&self.panel_model, tab, self.selected);
+        let view = panel_view::view(&self.panel_model, tab, self.selection().as_deref());
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
             return;
         }
-        let (content, height) = self.panel_view(&view);
-        self.set_content(Some(content));
+        let arrived: Vec<&str> = match &self.shown {
+            Some(shown) if !force && shown.tab == view.tab => view
+                .rows
+                .iter()
+                .filter(|row| shown.rows.iter().all(|old| old.id != row.id))
+                .map(|row| row.id.as_str())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (content, height) = self.panel_view(&view, &arrived);
+        self.set_content(Some((content, Mode::Open(tab))));
         self.shown = Some(view);
         self.show_wings(false);
         self.transition(Body {
@@ -912,7 +1067,7 @@ impl Notch {
         self.mode = Mode::Settings;
         self.selected = None;
         let (content, height) = self.settings_view();
-        self.set_content(Some(content));
+        self.set_content(Some((content, Mode::Settings)));
         self.show_wings(false);
         self.transition(Body {
             width: PANEL_WIDTH,
@@ -921,15 +1076,34 @@ impl Notch {
         });
     }
 
-    fn set_content(&mut self, content: Option<Retained<NSView>>) {
-        if let Some(old) = self.content.take() {
-            old.removeFromSuperview();
-        }
+    /// A new screen (opening, a tab, settings, an arrival) fades in behind the
+    /// shape as the old one fades out. A redraw of the same screen swaps at
+    /// once: rows that arrive animate themselves, and a crossfade would
+    /// double the rows that moved.
+    fn set_content(&mut self, content: Option<(Retained<NSView>, Mode)>) {
         self.shown = None;
-        if let Some(new) = content {
-            self.canvas.addSubview(&new);
-            self.content = Some(new);
+        let old = self.content.take();
+        let old_mode = old.as_ref().map(|(_, mode)| *mode);
+        let redraw = content.as_ref().map(|(_, mode)| *mode) == old_mode;
+        if let Some((old, _)) = old {
+            if redraw {
+                old.removeFromSuperview();
+            } else {
+                fade_away(old);
+            }
         }
+        let Some((new, mode)) = content else {
+            return;
+        };
+        new.setWantsLayer(true);
+        self.clip.addSubview(&new);
+        if !redraw {
+            // Out of the notch when opening; a gentler settle when the panel
+            // is already open and only what it shows changes.
+            let scale = if old_mode.is_none() { 0.92 } else { 0.98 };
+            fade_in(&new, scale);
+        }
+        self.content = Some((new, mode));
     }
 
     /// Grows the window to fit both shapes first, springs the path, then
@@ -937,7 +1111,7 @@ impl Notch {
     fn transition(&mut self, to: Body) {
         let from = self.body;
         self.body = to;
-        self.generation.set(self.generation.get() + 1);
+        self.generation.set(token());
         let generation = self.generation.get();
         let idle = to.width <= self.notch_width && to.height <= self.height;
 
@@ -973,17 +1147,15 @@ impl Notch {
         unsafe { CATransaction::setCompletionBlock(Some(&done)) };
         if reduce_motion {
             CATransaction::setDisableActions(true);
-            self.shape.setPath(Some(&path));
-        } else {
-            let spring = CASpringAnimation::animationWithKeyPath(Some(ns_string!("path")));
-            spring.setMass(1.0);
-            spring.setStiffness(STIFFNESS);
-            spring.setDamping(DAMPING);
-            spring.setDuration(spring.settlingDuration());
-            unsafe { spring.setToValue(Some(cf_as_object(&path))) };
-            self.shape.setPath(Some(&path));
-            self.shape
-                .addAnimation_forKey(&spring, Some(ns_string!("path")));
+        }
+        let grow = to.width * to.height >= from.width * from.height;
+        for layer in [&self.shape, &self.clip_mask] {
+            if !reduce_motion {
+                let spring = spring(ns_string!("path"), grow);
+                unsafe { spring.setToValue(Some(cf_as_object(&path))) };
+                layer.addAnimation_forKey(&spring, Some(ns_string!("path")));
+            }
+            layer.setPath(Some(&path));
         }
         CATransaction::commit();
     }
@@ -1049,12 +1221,16 @@ impl Notch {
 
     fn show_wings(&self, visible: bool) {
         let opacity = if visible { 1.0 } else { 0.0 };
+        // Out of the way quickly, before the growing shape reaches them.
+        CATransaction::begin();
+        CATransaction::setAnimationDuration(0.1);
         self.icon.setOpacity(opacity);
         self.label.setOpacity(opacity);
         self.dot.setOpacity(opacity);
         if !visible {
             self.stop_meter();
         }
+        CATransaction::commit();
     }
 
     fn show_left(&self, left: &Left) {
@@ -1172,7 +1348,9 @@ impl Notch {
         view
     }
 
-    fn panel_view(&mut self, view: &PanelView) -> (Retained<NSView>, CGFloat) {
+    /// `arrived` names the rows that are new while the panel is open; they
+    /// slide in, since an arrival can't drop down over an open panel.
+    fn panel_view(&mut self, view: &PanelView, arrived: &[&str]) -> (Retained<NSView>, CGFloat) {
         let content = self.blank_canvas();
         let left = EAR + 16.0;
         let width = PANEL_WIDTH - 32.0;
@@ -1213,8 +1391,13 @@ impl Notch {
         y -= 10.0;
 
         self.elapsed = None;
+        self.too_long.clear();
         y = match view.tab {
-            Tab::Claude => self.claude_tab(&content, view, left, width, y),
+            Tab::Claude => {
+                let (y, too_long) = self.claude_tab(&content, view, arrived, left, width, y);
+                self.too_long = too_long;
+                y
+            }
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
         };
         (content, CANVAS_HEIGHT - y + 16.0)
@@ -1224,10 +1407,12 @@ impl Notch {
         &self,
         content: &NSView,
         view: &PanelView,
+        arrived: &[&str],
         left: CGFloat,
         width: CGFloat,
         mut y: CGFloat,
-    ) -> CGFloat {
+    ) -> (CGFloat, Vec<String>) {
+        let mut too_long = Vec::new();
         if view.rows.is_empty() {
             y -= 30.0;
             content.addSubview(&self.label(
@@ -1237,24 +1422,50 @@ impl Notch {
                 SECONDARY,
                 rect(left + 4.0, y + 6.0, width, 18.0),
             ));
-            return y;
+            return (y, too_long);
         }
+        // Every row at one line of detail, then whatever the canvas has left
+        // shared among the rows with a detail.
+        let one_line: CGFloat = view
+            .rows
+            .iter()
+            .map(|row| {
+                58.0 + 8.0
+                    + if row.detail.is_some() { 36.0 } else { 0.0 }
+                    + if row.approval.is_some() { 44.0 } else { 0.0 }
+            })
+            .sum::<CGFloat>()
+            + if view.more > 0 { 16.0 } else { 0.0 };
+        let with_detail = view
+            .rows
+            .iter()
+            .filter(|row| row.detail.is_some())
+            .count()
+            .max(1);
+        let spare = (y - 24.0 - one_line).max(0.0);
+        let lines = (1 + (spare / DETAIL_LINE / with_detail as CGFloat) as isize).min(DETAIL_LINES);
         for (index, row) in view.rows.iter().enumerate() {
             let mut height = 58.0;
-            if row.detail.is_some() {
-                height += 36.0;
+            let detail = row
+                .detail
+                .as_deref()
+                .map(|detail| self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines));
+            if let Some((_, text_height, cut)) = &detail {
+                height += text_height + 19.0;
+                if *cut && row.approval.is_some() {
+                    too_long.push(row.id.clone());
+                }
             }
             if row.approval.is_some() {
-                height += 40.0;
+                height += 44.0;
             }
             y -= height;
             let selected = view.selected == Some(index);
-            content.addSubview(&self.session_row(
-                row,
-                index,
-                selected,
-                rect(left, y, width, height),
-            ));
+            let row_view = self.session_row(row, detail, selected, rect(left, y, width, height));
+            if arrived.contains(&row.id.as_str()) {
+                slide_in(&row_view);
+            }
+            content.addSubview(&row_view);
             y -= 8.0;
         }
         if view.more > 0 {
@@ -1267,13 +1478,46 @@ impl Notch {
                 rect(left + 4.0, y, width, 16.0),
             ));
         }
-        y
+        (y, too_long)
+    }
+
+    /// The command or question a row waits on, wrapped rather than cut to
+    /// one line: Allow approves all of it, so all of it should show. Past
+    /// `lines` the last line ends in an ellipsis, and the third value says
+    /// it was cut.
+    fn detail_text(
+        &self,
+        detail: &str,
+        width: CGFloat,
+        lines: isize,
+    ) -> (Retained<NSTextField>, CGFloat, bool) {
+        // Far more than six lines hold; laying out megabytes on the main
+        // thread to learn that would stall the notch.
+        let shown: String = detail.chars().take(DETAIL_CHARS).collect();
+        let mut cut = shown.len() < detail.len();
+        let text = NSTextField::wrappingLabelWithString(&NSString::from_str(&shown), self.mtm);
+        let mono = NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
+        text.setFont(Some(&mono));
+        text.setTextColor(Some(&ns_color(0xE5E5EA)));
+        text.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+        text.setPreferredMaxLayoutWidth(width);
+        let most = 17.0 + (lines - 1) as CGFloat * DETAIL_LINE;
+        let whole: CGSize =
+            unsafe { msg_send![&*text, sizeThatFits: CGSize::new(width, 100_000.0)] };
+        cut |= whole.height.ceil() > most + 1.0;
+        text.setMaximumNumberOfLines(lines);
+        if let Some(cell) = text.cell() {
+            let _: () = unsafe { msg_send![&*cell, setTruncatesLastVisibleLine: true] };
+        }
+        let height = whole.height.ceil().clamp(17.0, most);
+        text.setFrame(rect(8.0, 4.0, width, height));
+        (text, height, cut)
     }
 
     fn session_row(
         &self,
         row: &RowView,
-        index: usize,
+        detail: Option<(Retained<NSTextField>, CGFloat, bool)>,
         selected: bool,
         frame: CGRect,
     ) -> Retained<NSView> {
@@ -1320,64 +1564,75 @@ impl Notch {
         ));
 
         let mut bottom = 12.0;
+        let cut = detail.as_ref().is_some_and(|(_, _, cut)| *cut);
         if let Some(approval) = &row.approval {
-            let allow = self.pill_button(
-                "Allow  ↩",
-                sel!(allow:),
-                PRIMARY,
-                0x000000,
-                rect(56.0, bottom, 86.0, 28.0),
-            );
-            allow.setTag(index as isize);
-            view.addSubview(&allow);
+            // Deny is safe whatever the command says; Allow only for what
+            // you can read.
+            let deny_x = if cut {
+                view.addSubview(&self.label(
+                    "Too long to show · allow in the editor",
+                    12.0,
+                    Weight::Regular,
+                    SECONDARY,
+                    rect(134.0, bottom + 8.0, 240.0, 16.0),
+                ));
+                56.0
+            } else {
+                let allow = self.pill_button(
+                    "Allow  ↩",
+                    sel!(allow:),
+                    PRIMARY,
+                    0x000000,
+                    rect(56.0, bottom, 86.0, 32.0),
+                );
+                mark(&allow, &row.id, row.request);
+                view.addSubview(&allow);
+                150.0
+            };
             let deny = self.pill_button(
                 "Deny",
                 sel!(deny:),
                 SELECTED_TAB,
                 PRIMARY,
-                rect(150.0, bottom, 70.0, 28.0),
+                rect(deny_x, bottom, 70.0, 32.0),
             );
-            deny.setTag(index as isize);
+            mark(&deny, &row.id, row.request);
             view.addSubview(&deny);
             let left = self.label(
                 &approval.left,
                 12.0,
                 Weight::Regular,
                 SECONDARY,
-                rect(w - 14.0 - 24.0 - 150.0, bottom + 6.0, 150.0, 16.0),
+                rect(w - 14.0 - 24.0 - 150.0, bottom + 8.0, 150.0, 16.0),
             );
             left.setAlignment(NSTextAlignment::Right);
             view.addSubview(&left);
             view.addSubview(&self.countdown_ring(
                 approval.fraction,
                 approval.seconds,
-                rect(w - 14.0 - 18.0, bottom + 5.0, 18.0, 18.0),
+                rect(w - 14.0 - 18.0, bottom + 7.0, 18.0, 18.0),
             ));
-            bottom += 40.0;
+            bottom += 44.0;
         }
-        if let Some(detail) = &row.detail {
+        if let Some((text, text_height, _)) = detail {
             let code_w = w - 56.0 - 14.0;
-            let code = self.box_view(rect(56.0, bottom, code_w, 26.0), ROW_INNER, 8.0);
-            let text = self.label(
-                detail,
-                12.0,
-                Weight::Regular,
-                0xE5E5EA,
-                rect(8.0, 4.0, code_w - 16.0, 17.0),
+            let code = self.box_view(
+                rect(56.0, bottom, code_w, text_height + 9.0),
+                ROW_INNER,
+                8.0,
             );
-            let mono =
-                NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
-            text.setFont(Some(&mono));
             code.addSubview(&text);
             view.addSubview(&code);
         }
         if let Some(open) = row.open_label {
-            let button = self.push_button(
+            let button = self.pill_button(
                 open,
                 sel!(openSession:),
-                rect(w - 14.0 - 124.0, h - 42.0, 124.0, 28.0),
+                SELECTED_TAB,
+                PRIMARY,
+                rect(w - 14.0 - 124.0, h - 46.0, 124.0, 32.0),
             );
-            button.setTag(index as isize);
+            mark(&button, &row.id, None);
             view.addSubview(&button);
         }
         view
@@ -1397,9 +1652,14 @@ impl Notch {
                 13.0,
                 Weight::Regular,
                 SECONDARY,
-                rect(left + 4.0, y - 24.0, width, 18.0),
+                rect(left + 4.0, y - 26.0, width - 120.0, 18.0),
             ));
-            return y - 30.0;
+            content.addSubview(&self.push_button(
+                "Open Spotify",
+                sel!(openSpotify:),
+                rect(left + width - 112.0, y - 31.0, 112.0, 28.0),
+            ));
+            return y - 34.0;
         };
         let top = y;
         let art = music.art.as_deref().and_then(image);
@@ -1476,7 +1736,7 @@ impl Notch {
                 .map(|m| m.track.position)
                 .unwrap_or_default();
             self.elapsed = Some((elapsed, position, Instant::now()));
-            self.tick += 1;
+            self.tick = token();
             self.after(Duration::from_secs(1), Event::Tick(self.tick));
         }
 
@@ -2024,8 +2284,40 @@ impl Notch {
 
 impl Drop for Notch {
     fn drop(&mut self) {
+        // A display change replaces the notch; one that had the keyboard
+        // mustn't leave the next one able to take it on any click.
+        KEYABLE.set(false);
         self.panel.orderOut(None);
     }
+}
+
+/// Fades a new row in as it drops into place; with Reduce Motion, the fade
+/// alone.
+fn slide_in(view: &NSView) {
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    unsafe {
+        fade.setFromValue(Some(NSNumber::new_f64(0.0).as_ref()));
+        fade.setToValue(Some(NSNumber::new_f64(1.0).as_ref()));
+    }
+    fade.setDuration(0.25);
+    layer.addAnimation_forKey(&fade, Some(ns_string!("arrive-fade")));
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        return;
+    }
+    let drop = CASpringAnimation::animationWithKeyPath(Some(ns_string!("transform.translation.y")));
+    drop.setMass(1.0);
+    drop.setStiffness(STIFFNESS);
+    drop.setDamping(DAMPING);
+    drop.setDuration(drop.settlingDuration());
+    // Bottom-up coordinates: it starts above its place and drops down.
+    unsafe {
+        drop.setFromValue(Some(NSNumber::new_f64(14.0).as_ref()));
+        drop.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+    }
+    layer.addAnimation_forKey(&drop, Some(ns_string!("arrive-drop")));
 }
 
 /// The parts of the panel that need new views when they change; the progress
@@ -2100,6 +2392,98 @@ pub fn play(sound: Sound) {
 
 pub fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
+}
+
+/// Starts from the shape's current position, so a spring interrupted halfway
+/// carries on from where it is.
+fn spring(key_path: &NSString, grow: bool) -> Retained<CASpringAnimation> {
+    let (stiffness, damping) = if grow {
+        (STIFFNESS, DAMPING)
+    } else {
+        (SHRINK_STIFFNESS, SHRINK_DAMPING)
+    };
+    let spring = CASpringAnimation::animationWithKeyPath(Some(key_path));
+    spring.setMass(1.0);
+    spring.setStiffness(stiffness);
+    spring.setDamping(damping);
+    spring.setDuration(spring.settlingDuration().min(SPRING_TIME));
+    spring
+}
+
+fn fade(from: f32, to: f32, delay: f64, duration: f64) -> Retained<CABasicAnimation> {
+    let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    unsafe {
+        fade.setFromValue(Some(NSNumber::new_f32(from).as_ref()));
+        fade.setToValue(Some(NSNumber::new_f32(to).as_ref()));
+        fade.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseOut,
+        )));
+        if delay > 0.0 {
+            fade.setBeginTime(CACurrentMediaTime() + delay);
+            fade.setFillMode(kCAFillModeBackwards);
+        }
+    }
+    fade.setDuration(duration);
+    fade
+}
+
+/// Fades a new screen in a beat after the shape starts moving, and springs it
+/// up from `scale` about the notch. With Reduce Motion, the fade alone.
+fn fade_in(view: &NSView, scale: CGFloat) {
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    layer.addAnimation_forKey(
+        &fade(0.0, 1.0, CONTENT_DELAY, CONTENT_IN),
+        Some(ns_string!("fade")),
+    );
+    if NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() {
+        return;
+    }
+    // The view spans the canvas; scale about its top centre, the notch,
+    // measured from wherever AppKit put the layer's anchor.
+    let bounds = layer.bounds();
+    let anchor = layer.anchorPoint();
+    let x = CANVAS_WIDTH / 2.0 - anchor.x * bounds.size.width;
+    let y = CANVAS_HEIGHT - anchor.y * bounds.size.height;
+    let from = CATransform3D::new_translation(-x, -y, 0.0)
+        .concat(CATransform3D::new_scale(scale, scale, 1.0))
+        .concat(CATransform3D::new_translation(x, y, 0.0));
+    let settle = spring(ns_string!("transform"), true);
+    unsafe {
+        settle.setFromValue(Some(NSValue::valueWithCATransform3D(from).as_ref()));
+        settle.setToValue(Some(
+            NSValue::valueWithCATransform3D(CATransform3D::new_scale(1.0, 1.0, 1.0)).as_ref(),
+        ));
+        settle.setBeginTime(CACurrentMediaTime() + CONTENT_DELAY);
+        settle.setFillMode(kCAFillModeBackwards);
+    }
+    layer.addAnimation_forKey(&settle, Some(ns_string!("settle")));
+}
+
+/// Fades the old screen out, then removes it. It is already behind the new
+/// one, which takes the clicks.
+fn fade_away(view: Retained<NSView>) {
+    let Some(layer) = view.layer() else {
+        view.removeFromSuperview();
+        return;
+    };
+    CATransaction::begin();
+    let leaving = view.clone();
+    let done = RcBlock::new(move || leaving.removeFromSuperview());
+    unsafe { CATransaction::setCompletionBlock(Some(&done)) };
+    layer.addAnimation_forKey(&fade(1.0, 0.0, 0.0, CONTENT_OUT), Some(ns_string!("fade")));
+    view.setAlphaValue(0.0);
+    CATransaction::commit();
+}
+
+/// Holds a wing back until the shape has nearly reached it, then fades it up
+/// to whatever opacity it was given.
+fn appear(layer: &CALayer, delay: f64) {
+    let to = layer.opacity();
+    if to > 0.0 {
+        layer.addAnimation_forKey(&fade(0.0, to, delay, 0.22), Some(ns_string!("appear")));
+    }
 }
 
 pub fn without_actions(f: impl FnOnce()) {

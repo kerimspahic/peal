@@ -109,8 +109,8 @@ impl Pill {
     }
 
     pub fn arrive(&mut self, banner: &Banner) {
-        self.arrival += 1;
-        self.generation.set(self.generation.get() + 1);
+        self.arrival = notch::token();
+        self.generation.set(notch::token());
         let picture = notch::picture(banner, &self.claude_glyph, &self.default_glyph);
         let content = self.content_view(&banner.title, &banner.line(), picture.as_deref());
         match &self.glass {

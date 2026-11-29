@@ -1,16 +1,23 @@
 //! The session's name as Claude Code shows it, read from the transcript.
 
+use std::io::BufRead;
+
 use serde_json::Value;
 
 const MAX_CHARS: usize = 48;
 
 /// A title the user set wins over the generated one; an untitled session falls
 /// back to its first real prompt, which at least stays stable all session.
-pub fn session_title(transcript: &str) -> Option<String> {
+/// Read a line at a time: transcripts run to tens of megabytes.
+pub fn session_title(transcript: impl BufRead) -> Option<String> {
     let mut custom = None;
     let mut generated = None;
     let mut first_prompt = None;
-    for line in transcript.lines() {
+    for line in transcript.split(b'\n') {
+        let Ok(line) = line else { break };
+        let Ok(line) = std::str::from_utf8(&line) else {
+            continue;
+        };
         // Substring checks first: parsing every line of a long transcript as
         // JSON is the expensive part.
         if line.contains(r#""type":"custom-title""#) {
@@ -61,15 +68,20 @@ fn prompt_text(entry: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Only Claude Code's own markup, whose tag names all have a hyphen
+/// (`<command-name>`, `</local-command-stdout>`). What the user typed stays,
+/// whether "a < b", `Vec<u8>` or `<div>`.
 fn strip_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         out.push_str(&rest[..start]);
         let tag = &rest[start..];
-        let Some(end) = tag.find('>') else {
-            out.push_str(tag);
-            return out;
+        let end = tag.find('>').filter(|&end| is_tag_name(&tag[1..end]));
+        let Some(end) = end else {
+            out.push('<');
+            rest = &tag[1..];
+            continue;
         };
         let name = &tag[1..end];
         rest = if name == "system-reminder" {
@@ -85,6 +97,15 @@ fn strip_markup(text: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn is_tag_name(name: &str) -> bool {
+    let name = name.strip_prefix('/').unwrap_or(name);
+    name.contains('-')
+        && name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -117,13 +138,19 @@ mod tests {
         let later =
             r#"{"type":"custom-title","customTitle":"dotfiles, round two","sessionId":"s"}"#;
         let t = transcript(&[PROMPT, AI_NEW, CUSTOM, later]);
-        assert_eq!(session_title(&t).as_deref(), Some("dotfiles, round two"));
+        assert_eq!(
+            session_title(t.as_bytes()).as_deref(),
+            Some("dotfiles, round two")
+        );
     }
 
     #[test]
     fn generated_title_beats_the_first_prompt() {
         let t = transcript(&[PROMPT, AI_OLD, AI_NEW]);
-        assert_eq!(session_title(&t).as_deref(), Some("Tidy zsh config"));
+        assert_eq!(
+            session_title(t.as_bytes()).as_deref(),
+            Some("Tidy zsh config")
+        );
     }
 
     #[test]
@@ -133,21 +160,48 @@ mod tests {
         let meta = r#"{"type":"user","isMeta":true,"message":{"content":"caveat"}}"#;
         let blocks = r#"{"type":"user","message":{"content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"  Fix the\nflaky test "}]}}"#;
         let t = transcript(&[sidechain, meta, blocks, PROMPT]);
-        assert_eq!(session_title(&t).as_deref(), Some("Fix the flaky test"));
+        assert_eq!(
+            session_title(t.as_bytes()).as_deref(),
+            Some("Fix the flaky test")
+        );
     }
 
     #[test]
     fn command_markup_is_stripped_but_its_text_kept() {
         let cmd = r#"{"type":"user","message":{"content":"<command-name>/review</command-name>"}}"#;
-        assert_eq!(session_title(cmd).as_deref(), Some("/review"));
+        assert_eq!(session_title(cmd.as_bytes()).as_deref(), Some("/review"));
+    }
+
+    #[test]
+    fn angle_brackets_in_prose_are_kept() {
+        let prose = r#"{"type":"user","message":{"content":"Why is a < b true but c > d false"}}"#;
+        assert_eq!(
+            session_title(prose.as_bytes()).as_deref(),
+            Some("Why is a < b true but c > d false")
+        );
+        let code = r#"{"type":"user","message":{"content":"Use Vec<u8> in <div>"}}"#;
+        assert_eq!(
+            session_title(code.as_bytes()).as_deref(),
+            Some("Use Vec<u8> in <div>")
+        );
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped() {
+        let mut bytes = b"\xff\xfe\n".to_vec();
+        bytes.extend_from_slice(PROMPT.as_bytes());
+        assert_eq!(
+            session_title(&bytes[..]).as_deref(),
+            Some("Tidy my zsh config")
+        );
     }
 
     #[test]
     fn nothing_to_read_gives_none() {
-        assert_eq!(session_title(""), None);
+        assert_eq!(session_title(&b""[..]), None);
         let only_tool_result =
             r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
-        assert_eq!(session_title(only_tool_result), None);
+        assert_eq!(session_title(only_tool_result.as_bytes()), None);
     }
 
     #[test]
@@ -156,7 +210,7 @@ mod tests {
             r#"{{"type":"ai-title","aiTitle":"{}"}}"#,
             "Überarbeitung ".repeat(6)
         );
-        let title = session_title(&long).unwrap();
+        let title = session_title(long.as_bytes()).unwrap();
         assert_eq!(title.chars().count(), 48);
         assert!(title.ends_with('…'));
     }

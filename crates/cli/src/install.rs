@@ -33,7 +33,7 @@ pub fn run() -> io::Result<()> {
             exe.display()
         )));
     }
-    let command = format!("'{}' hook", exe.display());
+    let command = hook_command(&exe.to_string_lossy());
     let path = settings_path()?;
 
     let mut settings = match fs::read_to_string(&path) {
@@ -48,7 +48,18 @@ pub fn run() -> io::Result<()> {
         .any(|(_, change)| *change != Change::Unchanged)
     {
         if path.exists() {
-            let backup = path.with_extension("json.peal-backup");
+            // One per run that changes something, so a later run never
+            // overwrites the copy of the file from before Peal touched it.
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let backup = (0..)
+                .map(|n| match n {
+                    0 => path.with_extension(format!("json.peal-backup-{stamp}")),
+                    n => path.with_extension(format!("json.peal-backup-{stamp}-{n}")),
+                })
+                .find(|backup| !backup.exists())
+                .expect("some backup name is free");
             fs::copy(&path, &backup)?;
             println!("Backed up {} to {}", path.display(), backup.display());
         }
@@ -60,6 +71,12 @@ pub fn run() -> io::Result<()> {
     }
     println!("Hooks run: {command}");
     Ok(())
+}
+
+/// The command Claude Code runs through `sh -c`, quoted so any path works,
+/// including one with a `'` in it.
+fn hook_command(exe: &str) -> String {
+    format!("'{}' hook", exe.replace('\'', r"'\''"))
 }
 
 fn settings_path() -> io::Result<PathBuf> {
@@ -87,11 +104,29 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(not_an_object)?;
-        let existing = groups.iter_mut().find(|group| {
+        let has_peal = |group: &Value| {
             group["hooks"]
                 .as_array()
                 .is_some_and(|handlers| handlers.iter().any(is_peal_handler))
-        });
+        };
+        // Two Peal handlers for one event would run it twice: the first
+        // group's is kept and repointed, any later one is removed, and so is
+        // a group left with no handlers.
+        let mut duplicates = false;
+        if let Some(first) = groups.iter().position(has_peal) {
+            for group in groups.iter_mut().skip(first + 1).filter(|g| has_peal(g)) {
+                if let Some(handlers) = group["hooks"].as_array_mut() {
+                    handlers.retain(|h| !is_peal_handler(h));
+                    duplicates = true;
+                }
+            }
+            groups.retain(|group| {
+                group["hooks"]
+                    .as_array()
+                    .is_none_or(|handlers| !handlers.is_empty())
+            });
+        }
+        let existing = groups.iter_mut().find(|group| has_peal(group));
         let change = match existing {
             Some(group) => {
                 let mut changed = false;
@@ -113,7 +148,7 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
                     *current = wanted;
                     changed = true;
                 }
-                if changed {
+                if changed || duplicates {
                     Change::Updated
                 } else {
                     Change::Unchanged
@@ -241,6 +276,52 @@ mod tests {
         let stop = settings["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
         assert_eq!(stop[0]["hooks"][0]["command"], "other.sh");
+    }
+
+    #[test]
+    fn a_quote_in_the_path_is_escaped_for_the_shell() {
+        let command = hook_command("/Users/me/Kerim's Apps/Peal.app/Contents/MacOS/peal");
+        assert_eq!(
+            command,
+            r"'/Users/me/Kerim'\''s Apps/Peal.app/Contents/MacOS/peal' hook"
+        );
+        assert!(is_peal(&command));
+        let out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                &format!("printf %s {}", command.trim_end_matches(" hook")),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "/Users/me/Kerim's Apps/Peal.app/Contents/MacOS/peal"
+        );
+    }
+
+    #[test]
+    fn a_second_peal_handler_for_an_event_is_removed() {
+        let mut settings = json!({ "hooks": { "Stop": [
+            { "hooks": [{ "type": "command", "command": "'/old/Peal.app/Contents/MacOS/peal' hook" }] },
+            { "hooks": [
+                { "type": "command", "command": "other.sh" },
+                { "type": "command", "command": "'/older/Peal.app/Contents/MacOS/peal' hook" }
+            ] },
+            { "hooks": [{ "type": "command", "command": "peal hook" }] }
+        ] } });
+        let changes = merge(&mut settings, CMD).unwrap();
+        assert!(changes.contains(&("Stop", Change::Updated)));
+        let stop = settings["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2);
+        assert_eq!(stop[0]["hooks"][0]["command"], CMD);
+        assert_eq!(stop[1]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(stop[1]["hooks"][0]["command"], "other.sh");
+        assert!(
+            merge(&mut settings, CMD)
+                .unwrap()
+                .iter()
+                .all(|(_, c)| *c == Change::Unchanged)
+        );
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Activity, Hold};
+use crate::claude::{Activity, Call, Hold};
 
 /// A working session that has gone quiet this long is assumed dead (a crash
 /// skips `SessionEnd`), so it stops counting as working.
@@ -19,9 +19,9 @@ const WAITING_STALE: Duration = Duration::from_secs(60 * 60);
 const FINISHED_STALE: Duration = Duration::from_secs(10 * 60);
 /// A paused track stays in the notch this long, then leaves it and the panel.
 const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
-/// `PreToolUse` runs async, so it can land just after the `PermissionRequest`
-/// for the same call. Within this window it's that echo, not new work.
-const ECHO: Duration = Duration::from_secs(2);
+/// Async hooks can land after `SessionEnd`; for this long they don't bring
+/// the session back.
+const ENDED_FOR: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -34,7 +34,8 @@ pub enum SessionState {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SessionEvent {
     pub id: String,
-    pub cwd: String,
+    /// Where the session was started; see [`crate::claude::session_folder`].
+    pub folder: String,
     pub host: Option<String>,
     /// Only worked out for the events where it can change; `None` keeps the
     /// last one.
@@ -42,11 +43,28 @@ pub struct SessionEvent {
     /// What it's doing or waiting on, such as `Bash: npm test`.
     pub detail: Option<String>,
     pub hold: Hold,
+    /// The tool call the event is about, if any.
+    pub call: Option<Call>,
+}
+
+impl SessionEvent {
+    /// Whether this event means the call the session waits on was answered.
+    fn releases(&self, waiting_on: &Call) -> bool {
+        match self.hold {
+            Hold::Request { .. } | Hold::Release => true,
+            Hold::Reminder => false,
+            Hold::ToolStart => self
+                .call
+                .as_ref()
+                .is_some_and(|call| call.agent == waiting_on.agent && !call.same(waiting_on)),
+            Hold::ToolEnd => self.call.as_ref().is_some_and(|call| call.same(waiting_on)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct Session {
-    cwd: String,
+    folder: String,
     host: Option<String>,
     title: Option<String>,
     detail: Option<String>,
@@ -54,8 +72,13 @@ struct Session {
     /// When it entered its current state, for "waiting 2 min".
     since: Instant,
     last_event: Instant,
+    /// The tool call a waiting session waits on.
+    call: Option<Call>,
     /// Until when the notch can answer its permission request.
     approval: Option<Instant>,
+    /// Which request that is: a new one in the same session is a new
+    /// decision, and an answer meant for the old one mustn't reach it.
+    request: u64,
 }
 
 impl Session {
@@ -76,9 +99,11 @@ pub struct SessionRow {
     pub state: SessionState,
     pub age: Duration,
     pub host: Option<String>,
-    pub cwd: String,
+    pub folder: String,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
+    /// The request Allow and Deny would answer.
+    pub request: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -143,28 +168,45 @@ pub struct PanelModel {
 #[derive(Default)]
 pub struct Store {
     sessions: HashMap<String, Session>,
+    /// Sessions that ended, and when.
+    ended: HashMap<String, Instant>,
     music: Option<Music>,
+    requests: u64,
 }
 
 impl Store {
     pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) {
+        if event.id.is_empty() {
+            return;
+        }
         let state = match activity {
             Activity::Ended => {
                 self.sessions.remove(&event.id);
+                self.ended.insert(event.id, now);
                 return;
             }
-            Activity::Started | Activity::Working => SessionState::Working,
+            // A session that has just started (or resumed, or compacted)
+            // isn't doing anything yet: it keeps whatever state it had.
+            Activity::Started => {
+                self.ended.remove(&event.id);
+                if let Some(session) = self.sessions.get_mut(&event.id) {
+                    session.last_event = now;
+                    session.title = event.title.or(session.title.take());
+                }
+                return;
+            }
+            _ if self.ended.contains_key(&event.id) => return,
+            Activity::Working => SessionState::Working,
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
         };
         if let Some(waiting) = self.sessions.get_mut(&event.id)
             && waiting.state == SessionState::Waiting
-            && state == SessionState::Working
-            && event.detail.is_some()
-            && event.detail == waiting.detail
-            && now.duration_since(waiting.since) < ECHO
+            && let Some(call) = &waiting.call
+            && !event.releases(call)
         {
             waiting.last_event = now;
+            waiting.title = event.title.or(waiting.title.take());
             return;
         }
         let previous = self.sessions.remove(&event.id);
@@ -173,14 +215,14 @@ impl Store {
             _ => now,
         };
         let approval = match event.hold {
-            Hold::Start => Some(now + APPROVAL_WAIT),
-            Hold::Keep => previous.as_ref().and_then(|p| p.approval),
-            Hold::Release => None,
+            Hold::Request { answerable: true } => Some(now + APPROVAL_WAIT),
+            _ => None,
         };
+        self.requests += 1;
         self.sessions.insert(
             event.id,
             Session {
-                cwd: event.cwd,
+                folder: event.folder,
                 host: event
                     .host
                     .or_else(|| previous.as_ref().and_then(|p| p.host.clone())),
@@ -189,9 +231,38 @@ impl Store {
                 state,
                 since,
                 last_event: now,
+                call: event.call.filter(|_| state == SessionState::Waiting),
                 approval,
+                request: self.requests,
             },
         );
+    }
+
+    /// A title worked out after the event that asked for it.
+    pub fn set_title(&mut self, id: &str, title: String) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.title = Some(title);
+        }
+    }
+
+    pub fn state(&self, id: &str, now: Instant) -> Option<(SessionState, Duration)> {
+        self.sessions
+            .get(id)
+            .map(|s| (s.state, now.duration_since(s.since)))
+    }
+
+    /// The hook holding this request went away, or answering from the notch
+    /// was switched off: the editor's prompt is the only way to answer now.
+    pub fn let_go(&mut self, id: &str) {
+        if let Some(session) = self.sessions.get_mut(id) {
+            session.approval = None;
+        }
+    }
+
+    pub fn let_go_all(&mut self) {
+        for session in self.sessions.values_mut() {
+            session.approval = None;
+        }
     }
 
     /// Whether the notch can still answer this session's permission request.
@@ -202,13 +273,15 @@ impl Store {
     }
 
     /// Allow or Deny was pressed: the session carries on, as it will once
-    /// Claude Code reads the answer. False if the request has already gone.
-    pub fn answer(&mut self, id: &str, now: Instant) -> bool {
-        if !self.holds(id, now) {
+    /// Claude Code reads the answer. False if that request has already gone,
+    /// even if another has taken its place.
+    pub fn answer(&mut self, id: &str, request: u64, now: Instant) -> bool {
+        if !self.holds(id, now) || self.sessions[id].request != request {
             return false;
         }
         let session = self.sessions.get_mut(id).expect("held sessions exist");
         session.approval = None;
+        session.call = None;
         session.state = SessionState::Working;
         session.since = now;
         session.last_event = now;
@@ -296,14 +369,15 @@ impl Store {
             .live(now)
             .map(|(id, s)| SessionRow {
                 id: id.clone(),
-                project: project_name(&s.cwd),
+                project: project_name(&s.folder),
                 title: s.title.clone(),
                 detail: s.detail.clone(),
                 state: s.state,
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
-                cwd: s.cwd.clone(),
+                folder: s.folder.clone(),
                 approval: s.approval_left(now),
+                request: s.approval_left(now).map(|_| s.request),
             })
             .collect();
         let rank = |state| match state {
@@ -360,11 +434,25 @@ impl Store {
     pub fn prune(&mut self, now: Instant) {
         self.sessions
             .retain(|_, s| now.duration_since(s.last_event) < stale_after(s.state));
+        self.ended
+            .retain(|_, at| now.duration_since(*at) < ENDED_FOR);
     }
 }
 
-pub fn project_name(cwd: &str) -> String {
-    cwd.rsplit('/')
+/// How a session is named in its row and its arrivals. Two untitled
+/// sessions in one project still differ by their ID.
+pub fn session_name(folder: &str, title: Option<&str>, id: &str) -> String {
+    let project = project_name(folder);
+    match title {
+        Some(title) => format!("{project} · {title}"),
+        None if id.is_empty() => project,
+        None => format!("{project} · {}", id.chars().take(8).collect::<String>()),
+    }
+}
+
+pub fn project_name(folder: &str) -> String {
+    folder
+        .rsplit('/')
         .find(|part| !part.is_empty())
         .unwrap_or("Claude Code")
         .to_string()
@@ -386,10 +474,10 @@ mod tests {
         NotchModel::Wings { left, right }
     }
 
-    fn event(id: &str, cwd: &str) -> SessionEvent {
+    fn event(id: &str, folder: &str) -> SessionEvent {
         SessionEvent {
             id: id.into(),
-            cwd: cwd.into(),
+            folder: folder.into(),
             ..Default::default()
         }
     }
@@ -472,11 +560,44 @@ mod tests {
         let mut store = Store::default();
         let now = Instant::now();
         store.apply(event("a", "/p/peal"), Activity::Working, now);
-        store.apply(event("b", "/p/api"), Activity::Started, now);
+        store.apply(event("b", "/p/api"), Activity::Working, now);
         assert_eq!(
             store.model(now),
             wings(Left::Claude { needs_you: false }, Right::Working(2))
         );
+    }
+
+    #[test]
+    fn a_session_that_just_started_is_not_working_yet() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Started, now);
+        assert_eq!(store.model(now), NotchModel::Idle);
+        assert!(store.panel(now).sessions.is_empty());
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        store.apply(event("a", "/p/peal"), Activity::Started, now);
+        assert_eq!(store.panel(now).sessions[0].state, SessionState::Finished);
+    }
+
+    #[test]
+    fn events_after_the_end_do_not_bring_a_session_back_but_a_resume_does() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(event("a", "/p/peal"), Activity::Ended, t0);
+        store.apply(event("a", "/p/peal"), Activity::Finished, t0);
+        assert!(store.panel(t0).sessions.is_empty());
+        store.apply(event("a", "/p/peal"), Activity::Started, t0);
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        assert_eq!(store.panel(t0).sessions.len(), 1);
+    }
+
+    #[test]
+    fn events_without_a_session_id_are_ignored() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.apply(held(""), Activity::Waiting, now);
+        assert!(store.panel(now).sessions.is_empty());
     }
 
     #[test]
@@ -572,11 +693,34 @@ mod tests {
         assert_eq!(row.project, "peal");
     }
 
+    fn bash(command: &str, agent: Option<&str>) -> Option<Call> {
+        Some(Call {
+            agent: agent.map(String::from),
+            tool: "Bash".into(),
+            input: serde_json::json!({ "command": command }),
+        })
+    }
+
+    fn tool(id: &str, hold: Hold, call: Option<Call>) -> SessionEvent {
+        SessionEvent {
+            hold,
+            call,
+            ..event(id, "/p/peal")
+        }
+    }
+
+    fn request(id: &str, store: &Store) -> u64 {
+        store.sessions[id].request
+    }
+
     fn held(id: &str) -> SessionEvent {
         SessionEvent {
             detail: Some("Bash: git push".into()),
-            hold: Hold::Start,
-            ..event(id, "/p/peal")
+            ..tool(
+                id,
+                Hold::Request { answerable: true },
+                bash("git push", None),
+            )
         }
     }
 
@@ -591,7 +735,7 @@ mod tests {
         let late = t0 + APPROVAL_WAIT;
         assert!(!store.holds("a", late));
         assert_eq!(store.panel(late).sessions[0].approval, None);
-        assert!(!store.answer("a", late));
+        assert!(!store.answer("a", request("a", &store), late));
     }
 
     #[test]
@@ -600,12 +744,25 @@ mod tests {
         let t0 = Instant::now();
         store.apply(held("a"), Activity::Waiting, t0);
         let t1 = t0 + Duration::from_secs(5);
-        assert!(store.answer("a", t1));
+        let first = request("a", &store);
+        assert!(store.answer("a", first, t1));
         assert!(!store.holds("a", t1));
         let row = &store.panel(t1).sessions[0];
         assert_eq!(row.state, SessionState::Working);
         assert_eq!(row.age, Duration::ZERO);
-        assert!(!store.answer("a", t1));
+        assert!(!store.answer("a", first, t1));
+    }
+
+    #[test]
+    fn an_answer_for_a_replaced_request_is_refused() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let old = request("a", &store);
+        store.apply(held("a"), Activity::Waiting, t0);
+        assert!(!store.answer("a", old, t0));
+        assert!(store.holds("a", t0));
+        assert!(store.answer("a", request("a", &store), t0));
     }
 
     #[test]
@@ -613,10 +770,7 @@ mod tests {
         let mut store = Store::default();
         let t0 = Instant::now();
         store.apply(held("a"), Activity::Waiting, t0);
-        let reminder = SessionEvent {
-            hold: Hold::Keep,
-            ..event("a", "/p/peal")
-        };
+        let reminder = tool("a", Hold::Reminder, None);
         store.apply(reminder, Activity::Waiting, t0 + Duration::from_secs(6));
         assert!(store.holds("a", t0 + Duration::from_secs(6)));
         let t1 = t0 + Duration::from_secs(20);
@@ -633,17 +787,68 @@ mod tests {
         let mut store = Store::default();
         let t0 = Instant::now();
         store.apply(held("a"), Activity::Waiting, t0);
-        let echo = SessionEvent {
-            detail: Some("Bash: git push".into()),
-            ..event("a", "/p/peal")
-        };
-        let t1 = t0 + Duration::from_millis(300);
-        store.apply(echo.clone(), Activity::Working, t1);
+        let echo = tool("a", Hold::ToolStart, bash("git push", None));
+        let t1 = t0 + Duration::from_secs(3);
+        store.apply(echo, Activity::Working, t1);
         assert!(store.holds("a", t1));
-        assert_eq!(store.panel(t1).sessions[0].state, SessionState::Waiting);
-        let t2 = t0 + ECHO;
-        store.apply(echo, Activity::Working, t2);
-        assert!(!store.holds("a", t2));
+        let row = &store.panel(t1).sessions[0];
+        assert_eq!(row.state, SessionState::Waiting);
+        assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
+    }
+
+    #[test]
+    fn sibling_tool_events_and_subagents_do_not_release_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let parallel = tool("a", Hold::ToolEnd, bash("ls", None));
+        store.apply(parallel, Activity::Working, t0);
+        let subagent = tool("a", Hold::ToolStart, bash("cargo test", Some("agent-1")));
+        store.apply(subagent, Activity::Working, t0);
+        assert!(store.holds("a", t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
+    }
+
+    #[test]
+    fn its_own_call_finishing_or_the_agent_moving_on_releases_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let done = tool("a", Hold::ToolEnd, bash("git push", None));
+        store.apply(done, Activity::Working, t0);
+        assert!(!store.holds("a", t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+
+        // Denied in the editor: no PostToolUse, the agent just carries on.
+        store.apply(held("b"), Activity::Waiting, t0);
+        let next = tool("b", Hold::ToolStart, bash("git status", None));
+        store.apply(next, Activity::Working, t0);
+        assert!(!store.holds("b", t0));
+    }
+
+    #[test]
+    fn a_request_the_notch_cannot_answer_still_waits_on_its_call() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let unheld = SessionEvent {
+            hold: Hold::Request { answerable: false },
+            ..held("a")
+        };
+        store.apply(unheld, Activity::Waiting, t0);
+        assert!(!store.holds("a", t0));
+        let echo = tool("a", Hold::ToolStart, bash("git push", None));
+        store.apply(echo, Activity::Working, t0);
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
+    }
+
+    #[test]
+    fn letting_go_keeps_the_session_waiting() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        store.let_go("a");
+        assert!(!store.holds("a", t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
     }
 
     #[test]

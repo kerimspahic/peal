@@ -19,11 +19,12 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
-use dispatch2::{DispatchQueue, DispatchTime};
+use dispatch2::{DispatchObject, DispatchQueue, DispatchRetained, DispatchSource, DispatchTime};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
@@ -47,14 +48,15 @@ struct App {
     pills: Vec<pill::Pill>,
     deduper: Deduper,
     /// Permission requests the notch can answer, by session: each sender
-    /// reaches the connection thread holding that hook open. Dropping one
-    /// releases its hook with no decision.
-    held: HashMap<String, mpsc::Sender<Decision>>,
+    /// reaches the connection thread holding that hook open, numbered so a
+    /// late word about a replaced request can't touch its successor.
+    /// Dropping one releases its hook with no decision.
+    held: HashMap<String, (u64, mpsc::Sender<Decision>)>,
     config: Config,
     watch: Option<watch::Watch>,
-    /// Bumped whenever an expiry timer is scheduled; older timers see a
-    /// different value and do nothing.
-    timer: u64,
+    /// Re-armed on every refresh rather than queueing a new wake-up each
+    /// time, so a burst of hooks leaves one pending timer, not one per hook.
+    expiry: DispatchRetained<DispatchSource>,
 }
 
 thread_local! {
@@ -84,7 +86,7 @@ fn main() {
         held: HashMap::new(),
         config: load_config().unwrap_or_default(),
         watch: config::path().map(|path| watch::Watch::new(&path, config_changed)),
-        timer: 0,
+        expiry: expiry_timer(),
     }));
     // A window ordered in before the app finishes launching never joins other
     // apps' full-screen Spaces, so the notch is built on the first run-loop turn.
@@ -153,6 +155,9 @@ fn set_config(app: &mut App, config: Config) {
     if !config.claude.enabled {
         app.store.clear_sessions();
     }
+    if !config.claude.approve_from_notch {
+        app.store.let_go_all();
+    }
     app.config = config;
     if let Some(notch) = &mut app.notch {
         notch.configure(&app.config);
@@ -184,10 +189,14 @@ fn reveal_config(config: &Config) {
     if !path.exists() {
         save_config(config);
     }
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(&path)
-        .status();
+    // Off the main thread: `open` can take a while, and the notch must not
+    // freeze for it.
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&path)
+            .status();
+    });
 }
 
 /// Displays change (lid closed, monitor plugged in, resolution): rebuild the
@@ -235,20 +244,35 @@ fn refresh(app: &mut App) {
         (None, true) => Some(Duration::from_secs(30)),
         (expiry, false) => expiry,
     };
-    let Some(wait) = wait else {
-        return;
+    let when = match wait {
+        Some(wait) => {
+            DispatchTime::try_from(wait + Duration::from_millis(50)).unwrap_or(DispatchTime::NOW)
+        }
+        None => DispatchTime::FOREVER,
     };
-    app.timer += 1;
-    let timer = app.timer;
-    let when =
-        DispatchTime::try_from(wait + Duration::from_millis(50)).unwrap_or(DispatchTime::NOW);
-    let _ = DispatchQueue::main().after(when, move || {
-        with_app(|app| {
-            if app.timer == timer {
-                refresh(app);
-            }
-        });
-    });
+    app.expiry.set_timer(when, DispatchTime::FOREVER.0, 0);
+}
+
+/// A one-shot main-queue timer that refreshes when it fires. It starts
+/// disarmed; `refresh` arms it.
+fn expiry_timer() -> DispatchRetained<DispatchSource> {
+    // SAFETY: the timer type takes no handle or mask, and the main queue
+    // outlives the source.
+    let source = unsafe {
+        DispatchSource::new(
+            (&raw const dispatch2::_dispatch_source_type_timer).cast_mut(),
+            0,
+            0,
+            Some(DispatchQueue::main()),
+        )
+    };
+    let fire = RcBlock::new(|| with_app(refresh));
+    // SAFETY: dispatch copies the block, and it runs on the main queue, where
+    // the app lives.
+    unsafe { source.set_event_handler_with_block(RcBlock::as_ptr(&fire)) };
+    source.set_timer(DispatchTime::FOREVER, DispatchTime::FOREVER.0, 0);
+    source.resume();
+    source
 }
 
 /// Hover, clicks, buttons and timers on the notch. Always handled on a later
@@ -258,18 +282,25 @@ pub fn notch_event(event: notch::Event) {
         let mut effect = None;
         with_app(|app| {
             if let Some(notch) = &mut app.notch {
+                let was_open = notch.is_open();
                 effect = notch.handle(event);
+                // Opening or closing changes whether the ages need ticking.
+                if notch.is_open() != was_open {
+                    refresh(app);
+                }
             }
-            // Opening or closing changes whether the ages need ticking.
-            refresh(app);
         });
         match effect {
             Some(notch::Effect::Activate { bundle_id, folder }) => {
                 notifier::activate(&banner::Activate { bundle_id, folder });
             }
             Some(notch::Effect::Spotify(command)) => spotify_bridge::control(command),
-            Some(notch::Effect::Answer { session, decision }) => {
-                with_app(|app| answer(app, &session, decision));
+            Some(notch::Effect::Answer {
+                session,
+                request,
+                decision,
+            }) => {
+                with_app(|app| answer(app, &session, request, decision));
             }
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
@@ -278,14 +309,28 @@ pub fn notch_event(event: notch::Event) {
     });
 }
 
-fn answer(app: &mut App, session: &str, decision: Decision) {
-    let sender = app.held.remove(session);
-    if app.store.answer(session, Instant::now())
-        && let Some(sender) = sender
-    {
+fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
+    if !app.store.answer(session, request, Instant::now()) {
+        return;
+    }
+    if let Some((_, sender)) = app.held.remove(session) {
         let _ = sender.send(decision);
     }
     refresh(app);
+}
+
+/// The hook holding a request open went away before an answer.
+fn hook_gone(session: String, request: u64) {
+    with_app(|app| {
+        if app
+            .held
+            .get(&session)
+            .is_some_and(|(held, _)| *held == request)
+        {
+            app.store.let_go(&session);
+            refresh(app);
+        }
+    });
 }
 
 pub fn notch_settled(generation: u64) {
@@ -378,44 +423,137 @@ pub fn art_ready(track_id: String, art: PathBuf) {
 /// both. Worked out on the connection's thread.
 struct Prepared {
     session: Option<(SessionEvent, Activity)>,
-    banner: Option<(Banner, bool)>,
+    banner: Option<Pending>,
 }
 
-/// Runs on the connection's thread, so reading a long transcript never stalls
-/// the main thread. State and dedupe live on the main thread only. A
+/// A banner whose title may still need the transcript.
+struct Pending {
+    alert: Option<claude::Alert>,
+    notify: Option<Banner>,
+    folder: String,
+    host: Option<String>,
+    /// From the payload, when the user named the session.
+    title: Option<String>,
+    transcript: Option<String>,
+    /// An idle prompt, sent a minute after a turn ends.
+    idle: bool,
+}
+
+static REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+/// Runs on the connection's thread. The state change goes to the main
+/// thread at once, so a slow transcript read never lets a later event
+/// overtake this one; the title follows, then the banner that shows it. A
 /// permission request the notch can answer keeps this thread, and its hook,
 /// waiting for Allow or Deny; every other connection closes on return.
 fn on_message(message: Message, connection: socket::Connection) {
     let prepared = prepare(message);
-    let holds = matches!(&prepared.session, Some((event, _)) if event.hold == Hold::Start);
+    let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
+    let session_id = prepared.session.as_ref().map(|(event, _)| event.id.clone());
+    let holds = matches!(&prepared.session,
+        Some((event, _)) if event.hold == Hold::Request { answerable: true });
+    // Set on the main thread before the banner is built there: whether
+    // Claude Code is on, and whether this is an idle prompt for a turn whose
+    // Finished arrival has already been shown.
+    let announce = Arc::new(AtomicBool::new(true));
     let (answer, answered) = mpsc::channel();
-    DispatchQueue::main().exec_async(move || {
-        with_app(|app| {
-            if let Some((mut event, activity)) = prepared.session
-                && app.config.claude.enabled
-            {
-                if !app.config.claude.approve_from_notch {
-                    event.hold = Hold::Release;
+    {
+        let announce = announce.clone();
+        let session = prepared.session;
+        let idle = prepared.banner.as_ref().is_some_and(|b| b.idle);
+        DispatchQueue::main().exec_async(move || {
+            with_app(|app| {
+                if !app.config.claude.enabled && session.is_some() {
+                    announce.store(false, Ordering::Relaxed);
+                    return;
+                }
+                let Some((mut event, activity)) = session else {
+                    return;
+                };
+                let now = Instant::now();
+                if idle
+                    && matches!(
+                        app.store.state(&event.id, now),
+                        Some((store::SessionState::Finished, _))
+                    )
+                {
+                    announce.store(false, Ordering::Relaxed);
+                }
+                if !app.config.claude.approve_from_notch
+                    && let Hold::Request { answerable } = &mut event.hold
+                {
+                    *answerable = false;
                 }
                 let id = event.id.clone();
-                let holds = event.hold == Hold::Start;
-                app.store.apply(event, activity, Instant::now());
-                if holds {
-                    app.held.insert(id, answer);
+                let holds = event.hold == Hold::Request { answerable: true };
+                app.store.apply(event, activity, now);
+                if holds && app.store.holds(&id, now) {
+                    app.held.insert(id, (request, answer));
                 }
                 refresh(app);
-            }
-            if let Some((banner, dedupe)) = prepared.banner
-                && (!dedupe || app.deduper.admit(&banner.thread, Instant::now()))
-            {
-                announce_in(app, banner);
-            }
+            });
         });
-    });
-    // A little past the store's deadline, which starts once the main thread
-    // has the request, so a last-second Allow still lands.
-    if holds && let Ok(decision) = answered.recv_timeout(APPROVAL_WAIT + Duration::from_secs(1)) {
-        connection.answer(decision);
+    }
+    if let Some(pending) = prepared.banner {
+        let title = pending.title.clone().or_else(|| {
+            let file = std::fs::File::open(pending.transcript.as_deref()?).ok()?;
+            title::session_title(std::io::BufReader::new(file))
+        });
+        let session_id = session_id.clone();
+        DispatchQueue::main().exec_async(move || {
+            with_app(|app| {
+                if let (Some(id), Some(title)) = (&session_id, &title) {
+                    app.store.set_title(id, title.clone());
+                    refresh(app);
+                }
+                if !announce.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (banner, dedupe, always) = match (pending.notify, pending.alert) {
+                    (Some(banner), _) => (banner, false, false),
+                    (None, Some(alert)) => {
+                        let always = alert.kind == claude::Kind::Approval;
+                        let banner =
+                            Banner::from_alert(alert, &pending.folder, title, pending.host);
+                        (banner, true, always)
+                    }
+                    (None, None) => return,
+                };
+                if !dedupe || app.deduper.admit(&banner.thread, always, Instant::now()) {
+                    announce_in(app, banner);
+                }
+            });
+        });
+    }
+    if holds && let Some(session) = session_id {
+        wait_for_answer(connection, answered, session, request);
+    }
+}
+
+/// A little past the store's deadline, which starts once the main thread
+/// has the request, so a last-second Allow still lands. Checks every second
+/// that the hook is still there to hear it.
+fn wait_for_answer(
+    connection: socket::Connection,
+    answered: mpsc::Receiver<Decision>,
+    session: String,
+    request: u64,
+) {
+    let deadline = Instant::now() + APPROVAL_WAIT + Duration::from_secs(1);
+    loop {
+        match answered.recv_timeout(Duration::from_secs(1)) {
+            Ok(decision) => return connection.answer(decision),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                if connection.closed() {
+                    DispatchQueue::main().exec_async(move || hook_gone(session, request));
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -427,18 +565,32 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 fn prepare(message: Message) -> Prepared {
-    let (payload, host) = match message {
+    let (payload, host, project_dir) = match message {
         Message::Notify(notify) => {
             return Prepared {
                 session: None,
-                banner: Some((Banner::from_notify(notify), false)),
+                banner: Some(Pending {
+                    alert: None,
+                    notify: Some(Banner::from_notify(notify)),
+                    folder: String::new(),
+                    host: None,
+                    title: None,
+                    transcript: None,
+                    idle: false,
+                }),
             };
         }
-        Message::Hook { payload, host } => (payload, host),
+        Message::Hook {
+            payload,
+            host,
+            project_dir,
+        } => (payload, host, project_dir),
     };
     let field = |key: &str| payload.get(key).and_then(|v| v.as_str());
+    let folder = claude::session_folder(project_dir.as_deref(), field("cwd").unwrap_or_default());
     let alert = claude::alert(&payload);
     let activity = claude::activity(&payload);
+    let id = field("session_id").unwrap_or_default();
 
     // Reading the transcript costs a file read, so only the events where the
     // title can be new or a banner needs it pay for it; tool events reuse the
@@ -448,16 +600,8 @@ fn prepare(message: Message) -> Prepared {
             field("hook_event_name"),
             Some("SessionStart" | "UserPromptSubmit")
         );
-    let title = wants_title
-        .then(|| {
-            field("session_title").map(String::from).or_else(|| {
-                let transcript = std::fs::read_to_string(field("transcript_path")?).ok()?;
-                title::session_title(&transcript)
-            })
-        })
-        .flatten();
 
-    let session = activity.map(|activity| {
+    let session = activity.filter(|_| !id.is_empty()).map(|activity| {
         let detail = match &alert {
             Some(alert) => alert.detail.clone(),
             None if field("hook_event_name") == Some("PreToolUse") => {
@@ -466,15 +610,24 @@ fn prepare(message: Message) -> Prepared {
             None => None,
         };
         let event = SessionEvent {
-            id: field("session_id").unwrap_or_default().into(),
-            cwd: field("cwd").unwrap_or_default().into(),
+            id: id.into(),
+            folder: folder.clone(),
             host: host.clone(),
-            title: title.clone(),
+            title: field("session_title").map(String::from),
             detail,
             hold: claude::hold(&payload),
+            call: claude::call(&payload),
         };
         (event, activity)
     });
-    let banner = alert.map(|alert| (Banner::from_alert(alert, title, host), true));
+    let banner = wants_title.then(|| Pending {
+        alert,
+        notify: None,
+        folder,
+        host,
+        title: field("session_title").map(String::from),
+        transcript: field("transcript_path").map(String::from),
+        idle: field("notification_type") == Some("idle_prompt"),
+    });
     Prepared { session, banner }
 }

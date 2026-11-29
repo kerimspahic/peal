@@ -4,17 +4,22 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::ptr::NonNull;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send, sel};
-use objc2_app_kit::NSRunningApplication;
+use objc2_app_kit::{
+    NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+    NSWorkspaceDidTerminateApplicationNotification,
+};
 use objc2_foundation::{
     NSData, NSDictionary, NSDistributedNotificationCenter, NSNotification,
-    NSNotificationSuspensionBehavior, NSNumber, NSString, NSURL,
+    NSNotificationSuspensionBehavior, NSNumber, NSOperationQueue, NSString, NSURL,
 };
 
 use crate::notifier::string_for;
@@ -63,6 +68,36 @@ pub fn start() {
     }
     // Observers aren't retained by the center; this one lives as long as Peal.
     std::mem::forget(observer);
+    watch_quit();
+}
+
+/// Spotify posts Stopped when it quits normally, but nothing when it crashes
+/// or is force-quit; the workspace says so either way.
+fn watch_quit() {
+    let quit = RcBlock::new(|notification: NonNull<NSNotification>| {
+        let notification = unsafe { notification.as_ref() };
+        let bundle_id = notification.userInfo().and_then(|info| {
+            let key: &AnyObject = unsafe { NSWorkspaceApplicationKey };
+            let app = info.objectForKey(key)?;
+            app.downcast::<NSRunningApplication>()
+                .ok()?
+                .bundleIdentifier()
+        });
+        if bundle_id.is_some_and(|id| id.to_string() == spotify::BUNDLE_ID) {
+            crate::music_stopped();
+        }
+    });
+    let token = unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserverForName_object_queue_usingBlock(
+                Some(NSWorkspaceDidTerminateApplicationNotification),
+                None,
+                Some(&NSOperationQueue::mainQueue()),
+                &quit,
+            )
+    };
+    std::mem::forget(token);
 }
 
 fn parse(notification: &NSNotification) -> Option<Playback> {
@@ -74,13 +109,14 @@ fn parse(notification: &NSNotification) -> Option<Playback> {
         artist: field("Artist").unwrap_or_default(),
         album: field("Album").unwrap_or_default(),
         state: State::parse(&field("Player State")?)?,
-        // Spotify sends the duration in milliseconds and the position in seconds.
+        // Spotify sends the duration in milliseconds and the position in
+        // seconds. Any process can post this event, so a value no Duration
+        // can hold (infinite, NaN, huge) is dropped rather than trusted.
         duration: number_for(&info, "Duration")
             .filter(|ms| *ms > 0.0)
-            .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+            .and_then(|ms| Duration::try_from_secs_f64(ms / 1000.0).ok()),
         position: number_for(&info, "Playback Position")
-            .filter(|s| *s >= 0.0)
-            .map(Duration::from_secs_f64)
+            .and_then(|s| Duration::try_from_secs_f64(s).ok())
             .unwrap_or_default(),
     })
 }
@@ -134,15 +170,17 @@ fn on_playback(playback: Playback) {
 /// per track change, and the only reason Peal needs Automation permission.
 /// It runs as `osascript` rather than NSAppleScript, which is main-thread
 /// only. It's skipped when Spotify isn't running, because `tell` would launch
-/// it.
+/// it; the script checks again, since Spotify can quit after that check.
 fn artwork_url() -> Option<String> {
+    let id = spotify::BUNDLE_ID;
     let mut child = Command::new("/usr/bin/osascript")
         .args([
             "-e",
-            &format!(
-                "tell application id \"{}\" to artwork url of current track",
-                spotify::BUNDLE_ID
-            ),
+            &format!("if application id \"{id}\" is running then"),
+            "-e",
+            &format!("tell application id \"{id}\" to artwork url of current track"),
+            "-e",
+            "end if",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

@@ -307,11 +307,38 @@ pub fn load(path: &Path) -> io::Result<Config> {
 }
 
 /// Written whole and renamed into place, so a reader never sees half a file.
+/// A symlink (a config kept in dotfiles) is written through, not replaced,
+/// and a file that doesn't parse is kept beside the new one as
+/// `.invalid`, since the settings it held can't be carried over.
+/// Where a write to `path` should land: through a symlink, even one whose
+/// target doesn't exist yet.
+fn target(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    match std::fs::read_link(path) {
+        Ok(link) => path.parent().map_or(link.clone(), |dir| dir.join(&link)),
+        Err(_) => path.to_path_buf(),
+    }
+}
+
 pub fn save(config: &Config, path: &Path) -> io::Result<()> {
+    let path = target(path);
     std::fs::create_dir_all(path.parent().expect("the config path has a parent"))?;
+    if let Ok(bytes) = std::fs::read(&path)
+        && std::str::from_utf8(&bytes).map_or(true, |text| parse(text).is_err())
+    {
+        let kept = path.with_extension("json.invalid");
+        std::fs::copy(&path, &kept)?;
+        eprintln!(
+            "peal-agent: {} didn't parse; kept as {}",
+            path.display(),
+            kept.display()
+        );
+    }
     let temp = path.with_extension("json.tmp");
     std::fs::write(&temp, serde_json::to_string_pretty(config)? + "\n")?;
-    std::fs::rename(&temp, path)
+    std::fs::rename(&temp, &path)
 }
 
 #[cfg(test)]
@@ -354,6 +381,42 @@ mod tests {
         config.apply(Change::Sound(Kind::Finished, NO_SOUND.into()));
         save(&config, &path).unwrap();
         assert_eq!(load(&path).unwrap(), config);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_writes_through_a_symlink_and_keeps_a_file_that_did_not_parse() {
+        let dir = std::env::temp_dir().join(format!("peal-config-link-{}", std::process::id()));
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let real = dotfiles.join("peal.json");
+        std::fs::write(&real, b"{ \"oops\": \xe9 }").unwrap();
+        let link = dir.join("config.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save(&Config::default(), &link).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(load(&real).unwrap(), Config::default());
+        assert_eq!(
+            std::fs::read(dotfiles.join("peal.json.invalid")).unwrap(),
+            b"{ \"oops\": \xe9 }"
+        );
+
+        let dangling = dir.join("dangling.json");
+        std::os::unix::fs::symlink(dotfiles.join("new.json"), &dangling).unwrap();
+        save(&Config::default(), &dangling).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(load(&dotfiles.join("new.json")).unwrap(), Config::default());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -18,7 +18,11 @@ const USAGE: &str = "usage:
   peal install-hooks";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Lossy, not `args()`: that panics on an argument that isn't UTF-8.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     match args.first().map(String::as_str) {
         Some("notify") => match parse_notify(&args[1..]) {
             Ok(notify) => report(send(Message::Notify(notify)).map(drop)),
@@ -69,9 +73,18 @@ fn parse_notify(args: &[String]) -> Result<Notify, String> {
 fn read_hook() -> io::Result<Message> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
+    let mut payload: serde_json::Value = serde_json::from_str(&input)?;
+    // A tool's whole output, which can run to megabytes. Nothing in Peal
+    // reads it.
+    if let Some(fields) = payload.as_object_mut() {
+        fields.remove("tool_response");
+    }
     Ok(Message::Hook {
-        payload: serde_json::from_str(&input)?,
+        payload,
         host: std::env::var("__CFBundleIdentifier").ok(),
+        project_dir: std::env::var("CLAUDE_PROJECT_DIR")
+            .ok()
+            .filter(|dir| !dir.is_empty()),
     })
 }
 
@@ -121,6 +134,9 @@ fn send(message: Message) -> io::Result<UnixStream> {
     let mut line = serde_json::to_vec(&Envelope::new(message))?;
     line.push(b'\n');
     let mut stream = connect(&path)?;
+    // An agent that has stopped reading must not hold the hook, and so the
+    // Claude Code session, until Claude Code's own timeout.
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     stream.write_all(&line)?;
     Ok(stream)
 }

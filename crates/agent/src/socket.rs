@@ -1,11 +1,16 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
 use peal_proto::{Decision, Envelope, Message, PROTOCOL_VERSION, Reply, socket_path};
+
+/// Far past any real hook: the CLI drops `tool_response`, the only field
+/// that grows with a tool's output. A line longer than this is refused
+/// rather than read into memory.
+const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 /// The connection a message arrived on. Dropping it closes the connection,
 /// which a waiting CLI reads as "no answer".
@@ -21,6 +26,21 @@ impl Connection {
         if let Err(err) = self.0.write_all(&line) {
             eprintln!("peal-agent: answer not delivered: {err}");
         }
+    }
+
+    /// Whether the CLI hung up. It never sends more than its one line, so
+    /// anything readable is the end of the stream.
+    pub fn closed(&self) -> bool {
+        if self.0.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let closed = match (&self.0).read(&mut [0; 1]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(err) => err.kind() != io::ErrorKind::WouldBlock,
+        };
+        let _ = self.0.set_nonblocking(false);
+        closed
     }
 }
 
@@ -61,12 +81,16 @@ pub fn listen(on_message: fn(Message, Connection)) -> io::Result<()> {
 fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
-    if let Err(err) = BufReader::new(&stream).read_line(&mut line) {
+    if let Err(err) = BufReader::new((&stream).take(MAX_LINE)).read_line(&mut line) {
         eprintln!("peal-agent: read failed: {err}");
         return;
     }
     // A second agent probing whether this one is alive connects and sends nothing.
     if line.is_empty() {
+        return;
+    }
+    if !line.ends_with('\n') && line.len() as u64 >= MAX_LINE {
+        eprintln!("peal-agent: message over {MAX_LINE} bytes dropped");
         return;
     }
     match serde_json::from_str::<Envelope>(&line) {

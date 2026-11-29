@@ -39,6 +39,11 @@ pub enum Message {
         /// the `__CFBundleIdentifier` that macOS sets and hooks inherit.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+        /// The folder the session was started in, from the
+        /// `CLAUDE_PROJECT_DIR` that Claude Code gives its hooks. Unlike the
+        /// payload's `cwd`, it doesn't follow a `cd` in a Bash call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_dir: Option<String>,
     },
 }
 
@@ -121,11 +126,17 @@ mod tests {
     fn hook_payload_is_kept_verbatim() {
         let json = r#"{"v":1,"kind":"hook","payload":{"hook_event_name":"Stop","session_id":"abc","extra":[1,2]}}"#;
         let envelope: Envelope = serde_json::from_str(json).unwrap();
-        let Message::Hook { payload, host } = envelope.message else {
+        let Message::Hook {
+            payload,
+            host,
+            project_dir,
+        } = envelope.message
+        else {
             panic!("expected a hook message");
         };
         assert_eq!(payload["hook_event_name"], "Stop");
         assert_eq!(payload["extra"][1], 2);
         assert_eq!(host, None);
+        assert_eq!(project_dir, None);
     }
 }

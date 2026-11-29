@@ -4,9 +4,9 @@ A live strip around the MacBook notch for the things you're waiting on: the trac
 that's playing, and the Claude Code session that needs you.
 
 - **Now Playing for Spotify.** Spotify removed track-change notifications from its
-  macOS client. Peal shows the current track in the notch, opens into a small
-  player on hover, and posts a banner when the track changes. It's driven by
-  Spotify's own playback events, not by polling.
+  macOS client. Peal shows the current track's art in the notch, opens into a
+  small player on hover, and drops the notch down when the track changes. It's
+  driven by Spotify's own playback events, not by polling.
 - **Claude Code, at a glance.** Every running session in one place: which are
   working, which have finished, and which are waiting on you. Approve or deny a
   tool call from the notch without switching to the editor. It works the same for
@@ -17,10 +17,41 @@ that's playing, and the Claude Code session that needs you.
 No dock icon, no menu bar item, no preferences window. Settings sit behind a gear
 in the open notch and are saved to one JSON file.
 
+## What it looks like
+
+When something happens, the notch drops down for four seconds with what it was
+and plays the event's sound. Nothing is posted to Notification Center.
+
+![An approval request dropping down from the notch](docs/screenshots/arrival-approval.png)
+
+Then it folds into the wings either side of the camera. Green means a session is
+working, clay means one needs you; with music playing, the left wing shows the
+album art and the right one a level meter.
+
+![The notch at rest, with one session waiting](docs/screenshots/wings-waiting.png)
+
+Hover over the wings and it opens. The Claude Code tab lists every session:
+waiting first, oldest at the top, then working, then finished. A permission
+request shows the whole command, and Allow or Deny answers it from here while
+the editor's own prompt stays open; whichever you answer first wins. Return
+allows, Escape only closes, and nothing denies by default. A command too long
+to show in full can only be denied here, never allowed unseen.
+
+![The open notch: an approval with Allow and Deny, a working session and a finished one](docs/screenshots/panel.png)
+
+`peal notify` gives any script the same drop-down:
+
+![A script's notification in the notch](docs/screenshots/arrival-notify.png)
+
+The Music tab is a small player: art, track, a progress bar, and play/pause,
+next and previous. On screens without a notch, arrivals drop in as a pill under
+the menu bar instead.
+
 ## Status
 
-**Early development.** The skeleton builds and the CLI talks to the agent, but
-nothing is shown on screen yet. [ROADMAP.md](ROADMAP.md) has the build phases.
+**Early development.** Phases 1–7 of [ROADMAP.md](ROADMAP.md) are built: the
+notch, Spotify, Claude Code sessions and approvals, settings, and the pill on
+screens without a notch. Phase 8, getting it ready to share, is next.
 The design is in [BRIEF.md](BRIEF.md), and the architecture and the decisions
 behind it are in [DESIGN.md](DESIGN.md).
 
@@ -40,6 +71,20 @@ no redraws.
 The **CLI** is a separate, much smaller binary. Claude Code hooks call it with the
 hook's JSON on stdin; it passes that to the agent over a Unix socket and exits. For
 an approval it waits for your answer and hands it back to Claude Code.
+
+```
+Claude Code hook ─▶ peal hook ─▶ Unix socket ─▶ peal-agent ─▶ the notch
+                         ▲                          │
+                         └──── allow / deny ────────┘   (approvals only)
+```
+
+Every hook runs async except `PermissionRequest`, which waits up to four
+minutes for Allow or Deny. If the agent isn't running, can't be reached, or you
+answer in the editor instead, the hook exits quietly and Claude Code carries on
+as if Peal weren't installed: Peal never denies anything on its own, and never
+blocks a session. A held request is let go as soon as its own tool call runs
+(you allowed it in the editor), its agent moves on to another call (you denied
+it), or the session stops or ends.
 
 It works over full-screen apps. On a notched MacBook, full-screen windows leave
 the strip beside the notch black, so the notch extends straight into it.
@@ -122,9 +167,9 @@ cargo clippy --all-targets      # CI runs this with -D warnings
 pkill -x peal-agent; open -g --stderr /tmp/peal.log ~/Applications/Peal.app  # restart with a log
 ```
 
-Launch the agent through `open`, never by running the binary directly. macOS
-only grants notification permission to an app started by LaunchServices. Run
-directly, it gets "Notifications are not allowed for this application".
+Launch the agent through `open`, never by running the binary directly.
+`UNUserNotificationCenter` only works in an app started by LaunchServices; run
+directly, the agent aborts at launch.
 
 ## License
 

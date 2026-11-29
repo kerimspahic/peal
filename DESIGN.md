@@ -98,12 +98,19 @@ the panel after 350 ms, long enough to cross from a wing into the opening panel.
 the user set one, so Peal reads `transcript_path`. It uses the last
 `custom-title` entry, then the last `ai-title` (the generated name in the session
 list), then the first real prompt, then the first 8 characters of the session ID.
-The read happens on the connection's thread, never the main one.
+The read happens on the connection's thread, never the main one, a line at a
+time, and only after the event's state change has gone to the main thread: a
+transcript can run to 80 MB, and an event waiting on it would otherwise be
+overtaken by the next one. The title, and the banner that shows it, follow.
+Only Claude Code's own markup is stripped from a prompt; its tag names all
+have a hyphen (`<command-name>`), so `a < b`, `Vec<u8>` and `<div>` stay.
 
 **Hook payloads, from the hooks reference.** `Notification` carries
 `notification_type`. `permission_prompt` arrives about 6 s after the
 `PermissionRequest` for the same prompt, so Peal drops it as a repeat.
-`idle_prompt`, `elicitation_*` and `agent_needs_input` mean waiting. `Stop`
+`elicitation_*` and `agent_needs_input` mean waiting. `idle_prompt` comes a
+minute after a turn ends, or after an interrupt, which skips `Stop`: it means
+finished, and gets an arrival only if `Stop` didn't already give one. `Stop`
 carries `last_assistant_message`, and its first line becomes the banner body.
 Hooks inherit the parent environment, so `__CFBundleIdentifier` names the app
 the session runs in (checked: `com.microsoft.VSCode` from the extension). A click
@@ -132,12 +139,33 @@ connection, a timeout, an unreadable line, no agent) prints nothing and exits
 the agent, the connection's thread waits on a channel; the main thread keeps the
 sender per session, and the store keeps the deadline (240 s). After every
 change `refresh` drops each sender the store no longer holds, which releases
-that hook with no decision. That one rule covers answered in the editor (the
-next event releases it), timed out, ended and stale. Two events don't release:
-the `permission_prompt` notification, a reminder of the same prompt, and a
-`PreToolUse` for the same call landing up to 2 s late, because async hooks can
-arrive out of order. A second request in the same session replaces the first,
-which falls back to the editor. `AskUserQuestion` and `ExitPlanMode` are never
+that hook with no decision. That one rule covers answered in the editor,
+timed out, ended and stale. The connection's thread also checks each second
+that the CLI is still there; if it hung up, the request is let go.
+
+"Answered in the editor" has to be read from events that aren't about the
+request: Claude Code sends nothing when a prompt is answered. Subagents and
+parallel tool calls share the session's ID, so not every event will do. A
+session waiting on a call (`agent_id`, `tool_name` and `tool_input`; the
+request carries no `tool_use_id`; matched on the field that says what it does,
+such as `command` or `file_path`, since others like `description` can differ)
+stays waiting, and held, until one of:
+that call's `PostToolUse` (allowed), a `PreToolUse` from the same agent for a
+different call (denied, and it moved on), or `UserPromptSubmit`, `Stop`,
+`SessionEnd` or another notification. A `PostToolUse` for another call, any
+event from another agent, a late async `PreToolUse` for the same call and
+the `permission_prompt` reminder change nothing. A second request in the same
+session replaces the first, which falls back to the editor. Switching off
+"Approve from the notch" lets go of every held request.
+
+The detail Allow approves is shown whole: every line of the command, the full
+path for an edit (`~/…`), and the input of any other tool. It wraps in the
+panel, up to six lines when the canvas has room. If it still doesn't fit,
+the last line ends in an ellipsis and the notch offers only Deny: Allow would
+approve what you can't read, so that one is allowed in the editor. Every
+request has a number, and Allow and Deny (clicked or Return) carry the one
+that was on screen; an answer meant for a request that has since been
+replaced is dropped. `AskUserQuestion` and `ExitPlanMode` are never
 held: allowing them needs `updatedInput` with answers only the editor collects.
 The hook is synchronous with `"timeout": 300`; every other event stays async.
 Existing installs need `peal install-hooks` once more to pick that up.
@@ -146,7 +174,11 @@ Existing installs need `peal install-hooks` once more to pick that up.
 shows Deny on Escape. That makes the reflexive "get this out of my way" key
 refuse a tool call, so it only closes the notch. ⌃⌥Space (a Carbon hot key,
 which needs no permission) opens the Claude tab on the oldest request the
-notch can answer; ↑ and ↓ move between rows. The panel can become key only
+notch can answer; ↑ and ↓ move between rows. The keyboard is on a session,
+not a row number: rows reorder and leave as requests are answered elsewhere,
+and if the selected one goes, nothing is selected rather than whatever slid
+into its place. Buttons resolve their row to a session the same way. The
+panel can become key only
 while the shortcut has it open. If it could at any time, every click on the
 player would take the keyboard from the app you're typing in. Closing orders
 the panel out and straight back in, which hands key focus back to the app in
@@ -188,10 +220,15 @@ the edits the panel can make, and `route`, which decides for each event whether
 it drops down, becomes a banner, or stays quiet, and with which sound. Every key
 has a default. A file that doesn't parse leaves the running settings alone, so
 a typo never resets them. Peal writes the whole file and renames it into place;
-keys it doesn't know are dropped on that write. Two dispatch sources watch it:
-one on the folder, for editors that save by renaming a new file in, and one on
-the file, for writes in place, re-armed after every change because a renamed-in
-file is a new inode. Peal's own save comes back through the watch and changes
+keys it doesn't know are dropped on that write. A symlinked file is written
+through to its target, and a file that doesn't parse is copied to
+`config.json.invalid` before the gear's save replaces it. Two dispatch sources
+watch it: one on the folder, for editors that save by renaming a new file in,
+and one on the file, for writes in place. Both are re-armed after every
+change: a renamed-in file is a new inode, and a deleted folder can come back
+as a new one. While the folder is missing, the nearest folder above it is
+watched instead. A source is kept only if what it opened is still what's at
+the path once it's live, so a deletion racing the re-arm isn't missed. Peal's own save comes back through the watch and changes
 nothing. The panel applies its own edit before telling the owner, so the echo
 doesn't rebuild a switch while it's animating.
 
@@ -256,8 +293,8 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 - **Socket:** `std::os::unix::net::UnixListener` at
   `~/Library/Application Support/Peal/peal.sock`, mode `0600`, inside a `0700`
   directory, which is what keeps other users out. A second agent sees the
-  socket answering and exits. One short-lived thread per connection reads a single line
-  and hands it to the main queue. An approval keeps its connection open, and its
+  socket answering and exits. One short-lived thread per connection reads a single line,
+  up to 16 MB, and hands it to the main queue. An approval keeps its connection open, and its
   thread waits on a channel for the decision.
 - **Store:** plain Rust with no AppKit types. It holds the Claude sessions (keyed
   by `session_id`, with project, title, state, pending approval and last event
@@ -299,17 +336,21 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 
 | Event | What Peal does |
 |---|---|
-| `SessionStart` | Adds the session; project = basename of `cwd` |
+| `SessionStart` | Nothing until there is something to show: a session that has only started isn't working |
 | `UserPromptSubmit` | Marks it working; clears a stale "waiting" |
 | `PreToolUse` | Marks it working, with the tool name |
-| `PermissionRequest` | Marks it waiting and holds the hook (synchronous, 300 s timeout) until Allow, Deny, the next event for the session, or 240 s. Claude Code's own prompt shows in parallel, and the first answer wins |
-| `PostToolUse` | Clears waiting if it was answered elsewhere |
-| `Notification` | Question or idle prompt: marks it waiting |
+| `PermissionRequest` | Marks it waiting and holds the hook (synchronous, 300 s timeout) until Allow, Deny, an event that means it was answered elsewhere (see above), or 240 s. Claude Code's own prompt shows in parallel, and the first answer wins |
+| `PostToolUse` | Marks it working; for the call it waited on, that means it was answered elsewhere. The CLI drops `tool_response` before sending |
+| `Notification` | Question or elicitation: marks it waiting. Idle prompt: finished |
 | `Stop` | Marks it finished; it clears itself after 10 minutes |
-| `SessionEnd` | Removes the session |
+| `SessionEnd` | Removes the session; async events that land after it are ignored for 10 minutes |
 
-`peal install-hooks` merges these into `~/.claude/settings.json`. It keeps a
-backup and prints the diff.
+`peal install-hooks` merges these into `~/.claude/settings.json`. Before any
+change it copies the file to `settings.json.peal-backup-<unix time>` (with a
+`-1`, `-2`… if that name is taken), one per run, and it prints which events it added, updated or left alone. A second
+Peal handler for one event is removed. The file is rewritten by `serde_json`,
+which keeps key order and two-space indents (as Claude Code writes it) but
+not number spelling: `1e3` comes back as `1000.0`.
 
 If the agent isn't running, the CLI starts it (`open -g` on the bundle) and
 retries for up to a second. If that fails, it exits 0 with no output, so Claude
