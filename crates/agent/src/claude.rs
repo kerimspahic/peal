@@ -40,6 +40,44 @@ pub struct Alert {
     pub detail: Option<String>,
 }
 
+/// What a hook event means for the session's state in the notch, as opposed
+/// to [`alert`], which decides whether it gets a banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Activity {
+    Started,
+    Working,
+    Waiting,
+    Finished,
+    Ended,
+}
+
+pub fn activity(payload: &Value) -> Option<Activity> {
+    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+    Some(match field("hook_event_name")? {
+        "SessionStart" => Activity::Started,
+        "UserPromptSubmit" | "PostToolUse" => Activity::Working,
+        "PreToolUse" => match field("tool_name") {
+            Some("AskUserQuestion" | "ExitPlanMode") => Activity::Waiting,
+            _ => Activity::Working,
+        },
+        "PermissionRequest" => Activity::Waiting,
+        "Notification" => match field("notification_type") {
+            None
+            | Some(
+                "permission_prompt"
+                | "idle_prompt"
+                | "elicitation_dialog"
+                | "elicitation_url_dialog"
+                | "agent_needs_input",
+            ) => Activity::Waiting,
+            Some(_) => return None,
+        },
+        "Stop" => Activity::Finished,
+        "SessionEnd" => Activity::Ended,
+        _ => return None,
+    })
+}
+
 pub fn alert(payload: &Value) -> Option<Alert> {
     let field = |key: &str| payload.get(key).and_then(Value::as_str);
     let (kind, detail) = match field("hook_event_name")? {
@@ -127,6 +165,38 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         payload
+    }
+
+    #[test]
+    fn activity_follows_the_session_through_a_turn() {
+        let at = |event: &str, extra: Value| activity(&hook(event, extra));
+        assert_eq!(at("SessionStart", json!({})), Some(Activity::Started));
+        assert_eq!(at("UserPromptSubmit", json!({})), Some(Activity::Working));
+        assert_eq!(
+            at("PreToolUse", json!({"tool_name": "Bash"})),
+            Some(Activity::Working)
+        );
+        assert_eq!(
+            at("PermissionRequest", json!({"tool_name": "Bash"})),
+            Some(Activity::Waiting)
+        );
+        assert_eq!(
+            at("PostToolUse", json!({"tool_name": "Bash"})),
+            Some(Activity::Working)
+        );
+        assert_eq!(
+            at("PreToolUse", json!({"tool_name": "AskUserQuestion"})),
+            Some(Activity::Waiting)
+        );
+        assert_eq!(at("Stop", json!({})), Some(Activity::Finished));
+        assert_eq!(
+            at("SessionEnd", json!({"reason": "clear"})),
+            Some(Activity::Ended)
+        );
+        assert_eq!(
+            at("Notification", json!({"notification_type": "auth_success"})),
+            None
+        );
     }
 
     #[test]

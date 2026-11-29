@@ -37,5 +37,5 @@ cp -R "$app" "$HOME/Applications/"
 ln -sf "$HOME/Applications/Peal.app/Contents/MacOS/peal" "$HOME/.local/bin/peal"
 # Replace a running agent so the new build takes over straight away.
 pkill -x peal-agent || true
-open -gj "$HOME/Applications/Peal.app"
+open -g "$HOME/Applications/Peal.app"
 echo "Installed to ~/Applications/Peal.app and started it; CLI linked at ~/.local/bin/peal"

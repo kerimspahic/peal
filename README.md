@@ -107,7 +107,7 @@ picks up changes to the file while it runs, so the file can live in your dotfile
 cargo test                      # unit tests; none need a display
 cargo clippy --all-targets      # CI runs this with -D warnings
 ./build.sh install              # rebuild, reinstall and restart the agent
-pkill -x peal-agent; open -gj --stderr /tmp/peal.log ~/Applications/Peal.app  # restart with a log
+pkill -x peal-agent; open -g --stderr /tmp/peal.log ~/Applications/Peal.app  # restart with a log
 ```
 
 Launch the agent through `open`, never by running the binary directly. macOS

@@ -84,6 +84,27 @@ So Peal can hold the hook while you decide in the notch, and answering in the
 editor still works the whole time. The timeout only bounds how long a hook
 process lingers after you answered elsewhere.
 
+**Three things that each hide the notch without an error.** All three were
+found while building phase 3:
+
+- **Hidden launch.** `open -j` launches the app hidden, and a hidden app's windows
+  never show, whatever their level. Nothing launches Peal with `-j`, and the
+  agent calls `unhideWithoutActivation` at startup anyway.
+- **`hidesOnDeactivate`.** `NSPanel` defaults it to YES, and an accessory app is
+  never active, so it is set to NO.
+- **Full-screen Spaces.** The panel needs `CanJoinAllApplications` (macOS 13+) as
+  well as `CanJoinAllSpaces` and `FullScreenAuxiliary` to appear over another
+  app's full-screen window. It is also built on the first run-loop turn, not
+  before the app finishes launching.
+
+Verified over full-screen VS Code on a 16-inch MacBook Pro (notch 185×32 pt).
+
+**Wing contents use layers, not views.** The label is a `CATextLayer` with the
+system font at 11 pt semibold. At 12 pt, "2 waiting" needs a wing of about
+85 pt, past the ~70 pt budget, so the wing is 74 pt. Everything in the notch is
+a sublayer of one flipped root layer. That keeps the shape path and its
+contents in one coordinate space, and it keeps the meter in the render server.
+
 **One banner per moment.** A question fires `PreToolUse` and then a
 `Notification`. The first banner for a session wins, and anything else for it
 within 3 s is dropped.
@@ -146,10 +167,11 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
   depending on the config. The panel is borderless and non-activating, joins all
   Spaces, is allowed over full-screen apps, and sits above the menu bar. The shape
   is a `CAShapeLayer` path, and state changes animate it with `CASpringAnimation`.
-  The window is resized to fit each state, so clicks outside the shape reach
-  whatever is underneath. Text uses `NSTextField` with the system font, icons are
-  SF Symbols, and the controls are real `NSButton`, `NSSwitch` and
-  `NSSegmentedControl` in the dark appearance.
+  For now the window is fixed at its widest and ignores the mouse, so every
+  click passes through. Phase 4's hover needs clicks outside the shape to reach
+  whatever is underneath, so it will size the window to each state. Wing text
+  is a `CATextLayer` in the system font. The open panel's controls (phase 4) will
+  be real `NSButton`, `NSSwitch` and `NSSegmentedControl` in the dark appearance.
 - **Geometry:** the notch height comes from `NSScreen.safeAreaInsets.top`, and its
   width is the screen width minus `auxiliaryTopLeftArea` and
   `auxiliaryTopRightArea`. The panel recomputes on
@@ -185,7 +207,7 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 `peal install-hooks` merges these into `~/.claude/settings.json`. It keeps a
 backup and prints the diff.
 
-If the agent isn't running, the CLI starts it (`open -gj` on the bundle) and
+If the agent isn't running, the CLI starts it (`open -g` on the bundle) and
 retries for up to a second. If that fails, it exits 0 with no output, so Claude
 Code falls back to its own behaviour. The CLI never blocks a session for longer
 than the approval timeout.

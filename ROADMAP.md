@@ -13,7 +13,7 @@ like: [BRIEF.md](BRIEF.md).
 | 0. Skeleton | Workspace, socket, CLI, bundle build, CI | done |
 | 1. Claude Code banners | Hooks give real banners; the old notifier can go | done, in daily use |
 | 2. Spotify banners | Track-change banners with album art | built; art waits on the Automation prompt |
-| 3. The notch, closed | Wings show what's live, over full-screen apps too | |
+| 3. The notch, closed | Wings show what's live, over full-screen apps too | built; in daily use |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | |

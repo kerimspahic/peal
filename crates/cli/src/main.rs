@@ -82,7 +82,7 @@ fn connect(path: &Path) -> io::Result<UnixStream> {
         return Ok(stream);
     }
     let launched = Command::new("/usr/bin/open")
-        .args(["-g", "-j", "-b", BUNDLE_ID])
+        .args(["-g", "-b", BUNDLE_ID])
         .status()?;
     if !launched.success() {
         return Err(io::Error::other("Peal.app is not installed"));

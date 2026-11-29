@@ -4,12 +4,17 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-/// The events Peal turns into banners, with the tool matcher where one is needed.
+/// Every event the agent reads: the banner events, plus the ones that track a
+/// session's state for the notch. None needs a matcher.
 const HOOKS: &[(&str, Option<&str>)] = &[
+    ("SessionStart", None),
+    ("UserPromptSubmit", None),
+    ("PreToolUse", None),
     ("PermissionRequest", None),
-    ("PreToolUse", Some("AskUserQuestion|ExitPlanMode")),
+    ("PostToolUse", None),
     ("Notification", None),
     ("Stop", None),
+    ("SessionEnd", None),
 ];
 
 #[derive(Debug, PartialEq)]
@@ -81,17 +86,36 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(not_an_object)?;
-        let existing = groups.iter_mut().find_map(|group| {
+        let existing = groups.iter_mut().find(|group| {
             group["hooks"]
-                .as_array_mut()?
-                .iter_mut()
-                .find(|handler| handler["command"].as_str().is_some_and(is_peal))
+                .as_array()
+                .is_some_and(|handlers| handlers.iter().any(is_peal_handler))
         });
         let change = match existing {
-            Some(handler) if handler["command"] == command => Change::Unchanged,
-            Some(handler) => {
-                handler["command"] = command.into();
-                Change::Updated
+            Some(group) => {
+                let mut changed = false;
+                let current_matcher = group.get("matcher").and_then(Value::as_str);
+                if current_matcher != matcher {
+                    let group = group.as_object_mut().ok_or_else(not_an_object)?;
+                    match matcher {
+                        Some(matcher) => group.insert("matcher".into(), matcher.into()),
+                        None => group.remove("matcher"),
+                    };
+                    changed = true;
+                }
+                let handler = group["hooks"]
+                    .as_array_mut()
+                    .and_then(|handlers| handlers.iter_mut().find(|h| is_peal_handler(h)))
+                    .expect("the group was found by this handler");
+                if handler["command"] != command {
+                    handler["command"] = command.into();
+                    changed = true;
+                }
+                if changed {
+                    Change::Updated
+                } else {
+                    Change::Unchanged
+                }
             }
             None => {
                 let mut group = Map::new();
@@ -113,6 +137,10 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
     Ok(changes)
 }
 
+fn is_peal_handler(handler: &Value) -> bool {
+    handler["command"].as_str().is_some_and(is_peal)
+}
+
 fn is_peal(command: &str) -> bool {
     command.ends_with("/peal' hook") || command.ends_with("/peal hook") || command == "peal hook"
 }
@@ -130,11 +158,11 @@ mod tests {
         assert!(changes.iter().all(|(_, c)| *c == Change::Added));
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], CMD);
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["async"], true);
+        assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
         assert_eq!(
-            settings["hooks"]["PreToolUse"][0]["matcher"],
-            "AskUserQuestion|ExitPlanMode"
+            settings["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
+            CMD
         );
-        assert!(settings["hooks"]["Stop"][0].get("matcher").is_none());
     }
 
     #[test]
@@ -154,6 +182,18 @@ mod tests {
         let changes = merge(&mut settings, CMD).unwrap();
         assert!(changes.iter().all(|(_, c)| *c == Change::Updated));
         assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn drops_a_matcher_an_older_install_set() {
+        let mut settings = json!({ "hooks": { "PreToolUse": [{
+            "matcher": "AskUserQuestion|ExitPlanMode",
+            "hooks": [{ "type": "command", "command": CMD, "async": true }]
+        }] } });
+        let changes = merge(&mut settings, CMD).unwrap();
+        assert!(changes.contains(&("PreToolUse", Change::Updated)));
+        assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
+        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
     }
 
     #[test]

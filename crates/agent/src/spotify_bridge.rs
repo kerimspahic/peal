@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send, sel};
@@ -80,6 +81,7 @@ fn parse(notification: &NSNotification) -> Option<Playback> {
 /// and download run on a thread of their own: the first lookup waits on the
 /// Automation prompt, and a hung Spotify must never freeze Peal's UI.
 fn on_playback(playback: Playback) {
+    crate::music_changed(playback.track_id.clone(), playback.state == State::Playing);
     let Some(change) = TRACKER.with_borrow_mut(|tracker| tracker.update(&playback)) else {
         return;
     };
@@ -92,6 +94,10 @@ fn on_playback(playback: Playback) {
             .then(artwork_url)
             .flatten()
             .and_then(|url| cached_art(&playback.track_id, &url));
+        if let Some(art) = art.clone() {
+            let track_id = playback.track_id.clone();
+            DispatchQueue::main().exec_async(move || crate::art_ready(track_id, art));
+        }
         notifier::post(&spotify::banner(&playback, change, art));
     });
 }
