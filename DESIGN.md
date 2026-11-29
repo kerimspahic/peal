@@ -107,6 +107,36 @@ So Peal can hold the hook while you decide in the notch, and answering in the
 editor still works the whole time. The timeout only bounds how long a hook
 process lingers after you answered elsewhere.
 
+**Approvals: the agent holds the connection, the store holds the truth.**
+`peal hook` for a `PermissionRequest` keeps its socket open and waits up to
+250 s for one line back, `{"v":1,"decision":"allow"}` or `"deny"`, which it
+prints as `hookSpecificOutput.decision.behavior`. Anything else (a closed
+connection, a timeout, an unreadable line, no agent) prints nothing and exits
+0, so Claude Code's own prompt stays in charge; nothing denies by default. In
+the agent, the connection's thread waits on a channel; the main thread keeps the
+sender per session, and the store keeps the deadline (240 s). After every
+change `refresh` drops each sender the store no longer holds, which releases
+that hook with no decision. That one rule covers answered in the editor (the
+next event releases it), timed out, ended and stale. Two events don't release:
+the `permission_prompt` notification, a reminder of the same prompt, and a
+`PreToolUse` for the same call landing up to 2 s late, because async hooks can
+arrive out of order. A second request in the same session replaces the first,
+which falls back to the editor. `AskUserQuestion` and `ExitPlanMode` are never
+held: allowing them needs `updatedInput` with answers only the editor collects.
+The hook is synchronous with `"timeout": 300`; every other event stays async.
+Existing installs need `peal install-hooks` once more to pick that up.
+
+**Keyboard: Return allows, Escape closes, only a click denies.** The mock-up
+shows Deny on Escape. That makes the reflexive "get this out of my way" key
+refuse a tool call, so it only closes the notch. ⌃⌥Space (a Carbon hot key,
+which needs no permission) opens the Claude tab on the oldest request the
+notch can answer; ↑ and ↓ move between rows. The panel can become key only
+while the shortcut has it open. If it could at any time, every click on the
+player would take the keyboard from the app you're typing in. Closing orders
+the panel out and straight back in, which hands key focus back to the app in
+front, and re-pins it to Peal's space. Return closes the panel too, unless
+another request is still waiting.
+
 **Three things that each hide the notch without an error.** All three were
 found while building phase 3:
 
@@ -199,9 +229,10 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
   width is the screen width minus `auxiliaryTopLeftArea` and
   `auxiliaryTopRightArea`. The panel recomputes on
   `NSApplicationDidChangeScreenParametersNotification`.
-- **Input:** tracking areas handle hover. A Carbon `RegisterEventHotKey` handles the
-  global shortcut and needs no permission. The panel can become key without
-  activating Peal, so arrow keys and Return work while your app stays in front.
+- **Input:** tracking areas handle hover. A Carbon `RegisterEventHotKey`
+  (⌃⌥Space) handles the global shortcut and needs no permission. While the
+  shortcut has it open, the panel can become key without activating Peal, so
+  arrow keys and Return work while your app stays in front.
 - **Spotify:** an `NSDistributedNotificationCenter` observer on the main thread.
   The art lookup and download run on a worker thread. The progress bar is one
   `CABasicAnimation` per track, from the current position to the end over the
@@ -221,7 +252,7 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 | `SessionStart` | Adds the session; project = basename of `cwd` |
 | `UserPromptSubmit` | Marks it working; clears a stale "waiting" |
 | `PreToolUse` | Marks it working, with the tool name |
-| `PermissionRequest` | Marks it waiting. When approving from the notch is on, holds the hook until Allow, Deny or a timeout. Claude Code's own prompt shows in parallel, and the first answer wins |
+| `PermissionRequest` | Marks it waiting and holds the hook (synchronous, 300 s timeout) until Allow, Deny, the next event for the session, or 240 s. Claude Code's own prompt shows in parallel, and the first answer wins |
 | `PostToolUse` | Clears waiting if it was answered elsewhere |
 | `Notification` | Question or idle prompt: marks it waiting |
 | `Stop` | Marks it finished; it clears itself after 10 minutes |
@@ -260,9 +291,17 @@ idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 
 ## Open
 
-**Approvals in the VS Code extension.** The race below was verified in the
+**Approvals in the VS Code extension.** The race above was verified in the
 terminal. The extension runs the same engine, so it should behave the same.
-Confirm it when phase 5 lands.
+Phase 5 is built on that; confirm it in the first real approval.
+
+**Keyboard focus after the shortcut.** Ordering the key panel out and back in
+should return the keyboard to the app in front. Unverified until a real run;
+if it doesn't, clicking into the app fixes it, and Peal needs another way.
+
+**⌃⌥Space may be taken.** It is the default "next input source" shortcut when
+more than one keyboard layout is enabled. Registration fails quietly and
+logs; the notch still opens on hover and click.
 
 **Follow Focus.** Banners follow Focus by themselves. For the notch's own
 arrivals, `INFocusStatusCenter` may need an entitlement that ad-hoc signing can't

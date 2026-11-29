@@ -15,7 +15,7 @@ like: [BRIEF.md](BRIEF.md).
 | 2. Spotify banners | Track-change banners with album art | built; art waits on the Automation prompt |
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | built; in daily use |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | built; in daily use |
-| 5. Approvals | Allow and Deny from the notch, keyboard included | |
+| 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | |
 | 7. Screens without a notch | The pill on external displays | |
 | 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | |
@@ -112,14 +112,17 @@ banners no longer duplicate the notch on the built-in display.
 The phase 1 spike showed that the notch and the editor's prompt race, and the
 first answer wins.
 
-- `PermissionRequest` keeps its connection open. Allow or Deny in the notch writes
-  the decision back, and the CLI prints it for Claude Code.
-- The hook runs synchronously (not `async`) with a timeout of a few minutes.
-  Its prompt is already on screen in the editor the whole time.
-- Answered in the editor first: the next event for that session clears waiting,
-  and the held hook is released with no decision.
-- A global shortcut opens the notch; arrow keys pick a session and Return
-  allows.
+- ~~`PermissionRequest` keeps its connection open. Allow or Deny in the notch
+  writes the decision back, and the CLI prints it for Claude Code.~~
+- ~~The hook runs synchronously (not `async`) with a timeout of a few minutes.
+  Its prompt is already on screen in the editor the whole time.~~ 300 s in
+  `settings.json`; the agent holds it for 240 s.
+- ~~Answered in the editor first: the next event for that session clears
+  waiting, and the held hook is released with no decision.~~
+- ~~A global shortcut opens the notch; arrow keys pick a session and Return
+  allows.~~ ⌃⌥Space. Escape closes; only a click denies.
+- Not yet checked in a real session: the VS Code extension's race, and whether
+  the keyboard goes back to your app when the shortcut's panel closes.
 
 **Done when** a day of approvals goes through the notch without a stuck or lost
 prompt.

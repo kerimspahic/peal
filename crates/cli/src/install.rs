@@ -2,6 +2,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use peal_proto::APPROVAL_HOOK_TIMEOUT_SECS;
 use serde_json::{Map, Value, json};
 
 /// Every event the agent reads: the banner events, plus the ones that track a
@@ -103,12 +104,13 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
                     };
                     changed = true;
                 }
-                let handler = group["hooks"]
+                let current = group["hooks"]
                     .as_array_mut()
                     .and_then(|handlers| handlers.iter_mut().find(|h| is_peal_handler(h)))
                     .expect("the group was found by this handler");
-                if handler["command"] != command {
-                    handler["command"] = command.into();
+                let wanted = handler(event, command);
+                if *current != wanted {
+                    *current = wanted;
                     changed = true;
                 }
                 if changed {
@@ -122,12 +124,7 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
                 if let Some(matcher) = matcher {
                     group.insert("matcher".into(), matcher.into());
                 }
-                // Async: banners never hold up the session. Approvals from the
-                // notch (phase 5) will need this hook to run synchronously.
-                group.insert(
-                    "hooks".into(),
-                    json!([{ "type": "command", "command": command, "async": true }]),
-                );
+                group.insert("hooks".into(), json!([handler(event, command)]));
                 groups.push(Value::Object(group));
                 Change::Added
             }
@@ -135,6 +132,18 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
         changes.push((event, change));
     }
     Ok(changes)
+}
+
+/// Every event runs async, so the notch never holds up a session, except
+/// `PermissionRequest`: it waits for Allow or Deny from the notch, so it runs
+/// synchronously, bounded by a timeout. Its prompt is on screen in the editor
+/// the whole time, so waiting never blocks anyone.
+fn handler(event: &str, command: &str) -> Value {
+    if event == "PermissionRequest" {
+        json!({ "type": "command", "command": command, "timeout": APPROVAL_HOOK_TIMEOUT_SECS })
+    } else {
+        json!({ "type": "command", "command": command, "async": true })
+    }
 }
 
 fn is_peal_handler(handler: &Value) -> bool {
@@ -163,6 +172,31 @@ mod tests {
             settings["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
             CMD
         );
+    }
+
+    #[test]
+    fn permission_request_runs_synchronously_with_a_timeout() {
+        let mut settings = json!({});
+        merge(&mut settings, CMD).unwrap();
+        let handler = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(handler["command"], CMD);
+        assert!(handler.get("async").is_none());
+        assert_eq!(handler["timeout"], APPROVAL_HOOK_TIMEOUT_SECS);
+        assert!(APPROVAL_HOOK_TIMEOUT_SECS > peal_proto::APPROVAL_WAIT.as_secs() + 10);
+    }
+
+    #[test]
+    fn upgrades_an_async_permission_request_from_an_older_install() {
+        let mut settings = json!({ "hooks": { "PermissionRequest": [{
+            "hooks": [{ "type": "command", "command": CMD, "async": true }]
+        }] } });
+        let changes = merge(&mut settings, CMD).unwrap();
+        assert!(changes.contains(&("PermissionRequest", Change::Updated)));
+        assert!(changes.contains(&("Stop", Change::Added)));
+        let groups = settings["hooks"]["PermissionRequest"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0]["hooks"][0].get("async").is_none());
+        assert_eq!(groups[0]["hooks"][0]["timeout"], APPROVAL_HOOK_TIMEOUT_SECS);
     }
 
     #[test]

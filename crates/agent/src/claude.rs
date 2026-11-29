@@ -80,6 +80,32 @@ pub fn activity(payload: &Value) -> Option<Activity> {
     })
 }
 
+/// What an event does to a permission request the notch is holding open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Hold {
+    /// A request the notch can answer.
+    Start,
+    /// A reminder of a request already on screen.
+    Keep,
+    /// Anything else means the request was answered somewhere: let it go.
+    #[default]
+    Release,
+}
+
+pub fn hold(payload: &Value) -> Hold {
+    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+    match (field("hook_event_name"), field("notification_type")) {
+        // Allowing these needs `updatedInput` with the user's answers, which
+        // only the editor can collect.
+        (Some("PermissionRequest"), _) => match field("tool_name") {
+            Some("AskUserQuestion" | "ExitPlanMode") | None => Hold::Release,
+            Some(_) => Hold::Start,
+        },
+        (Some("Notification"), Some("permission_prompt")) => Hold::Keep,
+        _ => Hold::Release,
+    }
+}
+
 pub fn alert(payload: &Value) -> Option<Alert> {
     let field = |key: &str| payload.get(key).and_then(Value::as_str);
     let (kind, detail) = match field("hook_event_name")? {
@@ -202,6 +228,25 @@ mod tests {
         assert_eq!(
             at("Notification", json!({"notification_type": "auth_success"})),
             None
+        );
+    }
+
+    #[test]
+    fn only_tool_permission_requests_are_held_and_the_reminder_keeps_them() {
+        let bash = hook("PermissionRequest", json!({"tool_name": "Bash"}));
+        assert_eq!(hold(&bash), Hold::Start);
+        let ask = hook("PermissionRequest", json!({"tool_name": "AskUserQuestion"}));
+        assert_eq!(hold(&ask), Hold::Release);
+        let reminder = hook(
+            "Notification",
+            json!({"notification_type": "permission_prompt"}),
+        );
+        assert_eq!(hold(&reminder), Hold::Keep);
+        let idle = hook("Notification", json!({"notification_type": "idle_prompt"}));
+        assert_eq!(hold(&idle), Hold::Release);
+        assert_eq!(
+            hold(&hook("PostToolUse", json!({"tool_name": "Bash"}))),
+            Hold::Release
         );
     }
 

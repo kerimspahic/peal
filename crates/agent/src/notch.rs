@@ -20,9 +20,9 @@ use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
     NSBezelStyle, NSButton, NSColor, NSControlSize, NSEvent, NSFont, NSFontWeightBold,
     NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSScreen, NSSound, NSTextAlignment,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior,
-    NSWindowStyleMask, NSWorkspace,
+    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSResponder, NSScreen, NSSound,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -30,8 +30,10 @@ use objc2_foundation::{NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
     CASpringAnimation, CATextLayer, CATransaction, CATransform3D, kCAAlignmentLeft,
-    kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseInEaseOut,
+    kCAGravityResizeAspectFill, kCALineCapRound, kCAMediaTimingFunctionEaseInEaseOut,
 };
+
+use peal_proto::Decision;
 
 use crate::banner::{Banner, Glyph, Image, Sound};
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
@@ -55,7 +57,7 @@ const ARRIVAL_TIME: Duration = Duration::from_secs(4);
 /// Long enough to cross the gap between the wing and the opening panel.
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
-const CANVAS_HEIGHT: CGFloat = 520.0;
+const CANVAS_HEIGHT: CGFloat = 680.0;
 /// Close to SwiftUI's default spring (response 0.4 s, damping 0.8):
 /// stiffness = (2π / response)², damping = 4π · ratio / response.
 const STIFFNESS: CGFloat = 247.0;
@@ -72,6 +74,12 @@ const SELECTED_TAB: u32 = 0x3A3A3C;
 const ART_PLACEHOLDER: u32 = 0x23272F;
 const GREEN: u32 = 0x30D158;
 
+const KEY_RETURN: u16 = 36;
+const KEY_ENTER: u16 = 76;
+const KEY_ESCAPE: u16 = 53;
+const KEY_DOWN: u16 = 125;
+const KEY_UP: u16 = 126;
+
 /// Things that happen to the notch, all handled on the main thread.
 #[derive(Debug, Clone, Copy)]
 pub enum Event {
@@ -79,6 +87,9 @@ pub enum Event {
     Moved,
     Exited,
     Clicked,
+    Shortcut,
+    Key(u16),
+    ResignedKey,
     CloseIfOutside(u64),
     ArrivalDone(u64),
     Tick(u64),
@@ -91,6 +102,8 @@ pub enum Action {
     ShowMusic,
     Close,
     OpenSession(usize),
+    Allow(usize),
+    Deny(usize),
     PlayPause,
     Next,
     Previous,
@@ -105,7 +118,39 @@ pub enum Effect {
         folder: Option<String>,
     },
     Spotify(&'static str),
+    Answer {
+        session: String,
+        decision: Decision,
+    },
 }
+
+thread_local! {
+    /// Only while the shortcut has the panel open. A panel that could always
+    /// become key would take the keyboard from your app on every click.
+    static KEYABLE: Cell<bool> = const { Cell::new(false) };
+}
+
+define_class!(
+    #[unsafe(super(NSPanel, NSWindow, NSResponder, NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealPanel"]
+    struct PealPanel;
+
+    unsafe impl NSObjectProtocol for PealPanel {}
+
+    impl PealPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            KEYABLE.get()
+        }
+
+        #[unsafe(method(resignKeyWindow))]
+        fn resign_key_window(&self) {
+            let _: () = unsafe { msg_send![super(self), resignKeyWindow] };
+            crate::notch_event(Event::ResignedKey);
+        }
+    }
+);
 
 define_class!(
     /// The canvas: takes hover and clicks for the whole shape.
@@ -135,6 +180,16 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
             crate::notch_event(Event::Clicked);
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            crate::notch_event(Event::Key(event.keyCode()));
         }
 
         // Peal is never the active app, so without this the first click
@@ -188,6 +243,14 @@ define_class!(
         fn open_session(&self, sender: &NSButton) {
             crate::notch_event(Event::Action(Action::OpenSession(sender.tag().max(0) as usize)));
         }
+        #[unsafe(method(allow:))]
+        fn allow(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::Allow(sender.tag().max(0) as usize)));
+        }
+        #[unsafe(method(deny:))]
+        fn deny(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::Deny(sender.tag().max(0) as usize)));
+        }
         #[unsafe(method(playPause:))]
         fn play_pause(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::PlayPause));
@@ -230,7 +293,7 @@ enum Weight {
 
 pub struct Notch {
     mtm: MainThreadMarker,
-    panel: Retained<NSPanel>,
+    panel: Retained<PealPanel>,
     canvas: Retained<NotchView>,
     content: Option<Retained<NSView>>,
     actions: Retained<Actions>,
@@ -257,6 +320,8 @@ pub struct Notch {
     generation: Rc<Cell<u64>>,
     elapsed: Option<(Retained<NSTextField>, Duration, Instant)>,
     tick: u64,
+    /// The keyboard's row, while the shortcut has the panel open.
+    selected: Option<usize>,
 }
 
 impl Notch {
@@ -280,13 +345,15 @@ impl Notch {
             frame.origin.y + frame.size.height,
         );
 
-        let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-            NSPanel::alloc(mtm),
-            rect(top_center.x, top_center.y - height, notch_width, height),
-            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
-            NSBackingStoreType::Buffered,
-            false,
-        );
+        let panel: Retained<PealPanel> = unsafe {
+            msg_send![
+                PealPanel::alloc(mtm),
+                initWithContentRect: rect(top_center.x, top_center.y - height, notch_width, height),
+                styleMask: NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        };
         unsafe { panel.setReleasedWhenClosed(false) };
         // Panels hide whenever their app isn't active, and Peal never is.
         panel.setHidesOnDeactivate(false);
@@ -437,6 +504,7 @@ impl Notch {
             generation: Rc::default(),
             elapsed: None,
             tick: 0,
+            selected: None,
         };
         notch.shape.setPath(Some(&notch.path(body)));
         notch.show_wings(false);
@@ -486,6 +554,20 @@ impl Notch {
             Event::Clicked => {
                 if !self.is_open() && self.model != NotchModel::Idle && self.over_wings() {
                     self.open(None);
+                }
+            }
+            Event::Shortcut => {
+                if self.selected.is_some() {
+                    self.close();
+                } else {
+                    self.open_for_keyboard();
+                }
+            }
+            Event::Key(code) => return self.key(code),
+            // You clicked into another app: it has the keyboard again.
+            Event::ResignedKey => {
+                if self.selected.is_some() {
+                    self.close();
                 }
             }
             Event::CloseIfOutside(hover) => {
@@ -568,7 +650,67 @@ impl Notch {
 
     fn close(&mut self) {
         self.mode = Mode::Closed;
+        self.release_keyboard();
         self.show_closed();
+    }
+
+    /// The shortcut opens the Claude tab with the keyboard on the oldest
+    /// request, and takes key focus without activating Peal, so the app you
+    /// were in stays in front.
+    fn open_for_keyboard(&mut self) {
+        KEYABLE.set(true);
+        self.selected = Some(panel_view::first_selection(&self.panel_model));
+        self.mode = Mode::Open(Tab::Claude);
+        self.show_open(Tab::Claude, true);
+        self.panel.makeKeyWindow();
+        self.panel.makeFirstResponder(Some(&self.canvas));
+    }
+
+    fn release_keyboard(&mut self) {
+        if self.selected.take().is_none() {
+            return;
+        }
+        KEYABLE.set(false);
+        if self.panel.isKeyWindow() {
+            // Ordering the key panel out hands the keyboard back to the app
+            // in front; ordering it straight back in, in the same turn, keeps
+            // the notch on screen.
+            self.panel.orderOut(None);
+            self.panel.orderFrontRegardless();
+            crate::space::pin(&self.panel);
+        }
+    }
+
+    /// Return allows, never denies: a key pressed by mistake should cost
+    /// nothing. Escape only closes.
+    fn key(&mut self, code: u16) -> Option<Effect> {
+        let selected = self.selected?;
+        match code {
+            KEY_ESCAPE => self.close(),
+            KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Claude) => {
+                let next = panel_view::step(&self.panel_model, selected, code == KEY_UP);
+                if next != selected {
+                    self.selected = Some(next);
+                    self.show_open(Tab::Claude, true);
+                }
+            }
+            KEY_RETURN | KEY_ENTER => {
+                let effect = self.act(Action::Allow(selected));
+                let more = self
+                    .panel_model
+                    .sessions
+                    .iter()
+                    .take(panel_view::MAX_ROWS)
+                    .enumerate()
+                    .any(|(i, s)| i != selected && s.approval.is_some());
+                if effect.is_some() && !more {
+                    self.close();
+                }
+                return effect;
+            }
+            _ => {}
+        }
+        None
     }
 
     fn act(&mut self, action: Action) -> Option<Effect> {
@@ -582,6 +724,18 @@ impl Notch {
                 return Some(Effect::Activate {
                     bundle_id: row.host?,
                     folder: Some(row.cwd),
+                });
+            }
+            Action::Allow(index) | Action::Deny(index) => {
+                let row = self.panel_model.sessions.get(index)?;
+                row.approval?;
+                let decision = match action {
+                    Action::Allow(_) => Decision::Allow,
+                    _ => Decision::Deny,
+                };
+                return Some(Effect::Answer {
+                    session: row.id.clone(),
+                    decision,
                 });
             }
             Action::PlayPause => return Some(Effect::Spotify("playpause")),
@@ -625,7 +779,7 @@ impl Notch {
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
-        let view = panel_view::view(&self.panel_model, tab);
+        let view = panel_view::view(&self.panel_model, tab, self.selected);
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
             return;
         }
@@ -901,16 +1055,18 @@ impl Notch {
             Tab::Claude => (Some(SELECTED_TAB), None),
             Tab::Music => (None, Some(SELECTED_TAB)),
         };
-        content.addSubview(&self.tab_button(
+        content.addSubview(&self.pill_button(
             "Claude Code",
             sel!(showClaude:),
             claude_bg,
+            PRIMARY,
             rect(left, y, 108.0, 28.0),
         ));
-        content.addSubview(&self.tab_button(
+        content.addSubview(&self.pill_button(
             "Music",
             sel!(showMusic:),
             music_bg,
+            PRIMARY,
             rect(left + 112.0, y, 70.0, 28.0),
         ));
         content.addSubview(&self.symbol_button(
@@ -950,9 +1106,21 @@ impl Notch {
             return y;
         }
         for (index, row) in view.rows.iter().enumerate() {
-            let height = if row.detail.is_some() { 94.0 } else { 58.0 };
+            let mut height = 58.0;
+            if row.detail.is_some() {
+                height += 36.0;
+            }
+            if row.approval.is_some() {
+                height += 40.0;
+            }
             y -= height;
-            content.addSubview(&self.session_row(row, index, rect(left, y, width, height)));
+            let selected = view.selected == Some(index);
+            content.addSubview(&self.session_row(
+                row,
+                index,
+                selected,
+                rect(left, y, width, height),
+            ));
             y -= 8.0;
         }
         if view.more > 0 {
@@ -968,8 +1136,18 @@ impl Notch {
         y
     }
 
-    fn session_row(&self, row: &RowView, index: usize, frame: CGRect) -> Retained<NSView> {
+    fn session_row(
+        &self,
+        row: &RowView,
+        index: usize,
+        selected: bool,
+        frame: CGRect,
+    ) -> Retained<NSView> {
         let view = self.box_view(frame, ROW, 18.0);
+        if selected && let Some(layer) = view.layer() {
+            layer.setBorderWidth(1.5);
+            layer.setBorderColor(Some(&rgb(SECONDARY)));
+        }
         let (w, h) = (frame.size.width, frame.size.height);
         let glyph = self.image_view(
             self.claude_glyph.as_deref(),
@@ -1007,9 +1185,45 @@ impl Notch {
             rect(68.0, h - 50.0, text_w - 12.0, 16.0),
         ));
 
+        let mut bottom = 12.0;
+        if let Some(approval) = &row.approval {
+            let allow = self.pill_button(
+                "Allow  ↩",
+                sel!(allow:),
+                PRIMARY,
+                0x000000,
+                rect(56.0, bottom, 86.0, 28.0),
+            );
+            allow.setTag(index as isize);
+            view.addSubview(&allow);
+            let deny = self.pill_button(
+                "Deny",
+                sel!(deny:),
+                SELECTED_TAB,
+                PRIMARY,
+                rect(150.0, bottom, 70.0, 28.0),
+            );
+            deny.setTag(index as isize);
+            view.addSubview(&deny);
+            let left = self.label(
+                &approval.left,
+                12.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(w - 14.0 - 24.0 - 150.0, bottom + 6.0, 150.0, 16.0),
+            );
+            left.setAlignment(NSTextAlignment::Right);
+            view.addSubview(&left);
+            view.addSubview(&self.countdown_ring(
+                approval.fraction,
+                approval.seconds,
+                rect(w - 14.0 - 18.0, bottom + 5.0, 18.0, 18.0),
+            ));
+            bottom += 40.0;
+        }
         if let Some(detail) = &row.detail {
             let code_w = w - 56.0 - 14.0;
-            let code = self.box_view(rect(56.0, 12.0, code_w, 26.0), ROW_INNER, 8.0);
+            let code = self.box_view(rect(56.0, bottom, code_w, 26.0), ROW_INNER, 8.0);
             let text = self.label(
                 detail,
                 12.0,
@@ -1262,11 +1476,13 @@ impl Notch {
         button
     }
 
-    fn tab_button(
+    /// A borderless, fully rounded button: the tabs, Allow and Deny.
+    fn pill_button(
         &self,
         title: &str,
         action: Sel,
-        background: Option<u32>,
+        background: impl Into<Option<u32>>,
+        tint: u32,
         frame: CGRect,
     ) -> Retained<PealButton> {
         let button = self.new_button(title, action, frame);
@@ -1274,13 +1490,61 @@ impl Notch {
         button.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
             NSFontWeightSemibold
         })));
-        button.setContentTintColor(Some(&ns_color(PRIMARY)));
+        button.setContentTintColor(Some(&ns_color(tint)));
         button.setWantsLayer(true);
-        if let (Some(layer), Some(color)) = (button.layer(), background) {
+        if let (Some(layer), Some(color)) = (button.layer(), background.into()) {
             layer.setBackgroundColor(Some(&rgb(color)));
-            layer.setCornerRadius(14.0);
+            layer.setCornerRadius(frame.size.height / 2.0);
         }
         button
+    }
+
+    /// Runs down to the hold's deadline in the render server: one animation,
+    /// no per-second updates.
+    fn countdown_ring(&self, fraction: f64, seconds: f64, frame: CGRect) -> Retained<NSView> {
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        let root = CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        let size = frame.size.width;
+        let path = CGMutablePath::new();
+        let half = size / 2.0;
+        // From the top, clockwise; bottom-up coordinates, so the top is π/2.
+        unsafe {
+            CGMutablePath::add_arc(
+                Some(&path),
+                std::ptr::null(),
+                half,
+                half,
+                half - 1.5,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2 - std::f64::consts::TAU,
+                true,
+            )
+        };
+        for (color, end) in [(SELECTED_TAB, 1.0), (CLAY, fraction)] {
+            let arc = CAShapeLayer::new();
+            arc.setFrame(rect(0.0, 0.0, size, size));
+            arc.setPath(Some(&path));
+            arc.setFillColor(None);
+            arc.setStrokeColor(Some(&rgb(color)));
+            arc.setLineWidth(2.5);
+            arc.setLineCap(unsafe { kCALineCapRound });
+            arc.setStrokeEnd(end);
+            if color == CLAY && seconds > 0.0 {
+                let run_down =
+                    CABasicAnimation::animationWithKeyPath(Some(ns_string!("strokeEnd")));
+                unsafe {
+                    run_down.setFromValue(Some(NSNumber::new_f64(end).as_ref()));
+                    run_down.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+                }
+                run_down.setDuration(seconds);
+                arc.setStrokeEnd(0.0);
+                arc.addAnimation_forKey(&run_down, Some(ns_string!("countdown")));
+            }
+            root.addSublayer(&arc);
+        }
+        view
     }
 
     fn symbol_button(
@@ -1313,6 +1577,10 @@ impl Drop for Notch {
 /// and elapsed time move on their own.
 fn structure(view: &PanelView) -> PanelView {
     let mut view = view.clone();
+    for approval in view.rows.iter_mut().filter_map(|row| row.approval.as_mut()) {
+        approval.fraction = 0.0;
+        approval.seconds = 0.0;
+    }
     if let Some(music) = &mut view.music {
         music.elapsed.clear();
         music.fraction = 0.0;

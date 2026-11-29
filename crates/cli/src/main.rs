@@ -1,13 +1,16 @@
 mod install;
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
-use peal_proto::{BUNDLE_ID, Envelope, Message, Notify, socket_path};
+use peal_proto::{
+    APPROVAL_WAIT, BUNDLE_ID, Decision, Envelope, Message, Notify, PROTOCOL_VERSION, Reply,
+    socket_path,
+};
 
 const USAGE: &str = "usage:
   peal notify --title <text> [--source <name>] [--subtitle <text>] [--body <text>]
@@ -18,7 +21,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("notify") => match parse_notify(&args[1..]) {
-            Ok(notify) => report(send(Message::Notify(notify))),
+            Ok(notify) => report(send(Message::Notify(notify)).map(drop)),
             Err(err) => {
                 eprintln!("peal: {err}\n{USAGE}");
                 ExitCode::from(2)
@@ -26,9 +29,11 @@ fn main() -> ExitCode {
         },
         // A hook must never fail or block the Claude Code session it runs in,
         // so every error is swallowed and Claude Code carries on as if Peal
-        // weren't installed.
+        // weren't installed. Only an answer from the notch prints anything.
         Some("hook") => {
-            let _ = read_hook().and_then(send);
+            if let Ok(Some(decision)) = hook() {
+                println!("{}", decision_output(decision));
+            }
             ExitCode::SUCCESS
         }
         Some("install-hooks") => report(install::run()),
@@ -70,11 +75,54 @@ fn read_hook() -> io::Result<Message> {
     })
 }
 
-fn send(message: Message) -> io::Result<()> {
+/// A `PermissionRequest` waits on the same connection for Allow or Deny from
+/// the notch. The agent closes it without a word when it isn't holding the
+/// request, and anything unreadable counts as no answer too, so Claude Code's
+/// own prompt stays in charge.
+fn hook() -> io::Result<Option<Decision>> {
+    let message = read_hook()?;
+    let waits = matches!(&message, Message::Hook { payload, .. }
+        if payload["hook_event_name"] == "PermissionRequest");
+    let stream = send(message)?;
+    if !waits {
+        return Ok(None);
+    }
+    stream.set_read_timeout(Some(APPROVAL_WAIT + Duration::from_secs(10)))?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(parse_reply(&line))
+}
+
+fn parse_reply(line: &str) -> Option<Decision> {
+    let reply: Reply = serde_json::from_str(line).ok()?;
+    (reply.v == PROTOCOL_VERSION).then_some(reply.decision)
+}
+
+/// What Claude Code reads from a `PermissionRequest` hook's stdout.
+fn decision_output(decision: Decision) -> String {
+    let decision = match decision {
+        Decision::Allow => serde_json::json!({ "behavior": "allow" }),
+        Decision::Deny => serde_json::json!({
+            "behavior": "deny",
+            "message": "Denied from the notch in Peal",
+        }),
+    };
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": decision,
+        }
+    })
+    .to_string()
+}
+
+fn send(message: Message) -> io::Result<UnixStream> {
     let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
     let mut line = serde_json::to_vec(&Envelope::new(message))?;
     line.push(b'\n');
-    connect(&path)?.write_all(&line)
+    let mut stream = connect(&path)?;
+    stream.write_all(&line)?;
+    Ok(stream)
 }
 
 fn connect(path: &Path) -> io::Result<UnixStream> {
@@ -131,6 +179,34 @@ mod tests {
     #[test]
     fn notify_rejects_a_flag_without_a_value() {
         assert!(parse_notify(&args(&["--title"])).is_err());
+    }
+
+    #[test]
+    fn only_a_current_well_formed_reply_is_a_decision() {
+        assert_eq!(
+            parse_reply("{\"v\":1,\"decision\":\"allow\"}\n"),
+            Some(Decision::Allow)
+        );
+        assert_eq!(parse_reply(""), None);
+        assert_eq!(parse_reply("{\"v\":2,\"decision\":\"allow\"}"), None);
+        assert_eq!(parse_reply("{\"v\":1,\"decision\":\"maybe\"}"), None);
+    }
+
+    #[test]
+    fn decisions_print_as_permission_request_output() {
+        let allow: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::Allow)).unwrap();
+        assert_eq!(
+            allow,
+            serde_json::json!({ "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": { "behavior": "allow" }
+            } })
+        );
+        let deny: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::Deny)).unwrap();
+        assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
+        assert!(deny["hookSpecificOutput"]["decision"]["message"].is_string());
     }
 
     #[test]

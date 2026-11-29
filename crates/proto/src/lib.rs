@@ -2,6 +2,7 @@
 //! over the Unix socket at [`socket_path`].
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +52,36 @@ pub struct Notify {
     pub body: Option<String>,
 }
 
+/// How long the agent holds a `PermissionRequest` open for an answer from the
+/// notch. The hook's own timeout in `settings.json` is longer, so Claude Code
+/// never cancels a hook that is still about to answer.
+pub const APPROVAL_WAIT: Duration = Duration::from_secs(240);
+pub const APPROVAL_HOOK_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decision {
+    Allow,
+    Deny,
+}
+
+/// The agent's answer to a held `PermissionRequest`: one JSON line back over
+/// the connection the request came in on. No answer is a closed connection.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct Reply {
+    pub v: u32,
+    pub decision: Decision,
+}
+
+impl Reply {
+    pub fn new(decision: Decision) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            decision,
+        }
+    }
+}
+
 pub fn socket_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/Peal/peal.sock"))
@@ -74,6 +105,16 @@ mod tests {
             r#"{"v":1,"kind":"notify","source":"backup","title":"Backup finished","body":"nightly-backup.sh"}"#
         );
         assert_eq!(serde_json::from_str::<Envelope>(&json).unwrap(), envelope);
+    }
+
+    #[test]
+    fn reply_is_one_small_object() {
+        let json = serde_json::to_string(&Reply::new(Decision::Deny)).unwrap();
+        assert_eq!(json, r#"{"v":1,"decision":"deny"}"#);
+        assert_eq!(
+            serde_json::from_str::<Reply>(&json).unwrap(),
+            Reply::new(Decision::Deny)
+        );
     }
 
     #[test]

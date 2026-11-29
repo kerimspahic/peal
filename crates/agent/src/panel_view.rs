@@ -5,6 +5,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use peal_proto::APPROVAL_WAIT;
+
 use crate::store::{MusicRow, PanelModel, SessionRow, SessionState};
 
 /// More rows than this and the panel stops growing; the rest are counted.
@@ -32,6 +34,16 @@ pub struct RowView {
     /// The command or question a waiting session needs you for.
     pub detail: Option<String>,
     pub open_label: Option<&'static str>,
+    pub approval: Option<ApprovalView>,
+}
+
+/// Allow and Deny, with how long the notch can still answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalView {
+    pub left: String,
+    /// Of the whole wait, 1 down to 0, so the ring can run down on its own.
+    pub fraction: f64,
+    pub seconds: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,14 +66,43 @@ pub struct PanelView {
     pub rows: Vec<RowView>,
     pub more: usize,
     pub music: Option<MusicView>,
+    /// The row the keyboard is on, when the keyboard opened the panel.
+    pub selected: Option<usize>,
 }
 
-pub fn view(model: &PanelModel, tab: Tab) -> PanelView {
+pub fn view(model: &PanelModel, tab: Tab, selected: Option<usize>) -> PanelView {
+    let rows: Vec<RowView> = model.sessions.iter().take(MAX_ROWS).map(row).collect();
     PanelView {
         tab,
-        rows: model.sessions.iter().take(MAX_ROWS).map(row).collect(),
+        selected: selected
+            .filter(|_| tab == Tab::Claude && !rows.is_empty())
+            .map(|i| i.min(rows.len() - 1)),
+        rows,
         more: model.sessions.len().saturating_sub(MAX_ROWS),
         music: model.music.as_ref().map(music),
+    }
+}
+
+/// Where the keyboard lands: the oldest request the notch can answer, which
+/// sorts first, or else the top row.
+pub fn first_selection(model: &PanelModel) -> usize {
+    model
+        .sessions
+        .iter()
+        .take(MAX_ROWS)
+        .position(|s| s.approval.is_some())
+        .unwrap_or(0)
+}
+
+/// One row up or down, staying on the rows shown even if some have gone
+/// since the keyboard last moved.
+pub fn step(model: &PanelModel, selected: usize, up: bool) -> usize {
+    let last = model.sessions.len().min(MAX_ROWS).saturating_sub(1);
+    let selected = selected.min(last);
+    if up {
+        selected.saturating_sub(1)
+    } else {
+        (selected + 1).min(last)
     }
 }
 
@@ -101,6 +142,15 @@ fn row(session: &SessionRow) -> RowView {
         tone,
         detail,
         open_label: session.host.as_deref().map(open_label),
+        approval: session.approval.map(|left| ApprovalView {
+            left: if left.as_secs() < 60 {
+                "under a minute left".into()
+            } else {
+                format!("{} min left", left.as_secs().div_ceil(60))
+            },
+            fraction: (left.as_secs_f64() / APPROVAL_WAIT.as_secs_f64()).clamp(0.0, 1.0),
+            seconds: left.as_secs_f64(),
+        }),
     }
 }
 
@@ -171,6 +221,7 @@ mod tests {
             age: Duration::from_secs(age_secs),
             host: Some("com.microsoft.VSCode".into()),
             cwd: "/p/peal".into(),
+            approval: None,
         }
     }
 
@@ -220,9 +271,45 @@ mod tests {
             sessions: vec![session(SessionState::Working, 0); MAX_ROWS + 2],
             music: None,
         };
-        let v = view(&model, Tab::Claude);
+        let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS);
         assert_eq!(v.more, 2);
+    }
+
+    #[test]
+    fn a_held_request_counts_down_in_minutes() {
+        let mut s = session(SessionState::Waiting, 10);
+        s.approval = Some(APPROVAL_WAIT / 2);
+        let approval = row(&s).approval.unwrap();
+        assert_eq!(approval.left, "2 min left");
+        assert!((approval.fraction - 0.5).abs() < 1e-9);
+        s.approval = Some(Duration::from_secs(61));
+        assert_eq!(row(&s).approval.unwrap().left, "2 min left");
+        s.approval = Some(Duration::from_secs(20));
+        assert_eq!(row(&s).approval.unwrap().left, "under a minute left");
+    }
+
+    #[test]
+    fn the_keyboard_starts_on_the_first_answerable_row_and_stays_in_range() {
+        let mut held = session(SessionState::Waiting, 0);
+        held.approval = Some(APPROVAL_WAIT);
+        let model = PanelModel {
+            sessions: vec![session(SessionState::Waiting, 0), held],
+            music: None,
+        };
+        assert_eq!(first_selection(&model), 1);
+        assert_eq!(view(&model, Tab::Claude, Some(9)).selected, Some(1));
+        assert_eq!(view(&model, Tab::Music, Some(0)).selected, None);
+        assert_eq!(first_selection(&PanelModel::default()), 0);
+        assert_eq!(step(&model, 0, false), 1);
+        assert_eq!(step(&model, 1, false), 1);
+        assert_eq!(step(&model, 0, true), 0);
+        assert_eq!(step(&model, 7, true), 0);
+        assert_eq!(step(&PanelModel::default(), 0, false), 0);
+        assert_eq!(
+            view(&PanelModel::default(), Tab::Claude, Some(0)).selected,
+            None
+        );
     }
 
     #[test]

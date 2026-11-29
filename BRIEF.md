@@ -42,7 +42,11 @@ and the settings panel.
 
 - **Claude tab:** one row per session, with glyph, `project · session title`, and
   status with elapsed time. The waiting row expands to show the tool and command,
-  with **Allow**, **Deny** and **Open in VS Code**.
+  with **Open in VS Code**. While the notch can answer it, it also shows
+  **Allow ↩** (a white pill), **Deny** (a grey pill), and a clay ring that runs
+  down to the hold's deadline beside `3 min left`. Waiting rows sort oldest
+  first, and the shortcut lands on the oldest one it can answer, marked with a
+  grey outline.
 - **Music tab:** 112 pt art, track, `artist · album`, a progress bar with times,
   previous / play-pause / next, and **Open Spotify**.
 - **Settings** (behind the gear): which sources show in the notch, open on hover
@@ -154,8 +158,6 @@ legible at 20 pt in a wing.
 
 - **The pill** for screens without a notch: its size, glass or black, and how it
   enters.
-- **Several waiting at once:** row order (oldest first?) and whether the
-  keyboard shortcut jumps to the oldest.
 - **A long session list:** where the open panel stops growing and starts
   scrolling.
 - **Arrival while the panel is open:** the arrival can't drop down when the panel

@@ -1,15 +1,32 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
-use peal_proto::{Envelope, Message, PROTOCOL_VERSION, socket_path};
+use peal_proto::{Decision, Envelope, Message, PROTOCOL_VERSION, Reply, socket_path};
+
+/// The connection a message arrived on. Dropping it closes the connection,
+/// which a waiting CLI reads as "no answer".
+pub struct Connection(UnixStream);
+
+impl Connection {
+    pub fn answer(mut self, decision: Decision) {
+        let Ok(mut line) = serde_json::to_vec(&Reply::new(decision)) else {
+            return;
+        };
+        line.push(b'\n');
+        let _ = self.0.set_write_timeout(Some(Duration::from_secs(2)));
+        if let Err(err) = self.0.write_all(&line) {
+            eprintln!("peal-agent: answer not delivered: {err}");
+        }
+    }
+}
 
 /// Binds the socket and hands each message to `on_message`, on the thread
-/// that read it.
-pub fn listen(on_message: fn(Message)) -> io::Result<()> {
+/// that read it, along with its connection.
+pub fn listen(on_message: fn(Message, Connection)) -> io::Result<()> {
     let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
     if UnixStream::connect(&path).is_ok() {
         return Err(io::Error::new(
@@ -41,10 +58,10 @@ pub fn listen(on_message: fn(Message)) -> io::Result<()> {
     Ok(())
 }
 
-fn read_one(stream: UnixStream, on_message: fn(Message)) {
+fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
-    if let Err(err) = BufReader::new(stream).read_line(&mut line) {
+    if let Err(err) = BufReader::new(&stream).read_line(&mut line) {
         eprintln!("peal-agent: read failed: {err}");
         return;
     }
@@ -54,7 +71,7 @@ fn read_one(stream: UnixStream, on_message: fn(Message)) {
     }
     match serde_json::from_str::<Envelope>(&line) {
         Ok(envelope) if envelope.v == PROTOCOL_VERSION => {
-            on_message(envelope.message);
+            on_message(envelope.message, Connection(stream));
         }
         Ok(envelope) => eprintln!(
             "peal-agent: protocol v{} from the CLI, expected v{PROTOCOL_VERSION}",

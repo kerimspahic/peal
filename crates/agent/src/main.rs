@@ -1,5 +1,6 @@
 mod banner;
 mod claude;
+mod hotkey;
 mod login;
 mod notch;
 mod notifier;
@@ -12,8 +13,10 @@ mod store;
 mod title;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -24,10 +27,10 @@ use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
-use peal_proto::Message;
+use peal_proto::{APPROVAL_WAIT, Decision, Message};
 
 use banner::{Banner, Deduper};
-use claude::Activity;
+use claude::{Activity, Hold};
 use notch::Notch;
 use store::{SessionEvent, Store, Track};
 
@@ -37,6 +40,10 @@ struct App {
     store: Store,
     notch: Option<Notch>,
     deduper: Deduper,
+    /// Permission requests the notch can answer, by session: each sender
+    /// reaches the connection thread holding that hook open. Dropping one
+    /// releases its hook with no decision.
+    held: HashMap<String, mpsc::Sender<Decision>>,
     /// Bumped whenever an expiry timer is scheduled; older timers see a
     /// different value and do nothing.
     timer: u64,
@@ -65,6 +72,7 @@ fn main() {
         store: Store::default(),
         notch: None,
         deduper: Deduper::default(),
+        held: HashMap::new(),
         timer: 0,
     }));
     // A window ordered in before the app finishes launching never joins other
@@ -80,6 +88,7 @@ fn main() {
         });
     });
     watch_screens(mtm);
+    hotkey::register();
 
     notifier::start();
     spotify_bridge::start();
@@ -119,6 +128,9 @@ fn watch_screens(mtm: MainThreadMarker) {
 fn refresh(app: &mut App) {
     let now = Instant::now();
     app.store.prune(now);
+    // The store decides what is still held; a hook it let go of, answered
+    // elsewhere, timed out or ended, is released here and nowhere else.
+    app.held.retain(|id, _| app.store.holds(id, now));
     let open = match &mut app.notch {
         Some(notch) => {
             notch.render(&app.store.model(now), &app.store.panel(now));
@@ -165,9 +177,22 @@ pub fn notch_event(event: notch::Event) {
                 notifier::activate(&banner::Activate { bundle_id, folder });
             }
             Some(notch::Effect::Spotify(command)) => spotify_bridge::control(command),
+            Some(notch::Effect::Answer { session, decision }) => {
+                with_app(|app| answer(app, &session, decision));
+            }
             None => {}
         }
     });
+}
+
+fn answer(app: &mut App, session: &str, decision: Decision) {
+    let sender = app.held.remove(session);
+    if app.store.answer(session, Instant::now())
+        && let Some(sender) = sender
+    {
+        let _ = sender.send(decision);
+    }
+    refresh(app);
 }
 
 pub fn notch_settled(generation: u64) {
@@ -224,13 +249,22 @@ struct Prepared {
 }
 
 /// Runs on the connection's thread, so reading a long transcript never stalls
-/// the main thread. State and dedupe live on the main thread only.
-fn on_message(message: Message) {
+/// the main thread. State and dedupe live on the main thread only. A
+/// permission request the notch can answer keeps this thread, and its hook,
+/// waiting for Allow or Deny; every other connection closes on return.
+fn on_message(message: Message, connection: socket::Connection) {
     let prepared = prepare(message);
+    let holds = matches!(&prepared.session, Some((event, _)) if event.hold == Hold::Start);
+    let (answer, answered) = mpsc::channel();
     DispatchQueue::main().exec_async(move || {
         with_app(|app| {
             if let Some((event, activity)) = prepared.session {
+                let id = event.id.clone();
+                let holds = event.hold == Hold::Start;
                 app.store.apply(event, activity, Instant::now());
+                if holds {
+                    app.held.insert(id, answer);
+                }
                 refresh(app);
             }
             if let Some((banner, dedupe)) = prepared.banner
@@ -240,6 +274,11 @@ fn on_message(message: Message) {
             }
         });
     });
+    // A little past the store's deadline, which starts once the main thread
+    // has the request, so a last-second Allow still lands.
+    if holds && let Ok(decision) = answered.recv_timeout(APPROVAL_WAIT + Duration::from_secs(1)) {
+        connection.answer(decision);
+    }
 }
 
 /// `~/Library/Caches/Peal`, created on first use.
@@ -294,6 +333,7 @@ fn prepare(message: Message) -> Prepared {
             host: host.clone(),
             title: title.clone(),
             detail,
+            hold: claude::hold(&payload),
         };
         (event, activity)
     });

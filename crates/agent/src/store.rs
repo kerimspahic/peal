@@ -5,7 +5,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::claude::Activity;
+use peal_proto::APPROVAL_WAIT;
+
+use crate::claude::{Activity, Hold};
 
 /// A working session that has gone quiet this long is assumed dead (a crash
 /// skips `SessionEnd`), so it stops counting as working.
@@ -17,6 +19,9 @@ const WAITING_STALE: Duration = Duration::from_secs(60 * 60);
 const FINISHED_STALE: Duration = Duration::from_secs(10 * 60);
 /// A paused track stays in the notch this long, then leaves it and the panel.
 const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
+/// `PreToolUse` runs async, so it can land just after the `PermissionRequest`
+/// for the same call. Within this window it's that echo, not new work.
+const ECHO: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -36,6 +41,7 @@ pub struct SessionEvent {
     pub title: Option<String>,
     /// What it's doing or waiting on, such as `Bash: npm test`.
     pub detail: Option<String>,
+    pub hold: Hold,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +54,16 @@ struct Session {
     /// When it entered its current state, for "waiting 2 min".
     since: Instant,
     last_event: Instant,
+    /// Until when the notch can answer its permission request.
+    approval: Option<Instant>,
+}
+
+impl Session {
+    fn approval_left(&self, now: Instant) -> Option<Duration> {
+        self.approval
+            .filter(|deadline| *deadline > now)
+            .map(|deadline| deadline - now)
+    }
 }
 
 /// A row in the open panel's Claude tab.
@@ -61,6 +77,8 @@ pub struct SessionRow {
     pub age: Duration,
     pub host: Option<String>,
     pub cwd: String,
+    /// How long Allow and Deny still work from the notch.
+    pub approval: Option<Duration>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -139,10 +157,25 @@ impl Store {
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
         };
+        if let Some(waiting) = self.sessions.get_mut(&event.id)
+            && waiting.state == SessionState::Waiting
+            && state == SessionState::Working
+            && event.detail.is_some()
+            && event.detail == waiting.detail
+            && now.duration_since(waiting.since) < ECHO
+        {
+            waiting.last_event = now;
+            return;
+        }
         let previous = self.sessions.remove(&event.id);
         let since = match &previous {
             Some(p) if p.state == state => p.since,
             _ => now,
+        };
+        let approval = match event.hold {
+            Hold::Start => Some(now + APPROVAL_WAIT),
+            Hold::Keep => previous.as_ref().and_then(|p| p.approval),
+            Hold::Release => None,
         };
         self.sessions.insert(
             event.id,
@@ -156,8 +189,30 @@ impl Store {
                 state,
                 since,
                 last_event: now,
+                approval,
             },
         );
+    }
+
+    /// Whether the notch can still answer this session's permission request.
+    pub fn holds(&self, id: &str, now: Instant) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|s| s.approval_left(now).is_some())
+    }
+
+    /// Allow or Deny was pressed: the session carries on, as it will once
+    /// Claude Code reads the answer. False if the request has already gone.
+    pub fn answer(&mut self, id: &str, now: Instant) -> bool {
+        if !self.holds(id, now) {
+            return false;
+        }
+        let session = self.sessions.get_mut(id).expect("held sessions exist");
+        session.approval = None;
+        session.state = SessionState::Working;
+        session.since = now;
+        session.last_event = now;
+        true
     }
 
     pub fn set_track(&mut self, track: Track, now: Instant) {
@@ -242,6 +297,7 @@ impl Store {
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
                 cwd: s.cwd.clone(),
+                approval: s.approval_left(now),
             })
             .collect();
         let rank = |state| match state {
@@ -281,9 +337,11 @@ impl Store {
             .as_ref()
             .filter(|m| !m.track.playing && m.visible(now))
             .map(|m| (m.reported_at + PAUSED_STALE).duration_since(now));
+        let approvals = self.live(now).filter_map(|(_, s)| s.approval_left(now));
         self.live(now)
             .map(|(_, s)| (s.last_event + stale_after(s.state)).duration_since(now))
             .chain(paused)
+            .chain(approvals)
             .min()
     }
 
@@ -506,6 +564,80 @@ mod tests {
         assert_eq!(row.host.as_deref(), Some("com.microsoft.VSCode"));
         assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
         assert_eq!(row.project, "peal");
+    }
+
+    fn held(id: &str) -> SessionEvent {
+        SessionEvent {
+            detail: Some("Bash: git push".into()),
+            hold: Hold::Start,
+            ..event(id, "/p/peal")
+        }
+    }
+
+    #[test]
+    fn a_held_request_can_be_answered_until_its_deadline() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        assert!(store.holds("a", t0));
+        assert_eq!(store.panel(t0).sessions[0].approval, Some(APPROVAL_WAIT));
+        assert_eq!(store.next_expiry(t0), Some(APPROVAL_WAIT));
+        let late = t0 + APPROVAL_WAIT;
+        assert!(!store.holds("a", late));
+        assert_eq!(store.panel(late).sessions[0].approval, None);
+        assert!(!store.answer("a", late));
+    }
+
+    #[test]
+    fn answering_sets_the_session_working_and_lets_go() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(store.answer("a", t1));
+        assert!(!store.holds("a", t1));
+        let row = &store.panel(t1).sessions[0];
+        assert_eq!(row.state, SessionState::Working);
+        assert_eq!(row.age, Duration::ZERO);
+        assert!(!store.answer("a", t1));
+    }
+
+    #[test]
+    fn the_reminder_keeps_the_hold_and_anything_else_releases_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let reminder = SessionEvent {
+            hold: Hold::Keep,
+            ..event("a", "/p/peal")
+        };
+        store.apply(reminder, Activity::Waiting, t0 + Duration::from_secs(6));
+        assert!(store.holds("a", t0 + Duration::from_secs(6)));
+        let t1 = t0 + Duration::from_secs(20);
+        store.apply(event("a", "/p/peal"), Activity::Working, t1);
+        assert!(!store.holds("a", t1));
+
+        store.apply(held("b"), Activity::Waiting, t1);
+        store.apply(event("b", "/p/peal"), Activity::Ended, t1);
+        assert!(!store.holds("b", t1));
+    }
+
+    #[test]
+    fn a_late_pre_tool_use_for_the_same_call_does_not_release_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let echo = SessionEvent {
+            detail: Some("Bash: git push".into()),
+            ..event("a", "/p/peal")
+        };
+        let t1 = t0 + Duration::from_millis(300);
+        store.apply(echo.clone(), Activity::Working, t1);
+        assert!(store.holds("a", t1));
+        assert_eq!(store.panel(t1).sessions[0].state, SessionState::Waiting);
+        let t2 = t0 + ECHO;
+        store.apply(echo, Activity::Working, t2);
+        assert!(!store.holds("a", t2));
     }
 
     #[test]
