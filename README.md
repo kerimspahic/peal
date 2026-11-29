@@ -19,8 +19,10 @@ in the open notch and are saved to one JSON file.
 
 ## Status
 
-**Design phase. Nothing is built yet.** The design lives in [BRIEF.md](BRIEF.md);
-the architecture and the decisions behind it are in [DESIGN.md](DESIGN.md).
+**Early development.** The skeleton builds and the CLI talks to the agent, but
+nothing is shown on screen yet. [ROADMAP.md](ROADMAP.md) has the build phases.
+The design is in [BRIEF.md](BRIEF.md), and the architecture and the decisions
+behind it are in [DESIGN.md](DESIGN.md).
 
 ## How it works
 
@@ -100,12 +102,6 @@ picks up changes to the file while it runs, so the file can live in your dotfile
 - **Notifications:** for banners and Notification Center history.
 - **Automation (Spotify):** for album art and the player buttons. Spotify's event
   doesn't include the artwork URL.
-
-## Prior art
-
-This replaces `terminal-notifier`, an app bundle cloned only to change its icon, a
-hand-installed LaunchAgent and an `osascript` poll every second. Notch apps like
-NotchNook and Alcove showed the notch can be a surface.
 
 ## License
 

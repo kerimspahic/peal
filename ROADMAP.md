@@ -1,0 +1,153 @@
+# Roadmap
+
+Peal is built in phases. Each phase ends with something usable every day, so it
+gets tested by real use before the next phase builds on it. The order follows
+two rules. Cheap experiments that could change the design come first. Then each
+phase replaces something you rely on today before adding anything new.
+
+Architecture and open questions: [DESIGN.md](DESIGN.md). What it should look
+like: [BRIEF.md](BRIEF.md).
+
+| Phase | What you get | Status |
+|---|---|---|
+| 0. Skeleton | Workspace, socket, CLI, bundle build, CI | done |
+| 1. Claude Code banners | Hooks give real banners; the old notifier can go | next |
+| 2. Spotify banners | Track-change banners with album art | |
+| 3. The notch, closed | Wings show what's live, over full-screen apps too | |
+| 4. The notch, open | Sessions and the player in a panel; arrivals drop down | |
+| 5. Approvals | Allow and Deny from the notch, keyboard included | |
+| 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | |
+| 7. Screens without a notch | The pill on external displays | |
+| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | |
+
+## 0. Skeleton (done)
+
+- A Cargo workspace with three crates: `proto`, `cli` and `agent`.
+- `peal notify` and `peal hook` send one JSON line over a `0600` socket. The
+  agent receives it on the main queue and logs it.
+- `build.sh` assembles and ad-hoc signs `Peal.app`, and `install` copies it into
+  place.
+- CI runs fmt, clippy, the tests and the bundle build on macOS.
+
+## 1. Claude Code banners
+
+Replaces the current notifier script for Claude Code.
+
+- **Spike first, about 30 minutes.** Register a `PermissionRequest` hook that just
+  sleeps, and check whether the terminal and VS Code still show their own prompt
+  while it waits. Record the answer in DESIGN.md. It decides whether phase 5
+  exists as designed.
+- **Spike: hook payloads.** Log every hook event's JSON for a day. Settle where the
+  session title comes from (the first user prompt in the transcript, or none).
+- Agent: ask for notification permission on first launch, then post banners with
+  `UNUserNotificationCenter`.
+- Banner layout from the brief: `project · session` as the title, the event as
+  the subtitle, the tool and command as the body. Thread per session.
+- One system sound per event kind.
+- The Claude and default glyph PNGs as banner attachments. Placeholders are fine
+  until phase 8.
+- Clicking a banner brings the session's VS Code window, or its terminal, to the
+  front.
+- Register as a login item with `SMAppService`.
+- `peal install-hooks` merges the hooks into `~/.claude/settings.json`, keeps a
+  backup and prints the diff.
+
+**Done when** the old notifier hook is removed and nothing is missed for a week.
+
+## 2. Spotify banners
+
+Replaces the `osascript` poll.
+
+- Observe `com.spotify.client.PlaybackStateChanged`.
+- Get the album art through `NSAppleScript` (which brings the Automation prompt),
+  download it off the main thread, and cache it by track ID.
+- Banner layout from the brief: track, artist, then album or `Resumed · album`.
+  No banner for a pause.
+- Unit-test the change detection: new track, resume, and the same track's
+  repeated events.
+
+**Done when** the old poll and the cloned app bundle are deleted.
+
+## 3. The notch, closed
+
+The first drawing Peal does itself. Banners keep working underneath.
+
+- **Store:** a pure-Rust session table and the current track, fed by every hook
+  event and Spotify event and reduced to a `NotchModel`. Tests cover every state
+  transition in the brief.
+- **Panel:** borderless and non-activating, on all Spaces, above the menu bar,
+  allowed over full-screen apps.
+- **Geometry** read from the screen, recomputed when displays change.
+- **Shape and wings:** idle, playing, Claude working, needs you, and both at once.
+  The level meter is decorative and moves only while music plays.
+- **Motion:** springs between states, and a crossfade when Reduce Motion is on.
+- Built-in display only. External displays draw nothing until phase 7.
+
+**Done when** the wings show the right state through a day of work, including in
+a full-screen browser, and the idle check still reads 0% CPU with no wake-ups.
+
+## 4. The notch, open
+
+- Hover or click opens the panel. The tabs are Claude Code and Music, plus the
+  close chevron.
+- **Claude tab:** rows per session with status and elapsed time, and Open in VS
+  Code.
+- **Music tab:** art, track and artist, a progress bar (one Core Animation
+  animation per track), previous / play-pause / next, and Open Spotify.
+- **Arrivals:** a new event drops down for 4 s, then folds into its wing. When
+  the panel is already open, the new event slides in as a row instead.
+- **Spike:** can a notification reach Notification Center without a banner?
+  Decide the double-alert policy from the answer.
+
+**Done when** the player replaces reaching for Spotify for skip and pause, and
+banners no longer duplicate the notch on the built-in display.
+
+## 5. Approvals
+
+Only if the phase 1 spike shows a held hook is acceptable.
+
+- `PermissionRequest` keeps its connection open. Allow or Deny in the notch writes
+  the decision back, and the CLI prints it for Claude Code.
+- **Timeout:** no decision, so Claude Code shows its own prompt.
+- Answered somewhere else: the next event for that session clears waiting.
+- A global shortcut opens the notch; arrow keys pick a session and Return
+  allows.
+
+**Done when** a day of approvals goes through the notch without a stuck or lost
+prompt.
+
+## 6. Settings
+
+- The `config.json` schema, read at launch and watched for edits.
+- The panel behind the gear, writing the same file.
+- Sources on or off, open on hover or click, approve from the notch, a sound per
+  event.
+- Skip the banner when that app is in front (front app only, no Screen
+  Recording).
+- Only interrupt when Claude needs you.
+- Follow Focus: try `INFocusStatusCenter`. If it needs an entitlement, banners
+  follow Focus on their own and the notch skips arrivals.
+
+**Done when** every switch on the settings board works and survives a restart.
+
+## 7. Screens without a notch
+
+- A pill that drops from the top centre of other displays.
+- Glass on macOS 26, falling back to `NSVisualEffectView`.
+- The config choice between the pill and banners only.
+
+**Done when** an external display gets the same alerts as the built-in one.
+
+## 8. Ready to share
+
+- The Ring icon as `Design/icon.png`, and the final Claude and default glyphs.
+- Accessibility: VoiceOver labels on every control, and an announcement for each
+  arrival.
+- Best-effort hiding while the screen is shared.
+- **Performance pass in Instruments:** no main-thread work per frame, memory under
+  30 MB, hook round trip under 10 ms.
+- README hero image and real screenshots.
+- Make the repo public. Developer ID signing only if binaries get shipped.
+
+**Done when** someone else can clone it, run `./build.sh install`, and have it
+working without asking you anything.
