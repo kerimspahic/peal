@@ -49,6 +49,9 @@ pub struct Banner {
     pub image: Option<Image>,
     /// What a click brings to the front.
     pub activate: Option<Activate>,
+    /// Filed in Notification Center without a banner or sound, for events the
+    /// notch already announced.
+    pub passive: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,6 +74,7 @@ impl Banner {
             body: notify.body,
             sound: Sound::Default,
             activate: None,
+            passive: false,
         }
     }
 
@@ -100,6 +104,7 @@ impl Banner {
                 bundle_id,
                 folder: (!alert.cwd.is_empty()).then_some(alert.cwd),
             }),
+            passive: false,
         }
     }
 }

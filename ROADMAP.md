@@ -14,7 +14,7 @@ like: [BRIEF.md](BRIEF.md).
 | 1. Claude Code banners | Hooks give real banners; the old notifier can go | done, in daily use |
 | 2. Spotify banners | Track-change banners with album art | built; art waits on the Automation prompt |
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | built; in daily use |
-| 4. The notch, open | Sessions and the player in a panel; arrivals drop down | |
+| 4. The notch, open | Sessions and the player in a panel; arrivals drop down | built; in daily use |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | |
 | 7. Screens without a notch | The pill on external displays | |
@@ -98,7 +98,8 @@ a full-screen browser, and the idle check still reads 0% CPU with no wake-ups.
 - **Arrivals:** a new event drops down for 4 s, then folds into its wing. When
   the panel is already open, the new event slides in as a row instead.
 - ~~**Spike:** can a notification reach Notification Center without a banner?~~
-  Decided without it: no banners while a screen has a notch. See DESIGN.md.
+  Yes (`.passive`), but not used: while a screen has a notch, the arrival is the
+  only alert. See DESIGN.md.
 
 **Done when** the player replaces reaching for Spotify for skip and pause, and
 banners no longer duplicate the notch on the built-in display.

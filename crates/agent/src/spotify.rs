@@ -32,6 +32,8 @@ pub struct Playback {
     pub artist: String,
     pub album: String,
     pub state: State,
+    pub duration: Option<std::time::Duration>,
+    pub position: std::time::Duration,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,21 @@ pub fn banner(playback: &Playback, change: Change, art: Option<PathBuf>) -> Bann
             bundle_id: BUNDLE_ID.into(),
             folder: None,
         }),
+        passive: false,
+    }
+}
+
+impl Playback {
+    pub fn track(&self) -> crate::store::Track {
+        crate::store::Track {
+            id: self.track_id.clone(),
+            name: self.name.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            duration: self.duration,
+            position: self.position,
+            playing: self.state == State::Playing,
+        }
     }
 }
 
@@ -111,6 +128,8 @@ mod tests {
             artist: "Massive Attack".into(),
             album: "Mezzanine".into(),
             state,
+            duration: None,
+            position: std::time::Duration::ZERO,
         }
     }
 

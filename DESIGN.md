@@ -56,12 +56,24 @@ bundle would mean a second permission prompt. Each source gets its own
 them separately.
 
 **The notch replaces banners where there is one.** A banner plus the notch is the
-same news twice, and the Notification Center copy is a third. While a screen has a
-notch, Claude Code and Spotify post no banners. With no notch (lid closed, or
-external displays only) they come back as the fallback. `peal notify` always
-posts, since the notch has nothing to show for it. Claude Code's own terminal
-notifications are turned off with `"preferredNotifChannel":
+same news twice, and a Notification Center copy would be a third. While a screen
+has a notch, every event (Claude Code, Spotify, `peal notify`) becomes an
+*arrival*: the notch drops down for 4 s with the banner's title and text, plays
+the event's sound itself, then folds back into its wing. Nothing is posted to
+Notification Center; the user asked for the notch alone. With the panel already
+open, the new row appears there and only the sound plays. With no notch (lid
+closed, or external displays only) events are ordinary banners. Claude Code's own
+terminal notifications are turned off with `"preferredNotifChannel":
 "notifications_disabled"` in `~/.claude/settings.json`.
+
+Checked along the way: a `.passive` notification files into Notification Center
+with no banner and no sound. If history is ever wanted, that is the switch.
+
+**Hover opens on movement, not on entry.** The window grows and shrinks with the
+shape, so a cursor resting near the top of the screen gets "mouse entered" events
+it never moved for. The panel opens only when the mouse moves over the black
+body itself, or on a click. Leaving closes it after 350 ms, long enough to cross
+from a wing into the opening panel.
 
 **Session titles come from the transcript.** Hooks only get `session_title` when
 the user set one, so Peal reads `transcript_path`. It uses the last
@@ -278,6 +290,13 @@ development friction only.
 
 **Spotify's event is undocumented.** It has been stable for years and is widely
 relied on, but it isn't an API. The fallback is polling.
+
+**The notch sits in a private SkyLight space.** Swiping between Spaces slides
+even all-Spaces windows out and back, so the notch blinked while the camera stayed
+put. `space.rs` moves the panel into a space of its own at the top level
+(`CGSSpaceCreate` and friends, looked up with `dlsym`), which Space switches
+don't touch. If a macOS release drops those symbols, the notch goes back to
+blinking rather than Peal failing to launch.
 
 **The notch is private real estate.** Nothing stops another notch app, or a future
 macOS feature, from drawing in the same place. Peal should step aside cleanly:

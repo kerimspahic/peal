@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
 use objc2::{AnyThread, define_class, msg_send, sel};
 use objc2_app_kit::NSRunningApplication;
 use objc2_foundation::{
-    NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior,
-    NSString, NSURL,
+    NSData, NSDictionary, NSDistributedNotificationCenter, NSNotification,
+    NSNotificationSuspensionBehavior, NSNumber, NSString, NSURL,
 };
 
 use crate::notifier::string_for;
@@ -74,14 +74,33 @@ fn parse(notification: &NSNotification) -> Option<Playback> {
         artist: field("Artist").unwrap_or_default(),
         album: field("Album").unwrap_or_default(),
         state: State::parse(&field("Player State")?)?,
+        // Spotify sends the duration in milliseconds and the position in seconds.
+        duration: number_for(&info, "Duration")
+            .filter(|ms| *ms > 0.0)
+            .map(|ms| Duration::from_secs_f64(ms / 1000.0)),
+        position: number_for(&info, "Playback Position")
+            .filter(|s| *s >= 0.0)
+            .map(Duration::from_secs_f64)
+            .unwrap_or_default(),
     })
+}
+
+fn number_for(info: &NSDictionary, key: &str) -> Option<f64> {
+    let key = NSString::from_str(key);
+    let key: &AnyObject = &key;
+    Some(
+        info.objectForKey(key)?
+            .downcast::<NSNumber>()
+            .ok()?
+            .as_f64(),
+    )
 }
 
 /// Runs on the main thread, where the notification arrives. The art lookup
 /// and download run on a thread of their own: the first lookup waits on the
 /// Automation prompt, and a hung Spotify must never freeze Peal's UI.
 fn on_playback(playback: Playback) {
-    crate::music_changed(playback.track_id.clone(), playback.state == State::Playing);
+    crate::track_changed(playback.track());
     let Some(change) = TRACKER.with_borrow_mut(|tracker| tracker.update(&playback)) else {
         return;
     };
@@ -99,7 +118,7 @@ fn on_playback(playback: Playback) {
             DispatchQueue::main().exec_async(move || crate::art_ready(track_id, art));
         }
         let banner = spotify::banner(&playback, change, art);
-        DispatchQueue::main().exec_async(move || crate::post_if_no_notch(banner));
+        DispatchQueue::main().exec_async(move || crate::announce(banner));
     });
 }
 
@@ -137,6 +156,25 @@ fn artwork_url() -> Option<String> {
     child.stdout?.read_to_string(&mut url).ok()?;
     let url = url.trim();
     (!url.is_empty()).then(|| url.to_string())
+}
+
+/// Play/pause, next and previous from the open player, through the same
+/// Automation permission as the art. Spotify answers with a playback event,
+/// which updates the notch.
+pub fn control(command: &'static str) {
+    thread::spawn(move || {
+        let _ = Command::new("/usr/bin/osascript")
+            .args([
+                "-e",
+                &format!(
+                    "tell application id \"{}\" to {command}",
+                    spotify::BUNDLE_ID
+                ),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    });
 }
 
 fn cached_art(track_id: &str, url: &str) -> Option<PathBuf> {

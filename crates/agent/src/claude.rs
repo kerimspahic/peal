@@ -115,7 +115,7 @@ pub fn alert(payload: &Value) -> Option<Alert> {
     })
 }
 
-fn tool_summary(payload: &Value) -> Option<String> {
+pub fn tool_summary(payload: &Value) -> Option<String> {
     let tool = payload["tool_name"].as_str()?;
     let input = &payload["tool_input"];
     let argument = match tool {

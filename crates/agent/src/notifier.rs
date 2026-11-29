@@ -10,8 +10,8 @@ use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::{NSArray, NSDictionary, NSError, NSString, NSURL, NSUUID};
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNMutableNotificationContent, UNNotificationAttachment,
-    UNNotificationRequest, UNNotificationResponse, UNNotificationSound, UNUserNotificationCenter,
-    UNUserNotificationCenterDelegate,
+    UNNotificationInterruptionLevel, UNNotificationRequest, UNNotificationResponse,
+    UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 use crate::banner::{Activate, Banner, Image, Sound};
@@ -85,6 +85,9 @@ pub fn post(banner: &Banner) {
         content.setBody(&NSString::from_str(body));
     }
     content.setThreadIdentifier(&NSString::from_str(&banner.thread));
+    if banner.passive {
+        content.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
+    }
     let sound = match banner.sound {
         Sound::Default => Some(UNNotificationSound::defaultSound()),
         Sound::Named(name) => Some(UNNotificationSound::soundNamed(&NSString::from_str(name))),
@@ -167,7 +170,7 @@ pub fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
     Some(value.downcast::<NSString>().ok()?.to_string())
 }
 
-fn activate(target: &Activate) {
+pub fn activate(target: &Activate) {
     let mut open = Command::new("/usr/bin/open");
     open.args(["-b", &target.bundle_id]);
     if let Some(folder) = &target.folder

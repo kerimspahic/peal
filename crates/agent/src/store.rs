@@ -23,17 +23,67 @@ pub enum SessionState {
     Finished,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Session {
-    pub project: String,
-    pub state: SessionState,
-    pub last_event: Instant,
+/// One hook event, as the store needs it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionEvent {
+    pub id: String,
+    pub cwd: String,
+    pub host: Option<String>,
+    /// Only worked out for the events where it can change; `None` keeps the
+    /// last one.
+    pub title: Option<String>,
+    /// What it's doing or waiting on, such as `Bash: npm test`.
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Music {
-    pub track_id: String,
+struct Session {
+    cwd: String,
+    host: Option<String>,
+    title: Option<String>,
+    detail: Option<String>,
+    state: SessionState,
+    /// When it entered its current state, for "waiting 2 min".
+    since: Instant,
+    last_event: Instant,
+}
+
+/// A row in the open panel's Claude tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRow {
+    pub id: String,
+    pub project: String,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub state: SessionState,
+    pub age: Duration,
+    pub host: Option<String>,
+    pub cwd: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Track {
+    pub id: String,
+    pub name: String,
+    pub artist: String,
+    pub album: String,
+    pub duration: Option<Duration>,
+    /// Where playback was when Spotify last said so.
+    pub position: Duration,
     pub playing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Music {
+    track: Track,
+    reported_at: Instant,
+    art: Option<PathBuf>,
+}
+
+/// The open panel's Music tab.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MusicRow {
+    pub track: Track,
     pub art: Option<PathBuf>,
 }
 
@@ -56,6 +106,12 @@ pub enum NotchModel {
     Wings { left: Left, right: Right },
 }
 
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PanelModel {
+    pub sessions: Vec<SessionRow>,
+    pub music: Option<MusicRow>,
+}
+
 #[derive(Default)]
 pub struct Store {
     sessions: HashMap<String, Session>,
@@ -63,35 +119,46 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn apply(&mut self, session_id: &str, project: &str, activity: Activity, now: Instant) {
+    pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) {
         let state = match activity {
             Activity::Ended => {
-                self.sessions.remove(session_id);
+                self.sessions.remove(&event.id);
                 return;
             }
             Activity::Started | Activity::Working => SessionState::Working,
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
         };
+        let previous = self.sessions.remove(&event.id);
+        let since = match &previous {
+            Some(p) if p.state == state => p.since,
+            _ => now,
+        };
         self.sessions.insert(
-            session_id.to_string(),
+            event.id,
             Session {
-                project: project.to_string(),
+                cwd: event.cwd,
+                host: event
+                    .host
+                    .or_else(|| previous.as_ref().and_then(|p| p.host.clone())),
+                title: event.title.or_else(|| previous.and_then(|p| p.title)),
+                detail: event.detail,
                 state,
+                since,
                 last_event: now,
             },
         );
     }
 
-    pub fn set_music(&mut self, track_id: &str, playing: bool) {
+    pub fn set_track(&mut self, track: Track, now: Instant) {
         let art = self
             .music
             .take()
-            .filter(|m| m.track_id == track_id)
+            .filter(|m| m.track.id == track.id)
             .and_then(|m| m.art);
         self.music = Some(Music {
-            track_id: track_id.to_string(),
-            playing,
+            track,
+            reported_at: now,
             art,
         });
     }
@@ -99,7 +166,7 @@ impl Store {
     /// Art arrives after the playback event, from the download thread; it
     /// only applies if that track is still the current one.
     pub fn set_art(&mut self, track_id: &str, art: PathBuf) {
-        if let Some(music) = self.music.as_mut().filter(|m| m.track_id == track_id) {
+        if let Some(music) = self.music.as_mut().filter(|m| m.track.id == track_id) {
             music.art = Some(art);
         }
     }
@@ -107,11 +174,11 @@ impl Store {
     pub fn model(&self, now: Instant) -> NotchModel {
         let count = |state| {
             self.live(now)
-                .filter(|session| session.state == state)
+                .filter(|(_, session)| session.state == state)
                 .count()
         };
         let (waiting, working) = (count(SessionState::Waiting), count(SessionState::Working));
-        let playing = self.music.as_ref().filter(|m| m.playing);
+        let playing = self.music.as_ref().filter(|m| m.track.playing);
 
         // Music keeps the left wing. Claude takes the right one while it
         // needs you, then hands it back to the meter.
@@ -141,25 +208,76 @@ impl Store {
         }
     }
 
+    /// Waiting first, oldest at the top so a stale approval stands out; then
+    /// working, then finished, most recent first.
+    pub fn panel(&self, now: Instant) -> PanelModel {
+        let mut sessions: Vec<SessionRow> = self
+            .live(now)
+            .map(|(id, s)| SessionRow {
+                id: id.clone(),
+                project: project_name(&s.cwd),
+                title: s.title.clone(),
+                detail: s.detail.clone(),
+                state: s.state,
+                age: now.duration_since(s.since),
+                host: s.host.clone(),
+                cwd: s.cwd.clone(),
+            })
+            .collect();
+        let rank = |state| match state {
+            SessionState::Waiting => 0,
+            SessionState::Working => 1,
+            SessionState::Finished => 2,
+        };
+        sessions.sort_by(|a, b| {
+            rank(a.state)
+                .cmp(&rank(b.state))
+                .then_with(|| match a.state {
+                    SessionState::Waiting => b.age.cmp(&a.age),
+                    _ => a.age.cmp(&b.age),
+                })
+        });
+        let music = self.music.as_ref().map(|m| {
+            let mut track = m.track.clone();
+            if track.playing {
+                track.position += now.duration_since(m.reported_at);
+                if let Some(duration) = track.duration {
+                    track.position = track.position.min(duration);
+                }
+            }
+            MusicRow {
+                track,
+                art: m.art.clone(),
+            }
+        });
+        PanelModel { sessions, music }
+    }
+
     /// When the model will next change with no new event, so the caller can
     /// wake once for it instead of polling.
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
         self.live(now)
-            .map(|session| (session.last_event + stale_after(session.state)).duration_since(now))
+            .map(|(_, s)| (s.last_event + stale_after(s.state)).duration_since(now))
             .min()
     }
 
-    /// Drops sessions that have expired, then yields the rest.
-    fn live(&self, now: Instant) -> impl Iterator<Item = &Session> {
+    fn live(&self, now: Instant) -> impl Iterator<Item = (&String, &Session)> {
         self.sessions
-            .values()
-            .filter(move |s| now.duration_since(s.last_event) < stale_after(s.state))
+            .iter()
+            .filter(move |(_, s)| now.duration_since(s.last_event) < stale_after(s.state))
     }
 
     pub fn prune(&mut self, now: Instant) {
         self.sessions
             .retain(|_, s| now.duration_since(s.last_event) < stale_after(s.state));
     }
+}
+
+pub fn project_name(cwd: &str) -> String {
+    cwd.rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("Claude Code")
+        .to_string()
 }
 
 fn stale_after(state: SessionState) -> Duration {
@@ -178,6 +296,25 @@ mod tests {
         NotchModel::Wings { left, right }
     }
 
+    fn event(id: &str, cwd: &str) -> SessionEvent {
+        SessionEvent {
+            id: id.into(),
+            cwd: cwd.into(),
+            ..Default::default()
+        }
+    }
+
+    fn track(id: &str, playing: bool) -> Track {
+        Track {
+            id: id.into(),
+            name: "Teardrop".into(),
+            playing,
+            duration: Some(Duration::from_secs(329)),
+            position: Duration::from_secs(10),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn nothing_live_is_idle() {
         let store = Store::default();
@@ -187,10 +324,11 @@ mod tests {
     #[test]
     fn playing_shows_art_and_the_meter() {
         let mut store = Store::default();
-        store.set_music("t1", true);
+        let now = Instant::now();
+        store.set_track(track("t1", true), now);
         store.set_art("t1", "/a.jpg".into());
         assert_eq!(
-            store.model(Instant::now()),
+            store.model(now),
             wings(Left::Art(Some("/a.jpg".into())), Right::Meter)
         );
     }
@@ -198,30 +336,29 @@ mod tests {
     #[test]
     fn paused_music_leaves_the_notch() {
         let mut store = Store::default();
-        store.set_music("t1", true);
-        store.set_music("t1", false);
-        assert_eq!(store.model(Instant::now()), NotchModel::Idle);
+        let now = Instant::now();
+        store.set_track(track("t1", true), now);
+        store.set_track(track("t1", false), now);
+        assert_eq!(store.model(now), NotchModel::Idle);
     }
 
     #[test]
     fn art_for_an_old_track_is_ignored_and_a_new_track_drops_old_art() {
         let mut store = Store::default();
-        store.set_music("t1", true);
+        let now = Instant::now();
+        store.set_track(track("t1", true), now);
         store.set_art("t1", "/a.jpg".into());
-        store.set_music("t2", true);
+        store.set_track(track("t2", true), now);
         store.set_art("t1", "/late.jpg".into());
-        assert_eq!(
-            store.model(Instant::now()),
-            wings(Left::Art(None), Right::Meter)
-        );
+        assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
     }
 
     #[test]
     fn working_sessions_are_counted_in_grey() {
         let mut store = Store::default();
         let now = Instant::now();
-        store.apply("a", "peal", Activity::Working, now);
-        store.apply("b", "api", Activity::Started, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(event("b", "/p/api"), Activity::Started, now);
         assert_eq!(
             store.model(now),
             wings(Left::Claude { needs_you: false }, Right::Working(2))
@@ -232,8 +369,8 @@ mod tests {
     fn waiting_beats_working_and_rings_the_glyph() {
         let mut store = Store::default();
         let now = Instant::now();
-        store.apply("a", "peal", Activity::Working, now);
-        store.apply("b", "api", Activity::Waiting, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(event("b", "/p/api"), Activity::Waiting, now);
         assert_eq!(
             store.model(now),
             wings(Left::Claude { needs_you: true }, Right::Waiting(1))
@@ -244,12 +381,12 @@ mod tests {
     fn music_keeps_the_left_wing_while_claude_takes_the_right() {
         let mut store = Store::default();
         let now = Instant::now();
-        store.set_music("t1", true);
-        store.apply("a", "peal", Activity::Working, now);
+        store.set_track(track("t1", true), now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
         assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
-        store.apply("a", "peal", Activity::Waiting, now);
+        store.apply(event("a", "/p/peal"), Activity::Waiting, now);
         assert_eq!(store.model(now), wings(Left::Art(None), Right::Waiting(1)));
-        store.apply("a", "peal", Activity::Working, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
         assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
     }
 
@@ -257,11 +394,11 @@ mod tests {
     fn finished_and_ended_sessions_leave_the_closed_notch() {
         let mut store = Store::default();
         let now = Instant::now();
-        store.apply("a", "peal", Activity::Working, now);
-        store.apply("a", "peal", Activity::Finished, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
         assert_eq!(store.model(now), NotchModel::Idle);
-        store.apply("b", "api", Activity::Waiting, now);
-        store.apply("b", "api", Activity::Ended, now);
+        store.apply(event("b", "/p/api"), Activity::Waiting, now);
+        store.apply(event("b", "/p/api"), Activity::Ended, now);
         assert_eq!(store.model(now), NotchModel::Idle);
     }
 
@@ -269,7 +406,7 @@ mod tests {
     fn quiet_sessions_go_stale_and_report_when() {
         let mut store = Store::default();
         let t0 = Instant::now();
-        store.apply("a", "peal", Activity::Working, t0);
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
         assert_eq!(store.next_expiry(t0), Some(WORKING_STALE));
         let later = t0 + WORKING_STALE;
         assert_eq!(store.model(later), NotchModel::Idle);
@@ -281,10 +418,57 @@ mod tests {
     fn waiting_outlives_working() {
         let mut store = Store::default();
         let t0 = Instant::now();
-        store.apply("a", "peal", Activity::Waiting, t0);
+        store.apply(event("a", "/p/peal"), Activity::Waiting, t0);
         assert_eq!(
             store.model(t0 + WORKING_STALE + Duration::from_secs(1)),
             wings(Left::Claude { needs_you: true }, Right::Waiting(1))
         );
+    }
+
+    #[test]
+    fn panel_orders_waiting_oldest_first_then_working_then_finished() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("done", "/p/api"), Activity::Finished, t0);
+        store.apply(event("old-wait", "/p/peal"), Activity::Waiting, t0);
+        store.apply(event("busy", "/p/web"), Activity::Working, t0);
+        let t1 = t0 + Duration::from_secs(60);
+        store.apply(event("new-wait", "/p/dots"), Activity::Waiting, t1);
+        let ids: Vec<_> = store.panel(t1).sessions.into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, ["old-wait", "new-wait", "busy", "done"]);
+    }
+
+    #[test]
+    fn age_counts_from_the_state_change_and_title_and_host_stick() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let mut first = event("a", "/p/peal");
+        first.title = Some("Notch design".into());
+        first.host = Some("com.microsoft.VSCode".into());
+        store.apply(first, Activity::Waiting, t0);
+        let t1 = t0 + Duration::from_secs(90);
+        let mut again = event("a", "/p/peal");
+        again.detail = Some("Bash: git push".into());
+        store.apply(again, Activity::Waiting, t1);
+        let row = &store.panel(t1).sessions[0];
+        assert_eq!(row.age, Duration::from_secs(90));
+        assert_eq!(row.title.as_deref(), Some("Notch design"));
+        assert_eq!(row.host.as_deref(), Some("com.microsoft.VSCode"));
+        assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
+        assert_eq!(row.project, "peal");
+    }
+
+    #[test]
+    fn panel_position_advances_only_while_playing_and_stops_at_the_end() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.set_track(track("t1", true), t0);
+        let later = store.panel(t0 + Duration::from_secs(5)).music.unwrap();
+        assert_eq!(later.track.position, Duration::from_secs(15));
+        let way_later = store.panel(t0 + Duration::from_secs(9999)).music.unwrap();
+        assert_eq!(way_later.track.position, Duration::from_secs(329));
+        store.set_track(track("t1", false), t0);
+        let paused = store.panel(t0 + Duration::from_secs(5)).music.unwrap();
+        assert_eq!(paused.track.position, Duration::from_secs(10));
     }
 }

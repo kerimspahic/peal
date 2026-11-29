@@ -1,17 +1,28 @@
 //! The black shape around the MacBook notch, drawn with Core Animation in a
 //! borderless panel that sits above the menu bar on every Space.
+//!
+//! Everything is laid out on one fixed canvas whose top centre is the
+//! notch's top centre. The window is resized to show only the part in use
+//! (the wings, an arrival, or the open panel) so clicks anywhere else reach
+//! the app underneath.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFont, NSFontWeightSemibold, NSImage, NSMainMenuWindowLevel,
-    NSPanel, NSScreen, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
+    NSBezelStyle, NSButton, NSColor, NSControlSize, NSEvent, NSFont, NSFontWeightBold,
+    NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView,
+    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSScreen, NSSound, NSTextAlignment,
+    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -22,13 +33,14 @@ use objc2_quartz_core::{
     kCAMediaTimingFunctionEaseInEaseOut,
 };
 
-use crate::store::{Left, NotchModel, Right};
+use crate::banner::{Banner, Glyph, Image, Sound};
+use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
+use crate::store::{Left, NotchModel, PanelModel, Right};
 
 /// The concave flare where the shape meets the menu bar.
 const EAR: CGFloat = 6.0;
 /// Each wing. Much wider and the wings start covering app menus.
 const WING: CGFloat = 74.0;
-const BOTTOM_RADIUS: CGFloat = 10.0;
 const ICON: CGFloat = 20.0;
 const DOT: CGFloat = 7.0;
 /// 11 pt keeps "2 waiting" inside the wing; 12 pt needs about 85 pt.
@@ -36,25 +48,215 @@ const LABEL_SIZE: CGFloat = 11.0;
 const BAR_WIDTH: CGFloat = 3.0;
 const BAR_GAP: CGFloat = 2.5;
 const BAR_HEIGHT: CGFloat = 13.0;
+const PANEL_WIDTH: CGFloat = 580.0;
+const ARRIVAL_WIDTH: CGFloat = 360.0;
+const ARRIVAL_DEPTH: CGFloat = 52.0;
+const ARRIVAL_TIME: Duration = Duration::from_secs(4);
+/// Long enough to cross the gap between the wing and the opening panel.
+const CLOSE_DELAY: Duration = Duration::from_millis(350);
+const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
+const CANVAS_HEIGHT: CGFloat = 520.0;
 /// Close to SwiftUI's default spring (response 0.4 s, damping 0.8):
 /// stiffness = (2π / response)², damping = 4π · ratio / response.
 const STIFFNESS: CGFloat = 247.0;
 const DAMPING: CGFloat = 25.0;
 
+const CLAY: u32 = 0xE08A66;
+const CLAY_TEXT: u32 = 0xF0A07E;
+const PRIMARY: u32 = 0xF5F5F7;
+const SECONDARY: u32 = 0xAEAEB2;
+const GREY_DOT: u32 = 0x8E8E93;
+const ROW: u32 = 0x1C1C1E;
+const ROW_INNER: u32 = 0x2C2C2E;
+const SELECTED_TAB: u32 = 0x3A3A3C;
+const ART_PLACEHOLDER: u32 = 0x23272F;
+const GREEN: u32 = 0x30D158;
+
+/// Things that happen to the notch, all handled on the main thread.
+#[derive(Debug, Clone, Copy)]
+pub enum Event {
+    Entered,
+    Moved,
+    Exited,
+    Clicked,
+    CloseIfOutside(u64),
+    ArrivalDone(u64),
+    Tick(u64),
+    Action(Action),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Action {
+    ShowClaude,
+    ShowMusic,
+    Close,
+    OpenSession(usize),
+    PlayPause,
+    Next,
+    Previous,
+    OpenSpotify,
+}
+
+/// What the owner should do after an event, because it reaches outside the
+/// notch.
+pub enum Effect {
+    Activate {
+        bundle_id: String,
+        folder: Option<String>,
+    },
+    Spotify(&'static str),
+}
+
+define_class!(
+    /// The canvas: takes hover and clicks for the whole shape.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealNotchView"]
+    struct NotchView;
+
+    unsafe impl NSObjectProtocol for NotchView {}
+
+    impl NotchView {
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            crate::notch_event(Event::Entered);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, _event: &NSEvent) {
+            crate::notch_event(Event::Moved);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            crate::notch_event(Event::Exited);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            crate::notch_event(Event::Clicked);
+        }
+
+        // Peal is never the active app, so without this the first click
+        // would only bring the window forward.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
+
+define_class!(
+    #[unsafe(super(NSButton))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealButton"]
+    struct PealButton;
+
+    unsafe impl NSObjectProtocol for PealButton {}
+
+    impl PealButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
+
+define_class!(
+    /// The target of every button in the panel.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealNotchActions"]
+    struct Actions;
+
+    unsafe impl NSObjectProtocol for Actions {}
+
+    impl Actions {
+        #[unsafe(method(showClaude:))]
+        fn show_claude(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowClaude));
+        }
+        #[unsafe(method(showMusic:))]
+        fn show_music(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowMusic));
+        }
+        #[unsafe(method(close:))]
+        fn close(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Close));
+        }
+        #[unsafe(method(openSession:))]
+        fn open_session(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::OpenSession(sender.tag().max(0) as usize)));
+        }
+        #[unsafe(method(playPause:))]
+        fn play_pause(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::PlayPause));
+        }
+        #[unsafe(method(nextTrack:))]
+        fn next_track(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Next));
+        }
+        #[unsafe(method(previousTrack:))]
+        fn previous_track(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Previous));
+        }
+        #[unsafe(method(openSpotify:))]
+        fn open_spotify(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::OpenSpotify));
+        }
+    }
+);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Closed,
+    Arrival,
+    Open(Tab),
+}
+
+/// The visible black body, centred under the notch: everything but the ears.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Body {
+    width: CGFloat,
+    height: CGFloat,
+    radius: CGFloat,
+}
+
+#[derive(Clone, Copy)]
+enum Weight {
+    Regular,
+    Bold,
+}
+
 pub struct Notch {
+    mtm: MainThreadMarker,
     panel: Retained<NSPanel>,
+    canvas: Retained<NotchView>,
+    content: Option<Retained<NSView>>,
+    actions: Retained<Actions>,
     shape: Retained<CAShapeLayer>,
     icon: Retained<CALayer>,
     label: Retained<CATextLayer>,
     dot: Retained<CALayer>,
     bars: Vec<Retained<CALayer>>,
     claude_glyph: Option<Retained<NSImage>>,
-    width: CGFloat,
+    default_glyph: Option<Retained<NSImage>>,
+    top_center: CGPoint,
+    notch_width: CGFloat,
     height: CGFloat,
+    mode: Mode,
     model: NotchModel,
-    /// Bumped on every render, so a collapse that finishes after the notch
-    /// has opened again doesn't hide it.
+    panel_model: PanelModel,
+    shown: Option<PanelView>,
+    body: Body,
+    inside: bool,
+    hover: u64,
+    arrival: u64,
+    /// Bumped on every transition, so a collapse that finishes after the
+    /// notch has grown again doesn't shrink or hide it.
     generation: Rc<Cell<u64>>,
+    elapsed: Option<(Retained<NSTextField>, Duration, Instant)>,
+    tick: u64,
 }
 
 impl Notch {
@@ -68,20 +270,19 @@ impl Notch {
         let notch_width = frame.size.width
             - screen.auxiliaryTopLeftArea().size.width
             - screen.auxiliaryTopRightArea().size.width;
-        let width = notch_width + 2.0 * (WING + EAR);
         let scale = screen.backingScaleFactor();
         eprintln!(
             "peal-agent: notch {notch_width}×{height} pt on a {}×{} screen",
             frame.size.width, frame.size.height
         );
-
-        let origin = CGPoint::new(
-            frame.origin.x + (frame.size.width - width) / 2.0,
-            frame.origin.y + frame.size.height - height,
+        let top_center = CGPoint::new(
+            frame.origin.x + frame.size.width / 2.0,
+            frame.origin.y + frame.size.height,
         );
+
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             NSPanel::alloc(mtm),
-            CGRect::new(origin, CGSize::new(width, height)),
+            rect(top_center.x, top_center.y - height, notch_width, height),
             NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
             NSBackingStoreType::Buffered,
             false,
@@ -102,45 +303,78 @@ impl Notch {
         panel.setOpaque(false);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setHasShadow(false);
-        // Phase 4 adds hover; until then every click goes through.
-        panel.setIgnoresMouseEvents(true);
+        panel.setAcceptsMouseMovedEvents(true);
+        let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+        panel.setAppearance(dark.as_deref());
 
-        let view = panel.contentView()?;
-        view.setWantsLayer(true);
-        let root = view.layer()?;
+        let canvas: Retained<NotchView> = unsafe {
+            msg_send![
+                NotchView::alloc(mtm),
+                initWithFrame: rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT)
+            ]
+        };
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&canvas),
+                None,
+            )
+        };
+        canvas.addTrackingArea(&tracking);
+        panel.contentView()?.addSubview(&canvas);
+
+        // Shape and wings live in a layer-hosting view of their own, beneath
+        // the panel's real controls.
+        let shapes = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+        );
+        let root = CALayer::new();
+        shapes.setLayer(Some(&root));
+        shapes.setWantsLayer(true);
+        canvas.addSubview(&shapes);
 
         let shape = CAShapeLayer::new();
-        shape.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(width, height)));
+        shape.setFrame(rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT));
         shape.setFillColor(Some(&rgb(0x000000)));
         shape.setOpacity(0.0);
         root.addSublayer(&shape);
 
+        let mid_y = CANVAS_HEIGHT - height / 2.0;
+        let left_x = CANVAS_WIDTH / 2.0 - notch_width / 2.0 - WING;
+        let right_x = CANVAS_WIDTH / 2.0 + notch_width / 2.0;
+
         let icon = CALayer::new();
-        icon.setFrame(CGRect::new(
-            CGPoint::new(EAR + (WING - ICON) / 2.0, (height - ICON) / 2.0),
-            CGSize::new(ICON, ICON),
+        icon.setFrame(rect(
+            left_x + (WING - ICON) / 2.0,
+            mid_y - ICON / 2.0,
+            ICON,
+            ICON,
         ));
         icon.setCornerRadius(5.0);
         icon.setMasksToBounds(true);
         icon.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         icon.setContentsScale(scale);
-        icon.setBorderColor(Some(&rgb(0xE08A66)));
+        icon.setBorderColor(Some(&rgb(CLAY)));
         root.addSublayer(&icon);
 
-        let right_x = width - EAR - WING;
         let dot = CALayer::new();
-        dot.setFrame(CGRect::new(
-            CGPoint::new(right_x + 6.0, (height - DOT) / 2.0),
-            CGSize::new(DOT, DOT),
-        ));
+        dot.setFrame(rect(right_x + 6.0, mid_y - DOT / 2.0, DOT, DOT));
         dot.setCornerRadius(DOT / 2.0);
         root.addSublayer(&dot);
 
         let label = CATextLayer::new();
         let label_height = 14.0;
-        label.setFrame(CGRect::new(
-            CGPoint::new(right_x + 6.0 + DOT + 5.0, (height - label_height) / 2.0),
-            CGSize::new(WING - 6.0 - DOT - 5.0 - 2.0, label_height),
+        label.setFrame(rect(
+            right_x + 6.0 + DOT + 5.0,
+            mid_y - label_height / 2.0,
+            WING - 6.0 - DOT - 5.0 - 2.0,
+            label_height,
         ));
         let font = NSFont::systemFontOfSize_weight(LABEL_SIZE, unsafe { NSFontWeightSemibold });
         // NSFont is toll-free bridged to CTFont, which CATextLayer takes.
@@ -156,107 +390,301 @@ impl Notch {
                 let bar = CALayer::new();
                 // Grow from the bottom edge.
                 bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
-                bar.setFrame(CGRect::new(
-                    CGPoint::new(
-                        right_x + (WING - bars_width) / 2.0 + i as CGFloat * (BAR_WIDTH + BAR_GAP),
-                        (height - BAR_HEIGHT) / 2.0,
-                    ),
-                    CGSize::new(BAR_WIDTH, BAR_HEIGHT),
+                bar.setFrame(rect(
+                    right_x + (WING - bars_width) / 2.0 + i as CGFloat * (BAR_WIDTH + BAR_GAP),
+                    mid_y - BAR_HEIGHT / 2.0,
+                    BAR_WIDTH,
+                    BAR_HEIGHT,
                 ));
                 bar.setCornerRadius(BAR_WIDTH / 2.0);
-                bar.setBackgroundColor(Some(&rgb(0xF5F5F7)));
+                bar.setBackgroundColor(Some(&rgb(PRIMARY)));
                 root.addSublayer(&bar);
                 bar
             })
             .collect();
 
-        let claude_glyph = resources.and_then(|dir| image(&dir.join("Glyphs/claude.png")));
+        let actions: Retained<Actions> = unsafe { msg_send![Actions::alloc(mtm), init] };
+        let glyph = |name: &str| resources.and_then(|dir| image(&dir.join("Glyphs").join(name)));
+        let body = Body {
+            width: notch_width,
+            height,
+            radius: 8.0,
+        };
         let notch = Self {
+            mtm,
             panel,
+            canvas,
+            content: None,
+            actions,
             shape,
             icon,
             label,
             dot,
             bars,
-            claude_glyph,
-            width,
+            claude_glyph: glyph("claude.png"),
+            default_glyph: glyph("default.png"),
+            top_center,
+            notch_width,
             height,
+            mode: Mode::Closed,
             model: NotchModel::Idle,
+            panel_model: PanelModel::default(),
+            shown: None,
+            body,
+            inside: false,
+            hover: 0,
+            arrival: 0,
             generation: Rc::default(),
+            elapsed: None,
+            tick: 0,
         };
-        notch.shape.setPath(Some(&notch.path(false)));
-        notch.show_contents(false);
+        notch.shape.setPath(Some(&notch.path(body)));
+        notch.show_wings(false);
+        notch.place_window(body);
+        notch.panel.setIgnoresMouseEvents(true);
         notch.panel.orderFrontRegardless();
+        crate::space::pin(&notch.panel);
         Some(notch)
     }
 
-    pub fn render(&mut self, model: &NotchModel) {
-        if *model == self.model {
+    pub fn is_open(&self) -> bool {
+        matches!(self.mode, Mode::Open(_))
+    }
+
+    /// The store changed: keep the latest, and redraw whatever is showing.
+    pub fn render(&mut self, model: &NotchModel, panel: &PanelModel) {
+        self.panel_model = panel.clone();
+        let model_changed = *model != self.model;
+        self.model = model.clone();
+        match self.mode {
+            Mode::Closed if model_changed => self.show_closed(),
+            Mode::Open(tab) => self.show_open(tab, false),
+            _ => {}
+        }
+    }
+
+    pub fn handle(&mut self, event: Event) -> Option<Effect> {
+        match event {
+            // Entering alone doesn't open: the window also "enters" a cursor
+            // that's sitting still when it grows underneath it. Only the
+            // mouse actually moving over the black shape opens the panel.
+            Event::Entered => {
+                self.inside = true;
+                self.hover += 1;
+            }
+            Event::Moved => {
+                if !self.is_open() && self.model != NotchModel::Idle && self.under_mouse() {
+                    self.open(None);
+                }
+            }
+            Event::Exited => {
+                self.inside = false;
+                self.hover += 1;
+                let hover = self.hover;
+                self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
+            }
+            Event::Clicked => {
+                if !self.is_open() && self.model != NotchModel::Idle {
+                    self.open(None);
+                }
+            }
+            Event::CloseIfOutside(hover) => {
+                if hover == self.hover && !self.inside && self.is_open() {
+                    self.close();
+                }
+            }
+            Event::ArrivalDone(arrival) => {
+                if arrival == self.arrival && self.mode == Mode::Arrival {
+                    self.mode = Mode::Closed;
+                    self.show_closed();
+                }
+            }
+            Event::Tick(tick) => self.update_elapsed(tick),
+            Event::Action(action) => return self.act(action),
+        }
+        None
+    }
+
+    /// A new event drops down for a few seconds, then folds into its wing.
+    /// With the panel open, the new row is already there, so only the sound
+    /// plays.
+    pub fn arrive(&mut self, banner: &Banner) {
+        play(banner.sound);
+        if self.is_open() {
             return;
         }
-        let opening = self.model == NotchModel::Idle;
-        self.model = model.clone();
-        self.generation.set(self.generation.get() + 1);
-        let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        self.arrival += 1;
+        self.mode = Mode::Arrival;
+        let line = [banner.subtitle.as_deref(), banner.body.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let picture = match &banner.image {
+            Some(Image::File(path)) => image(path),
+            Some(Image::Glyph(Glyph::Claude)) => self.claude_glyph.clone(),
+            Some(Image::Glyph(Glyph::Default)) | None => self.default_glyph.clone(),
+        };
+        let body = Body {
+            width: ARRIVAL_WIDTH,
+            height: self.height + ARRIVAL_DEPTH,
+            radius: 22.0,
+        };
+        let content = self.arrival_view(body, &banner.title, &line, picture.as_deref());
+        self.set_content(Some(content));
+        self.show_wings(false);
+        self.transition(body);
+        let arrival = self.arrival;
+        self.after(ARRIVAL_TIME, Event::ArrivalDone(arrival));
+    }
 
-        match model {
+    /// Called once a transition's animation has finished.
+    pub fn settled(&mut self, generation: u64) {
+        if generation == self.generation.get() {
+            self.place_window(self.body);
+        }
+    }
+
+    fn open(&mut self, tab: Option<Tab>) {
+        let tab = tab.unwrap_or_else(|| {
+            let has_sessions = !self.panel_model.sessions.is_empty();
+            let playing = self
+                .panel_model
+                .music
+                .as_ref()
+                .is_some_and(|m| m.track.playing);
+            if playing && !has_sessions {
+                Tab::Music
+            } else {
+                Tab::Claude
+            }
+        });
+        let force = self.mode != Mode::Open(tab);
+        self.mode = Mode::Open(tab);
+        self.show_open(tab, force);
+    }
+
+    fn close(&mut self) {
+        self.mode = Mode::Closed;
+        self.show_closed();
+    }
+
+    fn act(&mut self, action: Action) -> Option<Effect> {
+        match action {
+            Action::ShowClaude => self.open(Some(Tab::Claude)),
+            Action::ShowMusic => self.open(Some(Tab::Music)),
+            Action::Close => self.close(),
+            Action::OpenSession(index) => {
+                let row = self.panel_model.sessions.get(index)?.clone();
+                self.close();
+                return Some(Effect::Activate {
+                    bundle_id: row.host?,
+                    folder: Some(row.cwd),
+                });
+            }
+            Action::PlayPause => return Some(Effect::Spotify("playpause")),
+            Action::Next => return Some(Effect::Spotify("next track")),
+            Action::Previous => return Some(Effect::Spotify("previous track")),
+            Action::OpenSpotify => {
+                self.close();
+                return Some(Effect::Activate {
+                    bundle_id: crate::spotify::BUNDLE_ID.into(),
+                    folder: None,
+                });
+            }
+        }
+        None
+    }
+
+    fn show_closed(&mut self) {
+        self.set_content(None);
+        self.elapsed = None;
+        match self.model.clone() {
             NotchModel::Idle => {
-                self.show_contents(false);
-                self.animate_to(self.path(false), reduce_motion, true);
+                self.show_wings(false);
+                self.transition(Body {
+                    width: self.notch_width,
+                    height: self.height,
+                    radius: 8.0,
+                });
             }
             NotchModel::Wings { left, right } => {
-                if opening {
-                    self.panel.orderFrontRegardless();
-                    without_actions(|| {
-                        self.shape.setPath(Some(&self.path(false)));
-                        self.shape.setOpacity(1.0);
-                    });
-                }
-                self.show_left(left);
-                self.show_right(*right);
-                self.animate_to(self.path(true), reduce_motion, false);
+                self.show_left(&left);
+                self.show_right(right);
+                self.transition(Body {
+                    width: self.notch_width + 2.0 * WING,
+                    height: self.height,
+                    radius: 10.0,
+                });
             }
         }
     }
 
-    /// Notch-sized when closed, so the growth starts from the hardware's own
-    /// outline; full width with both wings when open.
-    /// Layer coordinates run bottom-up: y = h is the top edge, where the ears
-    /// flare out into the menu bar, and y = 0 is the rounded bottom.
-    fn path(&self, open: bool) -> CFRetained<CGMutablePath> {
-        let (h, b) = (self.height, BOTTOM_RADIUS);
-        let inset = if open { EAR } else { EAR + WING };
-        let (x0, x1) = (inset, self.width - inset);
-        let path = CGMutablePath::new();
-        let p = Some(&*path);
-        let none = std::ptr::null();
-        unsafe {
-            CGMutablePath::move_to_point(p, none, x0 - EAR, h);
-            CGMutablePath::add_quad_curve_to_point(p, none, x0, h, x0, h - EAR);
-            CGMutablePath::add_line_to_point(p, none, x0, b);
-            CGMutablePath::add_quad_curve_to_point(p, none, x0, 0.0, x0 + b, 0.0);
-            CGMutablePath::add_line_to_point(p, none, x1 - b, 0.0);
-            CGMutablePath::add_quad_curve_to_point(p, none, x1, 0.0, x1, b);
-            CGMutablePath::add_line_to_point(p, none, x1, h - EAR);
-            CGMutablePath::add_quad_curve_to_point(p, none, x1, h, x1 + EAR, h);
+    /// Rebuilds the panel only when what it says has changed, so a click is
+    /// never lost to a button being replaced underneath it.
+    fn show_open(&mut self, tab: Tab, force: bool) {
+        let view = panel_view::view(&self.panel_model, tab);
+        if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
+            return;
         }
-        CGMutablePath::close_subpath(p);
-        path
+        let (content, height) = self.panel_view(&view);
+        self.set_content(Some(content));
+        self.shown = Some(view);
+        self.show_wings(false);
+        self.transition(Body {
+            width: PANEL_WIDTH,
+            height,
+            radius: 32.0,
+        });
     }
 
-    fn animate_to(&self, path: CFRetained<CGMutablePath>, reduce_motion: bool, hide_after: bool) {
+    fn set_content(&mut self, content: Option<Retained<NSView>>) {
+        if let Some(old) = self.content.take() {
+            old.removeFromSuperview();
+        }
+        self.shown = None;
+        if let Some(new) = content {
+            self.canvas.addSubview(&new);
+            self.content = Some(new);
+        }
+    }
+
+    /// Grows the window to fit both shapes first, springs the path, then
+    /// shrinks the window to the new shape once it has settled.
+    fn transition(&mut self, to: Body) {
+        let from = self.body;
+        self.body = to;
+        self.generation.set(self.generation.get() + 1);
+        let generation = self.generation.get();
+        let idle = to.width <= self.notch_width && to.height <= self.height;
+
+        self.place_window(Body {
+            width: from.width.max(to.width),
+            height: from.height.max(to.height),
+            radius: to.radius,
+        });
+        self.panel.setIgnoresMouseEvents(idle);
+        if !idle {
+            without_actions(|| self.shape.setOpacity(1.0));
+        }
+
+        let reduce_motion = NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+        let path = self.path(to);
         CATransaction::begin();
-        if hide_after {
+        let done = {
             let shape = self.shape.clone();
-            let generation = self.generation.clone();
-            let expected = generation.get();
-            let completion = RcBlock::new(move || {
-                if generation.get() == expected {
+            let counter = self.generation.clone();
+            RcBlock::new(move || {
+                if counter.get() != generation {
+                    return;
+                }
+                if idle {
                     without_actions(|| shape.setOpacity(0.0));
                 }
-            });
-            unsafe { CATransaction::setCompletionBlock(Some(&completion)) };
-        }
+                crate::notch_settled(generation);
+            })
+        };
+        unsafe { CATransaction::setCompletionBlock(Some(&done)) };
         if reduce_motion {
             CATransaction::setDisableActions(true);
             self.shape.setPath(Some(&path));
@@ -274,13 +702,73 @@ impl Notch {
         CATransaction::commit();
     }
 
-    fn show_contents(&self, visible: bool) {
+    /// The window covers exactly `body` plus its ears; the canvas is shifted
+    /// so its top centre stays on the notch.
+    fn place_window(&self, body: Body) {
+        let width = body.width + 2.0 * EAR;
+        self.panel.setFrame_display(
+            rect(
+                self.top_center.x - width / 2.0,
+                self.top_center.y - body.height,
+                width,
+                body.height,
+            ),
+            true,
+        );
+        self.canvas.setFrameOrigin(CGPoint::new(
+            -(CANVAS_WIDTH - width) / 2.0,
+            body.height - CANVAS_HEIGHT,
+        ));
+    }
+
+    /// Bottom-up layer coordinates: the top edge is the canvas top, where the
+    /// ears flare out into the menu bar.
+    fn path(&self, body: Body) -> CFRetained<CGMutablePath> {
+        let top = CANVAS_HEIGHT;
+        let bottom = top - body.height;
+        let r = body.radius.min(body.height / 2.0);
+        let x0 = (CANVAS_WIDTH - body.width) / 2.0;
+        let x1 = x0 + body.width;
+        let path = CGMutablePath::new();
+        let p = Some(&*path);
+        let none = std::ptr::null();
+        unsafe {
+            CGMutablePath::move_to_point(p, none, x0 - EAR, top);
+            CGMutablePath::add_quad_curve_to_point(p, none, x0, top, x0, top - EAR);
+            CGMutablePath::add_line_to_point(p, none, x0, bottom + r);
+            CGMutablePath::add_quad_curve_to_point(p, none, x0, bottom, x0 + r, bottom);
+            CGMutablePath::add_line_to_point(p, none, x1 - r, bottom);
+            CGMutablePath::add_quad_curve_to_point(p, none, x1, bottom, x1, bottom + r);
+            CGMutablePath::add_line_to_point(p, none, x1, top - EAR);
+            CGMutablePath::add_quad_curve_to_point(p, none, x1, top, x1 + EAR, top);
+        }
+        CGMutablePath::close_subpath(p);
+        path
+    }
+
+    /// Whether the cursor is over the black body itself, not the transparent
+    /// rest of a window that is mid-transition.
+    fn under_mouse(&self) -> bool {
+        let mouse = NSEvent::mouseLocation();
+        let left = self.top_center.x - self.body.width / 2.0;
+        mouse.x >= left
+            && mouse.x <= left + self.body.width
+            && mouse.y <= self.top_center.y
+            && mouse.y >= self.top_center.y - self.body.height
+    }
+
+    fn after(&self, delay: Duration, event: Event) {
+        let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
+        let _ = DispatchQueue::main().after(when, move || crate::notch_event(event));
+    }
+
+    fn show_wings(&self, visible: bool) {
         let opacity = if visible { 1.0 } else { 0.0 };
         self.icon.setOpacity(opacity);
         self.label.setOpacity(opacity);
         self.dot.setOpacity(opacity);
-        for bar in &self.bars {
-            bar.setOpacity(opacity);
+        if !visible {
+            self.stop_meter();
         }
     }
 
@@ -294,7 +782,7 @@ impl Notch {
             self.icon
                 .setContents(contents.as_deref().map(|i| i.as_ref()))
         };
-        self.icon.setBackgroundColor(Some(&rgb(0x23272F)));
+        self.icon.setBackgroundColor(Some(&rgb(ART_PLACEHOLDER)));
         let ring = matches!(left, Left::Claude { needs_you: true });
         self.icon.setBorderWidth(if ring { 1.5 } else { 0.0 });
         self.icon.setOpacity(1.0);
@@ -308,8 +796,8 @@ impl Notch {
                 self.start_meter();
                 return;
             }
-            Right::Working(n) => (format!("{n} working"), 0x8E8E93, 0xC7C7CC),
-            Right::Waiting(n) => (format!("{n} waiting"), 0xE08A66, 0xF0A07E),
+            Right::Working(n) => (format!("{n} working"), GREY_DOT, 0xC7C7CC),
+            Right::Waiting(n) => (format!("{n} waiting"), CLAY, CLAY_TEXT),
         };
         self.stop_meter();
         unsafe {
@@ -349,12 +837,479 @@ impl Notch {
             bar.setOpacity(0.0);
         }
     }
+
+    fn arrival_view(
+        &self,
+        body: Body,
+        title: &str,
+        line: &str,
+        picture: Option<&NSImage>,
+    ) -> Retained<NSView> {
+        let view = self.blank_canvas();
+        let x0 = (CANVAS_WIDTH - body.width) / 2.0;
+        let top = CANVAS_HEIGHT - self.height - 6.0;
+        view.addSubview(&self.image_view(picture, rect(x0 + 16.0, top - 38.0, 34.0, 34.0), 8.0));
+        let (x, w) = (x0 + 60.0, body.width - 76.0);
+        view.addSubview(&self.label(
+            title,
+            13.0,
+            Weight::Bold,
+            PRIMARY,
+            rect(x, top - 19.0, w, 17.0),
+        ));
+        view.addSubview(&self.label(
+            line,
+            12.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(x, top - 37.0, w, 16.0),
+        ));
+        view
+    }
+
+    fn panel_view(&mut self, view: &PanelView) -> (Retained<NSView>, CGFloat) {
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+
+        let (claude_bg, music_bg) = match view.tab {
+            Tab::Claude => (Some(SELECTED_TAB), None),
+            Tab::Music => (None, Some(SELECTED_TAB)),
+        };
+        content.addSubview(&self.tab_button(
+            "Claude Code",
+            sel!(showClaude:),
+            claude_bg,
+            rect(left, y, 108.0, 28.0),
+        ));
+        content.addSubview(&self.tab_button(
+            "Music",
+            sel!(showMusic:),
+            music_bg,
+            rect(left + 112.0, y, 70.0, 28.0),
+        ));
+        content.addSubview(&self.symbol_button(
+            "chevron.up",
+            "Close Peal",
+            sel!(close:),
+            SECONDARY,
+            rect(left + width - 30.0, y, 30.0, 28.0),
+        ));
+        y -= 10.0;
+
+        self.elapsed = None;
+        y = match view.tab {
+            Tab::Claude => self.claude_tab(&content, view, left, width, y),
+            Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
+        };
+        (content, CANVAS_HEIGHT - y + 16.0)
+    }
+
+    fn claude_tab(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        left: CGFloat,
+        width: CGFloat,
+        mut y: CGFloat,
+    ) -> CGFloat {
+        if view.rows.is_empty() {
+            y -= 30.0;
+            content.addSubview(&self.label(
+                "No Claude Code sessions right now",
+                13.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(left + 4.0, y + 6.0, width, 18.0),
+            ));
+            return y;
+        }
+        for (index, row) in view.rows.iter().enumerate() {
+            let height = if row.detail.is_some() { 94.0 } else { 58.0 };
+            y -= height;
+            content.addSubview(&self.session_row(row, index, rect(left, y, width, height)));
+            y -= 8.0;
+        }
+        if view.more > 0 {
+            y -= 16.0;
+            content.addSubview(&self.label(
+                &format!("+{} more", view.more),
+                12.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(left + 4.0, y, width, 16.0),
+            ));
+        }
+        y
+    }
+
+    fn session_row(&self, row: &RowView, index: usize, frame: CGRect) -> Retained<NSView> {
+        let view = self.box_view(frame, ROW, 18.0);
+        let (w, h) = (frame.size.width, frame.size.height);
+        let glyph = self.image_view(
+            self.claude_glyph.as_deref(),
+            rect(14.0, h - 14.0 - 32.0, 32.0, 32.0),
+            8.0,
+        );
+        if row.tone == Tone::Clay
+            && let Some(layer) = glyph.layer()
+        {
+            layer.setBorderWidth(1.5);
+            layer.setBorderColor(Some(&rgb(CLAY)));
+        }
+        view.addSubview(&glyph);
+
+        let button_width = if row.open_label.is_some() { 132.0 } else { 0.0 };
+        let text_w = w - 56.0 - 14.0 - button_width;
+        view.addSubview(&self.label(
+            &row.title,
+            13.0,
+            Weight::Bold,
+            PRIMARY,
+            rect(56.0, h - 31.0, text_w, 17.0),
+        ));
+        let (dot, color) = match row.tone {
+            Tone::Clay => (CLAY, CLAY_TEXT),
+            Tone::Grey => (GREY_DOT, SECONDARY),
+            Tone::Green => (GREEN, SECONDARY),
+        };
+        view.addSubview(&self.box_view(rect(56.0, h - 45.0, 7.0, 7.0), dot, 3.5));
+        view.addSubview(&self.label(
+            &row.status,
+            12.0,
+            Weight::Regular,
+            color,
+            rect(68.0, h - 50.0, text_w - 12.0, 16.0),
+        ));
+
+        if let Some(detail) = &row.detail {
+            let code_w = w - 56.0 - 14.0;
+            let code = self.box_view(rect(56.0, 12.0, code_w, 26.0), ROW_INNER, 8.0);
+            let text = self.label(
+                detail,
+                12.0,
+                Weight::Regular,
+                0xE5E5EA,
+                rect(8.0, 4.0, code_w - 16.0, 17.0),
+            );
+            let mono =
+                NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
+            text.setFont(Some(&mono));
+            code.addSubview(&text);
+            view.addSubview(&code);
+        }
+        if let Some(open) = row.open_label {
+            let button = self.push_button(
+                open,
+                sel!(openSession:),
+                rect(w - 14.0 - 124.0, h - 42.0, 124.0, 28.0),
+            );
+            button.setTag(index as isize);
+            view.addSubview(&button);
+        }
+        view
+    }
+
+    fn music_tab(
+        &mut self,
+        content: &NSView,
+        music: Option<&MusicView>,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        let Some(music) = music else {
+            content.addSubview(&self.label(
+                "Nothing playing in Spotify",
+                13.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(left + 4.0, y - 24.0, width, 18.0),
+            ));
+            return y - 30.0;
+        };
+        let top = y;
+        let art = music.art.as_deref().and_then(image);
+        content.addSubview(&self.image_view(
+            art.as_deref(),
+            rect(left, top - 104.0, 104.0, 104.0),
+            14.0,
+        ));
+        let x = left + 120.0;
+        let w = width - 120.0;
+        content.addSubview(&self.label(
+            &music.name,
+            16.0,
+            Weight::Bold,
+            PRIMARY,
+            rect(x, top - 22.0, w, 20.0),
+        ));
+        content.addSubview(&self.label(
+            &music.byline,
+            13.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(x, top - 41.0, w, 17.0),
+        ));
+
+        let track = NSView::initWithFrame(NSView::alloc(self.mtm), rect(x, top - 56.0, w, 4.0));
+        let base = CALayer::new();
+        base.setBackgroundColor(Some(&rgb(SELECTED_TAB)));
+        base.setCornerRadius(2.0);
+        track.setLayer(Some(&base));
+        track.setWantsLayer(true);
+        let fill = CALayer::new();
+        fill.setBackgroundColor(Some(&rgb(PRIMARY)));
+        fill.setCornerRadius(2.0);
+        fill.setAnchorPoint(CGPoint::new(0.0, 0.5));
+        fill.setFrame(rect(0.0, 0.0, w * music.fraction, 4.0));
+        if let Some(remaining) = music.remaining.filter(|r| *r > 0.0) {
+            // One animation for the rest of the track: no per-second updates.
+            let grow =
+                CABasicAnimation::animationWithKeyPath(Some(ns_string!("bounds.size.width")));
+            unsafe {
+                grow.setFromValue(Some(NSNumber::new_f64(w * music.fraction).as_ref()));
+                grow.setToValue(Some(NSNumber::new_f64(w).as_ref()));
+            }
+            grow.setDuration(remaining);
+            fill.setBounds(rect(0.0, 0.0, w, 4.0));
+            fill.addAnimation_forKey(&grow, Some(ns_string!("progress")));
+        }
+        base.addSublayer(&fill);
+        content.addSubview(&track);
+
+        let elapsed = self.label(
+            &music.elapsed,
+            11.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(x, top - 74.0, 60.0, 14.0),
+        );
+        content.addSubview(&elapsed);
+        let total = self.label(
+            &music.total,
+            11.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(x + w - 60.0, top - 74.0, 60.0, 14.0),
+        );
+        total.setAlignment(NSTextAlignment::Right);
+        content.addSubview(&total);
+        if music.playing {
+            let position = self
+                .panel_model
+                .music
+                .as_ref()
+                .map(|m| m.track.position)
+                .unwrap_or_default();
+            self.elapsed = Some((elapsed, position, Instant::now()));
+            self.tick += 1;
+            self.after(Duration::from_secs(1), Event::Tick(self.tick));
+        }
+
+        let controls_y = top - 112.0;
+        let (play, play_label) = if music.playing {
+            ("pause.fill", "Pause")
+        } else {
+            ("play.fill", "Play")
+        };
+        content.addSubview(&self.symbol_button(
+            "backward.fill",
+            "Previous track",
+            sel!(previousTrack:),
+            PRIMARY,
+            rect(x - 6.0, controls_y, 36.0, 32.0),
+        ));
+        content.addSubview(&self.symbol_button(
+            play,
+            play_label,
+            sel!(playPause:),
+            PRIMARY,
+            rect(x + 32.0, controls_y, 36.0, 32.0),
+        ));
+        content.addSubview(&self.symbol_button(
+            "forward.fill",
+            "Next track",
+            sel!(nextTrack:),
+            PRIMARY,
+            rect(x + 70.0, controls_y, 36.0, 32.0),
+        ));
+        content.addSubview(&self.push_button(
+            "Open Spotify",
+            sel!(openSpotify:),
+            rect(x + w - 112.0, controls_y + 2.0, 112.0, 28.0),
+        ));
+        controls_y
+    }
+
+    /// Keeps the elapsed time counting while the player is open, without
+    /// rebuilding anything.
+    fn update_elapsed(&mut self, tick: u64) {
+        if tick != self.tick || self.mode != Mode::Open(Tab::Music) {
+            return;
+        }
+        if let Some((label, position, since)) = &self.elapsed {
+            let secs = (*position + since.elapsed()).as_secs();
+            label.setStringValue(&NSString::from_str(&format!(
+                "{}:{:02}",
+                secs / 60,
+                secs % 60
+            )));
+            self.after(Duration::from_secs(1), Event::Tick(tick));
+        }
+    }
+
+    fn blank_canvas(&self) -> Retained<NSView> {
+        NSView::initWithFrame(
+            NSView::alloc(self.mtm),
+            rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+        )
+    }
+
+    fn box_view(&self, frame: CGRect, color: u32, radius: CGFloat) -> Retained<NSView> {
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        let layer = CALayer::new();
+        layer.setBackgroundColor(Some(&rgb(color)));
+        layer.setCornerRadius(radius);
+        view.setLayer(Some(&layer));
+        view.setWantsLayer(true);
+        view
+    }
+
+    fn image_view(
+        &self,
+        image: Option<&NSImage>,
+        frame: CGRect,
+        radius: CGFloat,
+    ) -> Retained<NSImageView> {
+        let view = NSImageView::initWithFrame(NSImageView::alloc(self.mtm), frame);
+        view.setImage(image);
+        view.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        view.setWantsLayer(true);
+        if let Some(layer) = view.layer() {
+            layer.setCornerRadius(radius);
+            layer.setMasksToBounds(true);
+            layer.setBackgroundColor(Some(&rgb(ART_PLACEHOLDER)));
+        }
+        view
+    }
+
+    fn label(
+        &self,
+        text: &str,
+        size: CGFloat,
+        weight: Weight,
+        color: u32,
+        frame: CGRect,
+    ) -> Retained<NSTextField> {
+        let label = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
+        let weight = unsafe {
+            match weight {
+                Weight::Regular => NSFontWeightRegular,
+                Weight::Bold => NSFontWeightBold,
+            }
+        };
+        label.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+        label.setTextColor(Some(&ns_color(color)));
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        label.setFrame(frame);
+        label
+    }
+
+    fn new_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
+        let target: &AnyObject = &self.actions;
+        let button: Retained<PealButton> = unsafe {
+            msg_send![
+                PealButton::class(),
+                buttonWithTitle: &*NSString::from_str(title),
+                target: Some(target),
+                action: Some(action)
+            ]
+        };
+        button.setFrame(frame);
+        button
+    }
+
+    fn push_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
+        let button = self.new_button(title, action, frame);
+        button.setBezelStyle(NSBezelStyle::Push);
+        button.setControlSize(NSControlSize::Small);
+        button
+    }
+
+    fn tab_button(
+        &self,
+        title: &str,
+        action: Sel,
+        background: Option<u32>,
+        frame: CGRect,
+    ) -> Retained<PealButton> {
+        let button = self.new_button(title, action, frame);
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
+            NSFontWeightSemibold
+        })));
+        button.setContentTintColor(Some(&ns_color(PRIMARY)));
+        button.setWantsLayer(true);
+        if let (Some(layer), Some(color)) = (button.layer(), background) {
+            layer.setBackgroundColor(Some(&rgb(color)));
+            layer.setCornerRadius(14.0);
+        }
+        button
+    }
+
+    fn symbol_button(
+        &self,
+        symbol: &str,
+        description: &str,
+        action: Sel,
+        tint: u32,
+        frame: CGRect,
+    ) -> Retained<PealButton> {
+        let button = self.new_button("", action, frame);
+        button.setBordered(false);
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            Some(&NSString::from_str(description)),
+        );
+        button.setImage(image.as_deref());
+        button.setContentTintColor(Some(&ns_color(tint)));
+        button
+    }
 }
 
 impl Drop for Notch {
     fn drop(&mut self) {
         self.panel.orderOut(None);
     }
+}
+
+/// The parts of the panel that need new views when they change; the progress
+/// and elapsed time move on their own.
+fn structure(view: &PanelView) -> PanelView {
+    let mut view = view.clone();
+    if let Some(music) = &mut view.music {
+        music.elapsed.clear();
+        music.fraction = 0.0;
+        music.remaining = None;
+    }
+    view
+}
+
+fn play(sound: Sound) {
+    let name = match sound {
+        Sound::Named(name) => name,
+        Sound::Default => "Tink",
+        Sound::Silent => return,
+    };
+    if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
+        sound.play();
+    }
+}
+
+fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
+    CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
 }
 
 fn without_actions(f: impl FnOnce()) {
@@ -368,9 +1323,19 @@ fn image(path: &Path) -> Option<Retained<NSImage>> {
     NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))
 }
 
+fn channels(hex: u32) -> (CGFloat, CGFloat, CGFloat) {
+    let channel = |shift: u32| CGFloat::from((hex >> shift) & 0xFF) / 255.0;
+    (channel(16), channel(8), channel(0))
+}
+
 fn rgb(hex: u32) -> CFRetained<CGColor> {
-    let channel = |shift: u32| f64::from((hex >> shift) & 0xFF) / 255.0;
-    CGColor::new_srgb(channel(16), channel(8), channel(0), 1.0)
+    let (r, g, b) = channels(hex);
+    CGColor::new_srgb(r, g, b, 1.0)
+}
+
+fn ns_color(hex: u32) -> Retained<NSColor> {
+    let (r, g, b) = channels(hex);
+    NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
 }
 
 /// Core Foundation objects are Objective-C objects, which is what animation

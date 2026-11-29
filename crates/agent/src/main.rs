@@ -3,7 +3,9 @@ mod claude;
 mod login;
 mod notch;
 mod notifier;
+mod panel_view;
 mod socket;
+mod space;
 mod spotify;
 mod spotify_bridge;
 mod store;
@@ -27,7 +29,7 @@ use peal_proto::Message;
 use banner::{Banner, Deduper};
 use claude::Activity;
 use notch::Notch;
-use store::Store;
+use store::{SessionEvent, Store, Track};
 
 /// Everything the main thread owns. Only touched from the main thread, so a
 /// thread-local needs no locking.
@@ -112,14 +114,25 @@ fn watch_screens(mtm: MainThreadMarker) {
 }
 
 /// Re-renders the notch, then wakes once when the next session goes stale,
-/// rather than polling.
+/// rather than polling. While the panel is open it also wakes each half
+/// minute, for the "waiting 2 min" ages.
 fn refresh(app: &mut App) {
     let now = Instant::now();
     app.store.prune(now);
-    if let Some(notch) = &mut app.notch {
-        notch.render(&app.store.model(now));
-    }
-    let Some(wait) = app.store.next_expiry(now) else {
+    let open = match &mut app.notch {
+        Some(notch) => {
+            notch.render(&app.store.model(now), &app.store.panel(now));
+            notch.is_open()
+        }
+        None => false,
+    };
+    let expiry = app.store.next_expiry(now);
+    let wait = match (expiry, open) {
+        (Some(expiry), true) => Some(expiry.min(Duration::from_secs(30))),
+        (None, true) => Some(Duration::from_secs(30)),
+        (expiry, false) => expiry,
+    };
+    let Some(wait) = wait else {
         return;
     };
     app.timer += 1;
@@ -135,11 +148,58 @@ fn refresh(app: &mut App) {
     });
 }
 
-pub fn music_changed(track_id: String, playing: bool) {
+/// Hover, clicks, buttons and timers on the notch. Always handled on a later
+/// turn of the main queue, so it never runs inside another borrow of the app.
+pub fn notch_event(event: notch::Event) {
+    DispatchQueue::main().exec_async(move || {
+        let mut effect = None;
+        with_app(|app| {
+            if let Some(notch) = &mut app.notch {
+                effect = notch.handle(event);
+            }
+            // Opening or closing changes whether the ages need ticking.
+            refresh(app);
+        });
+        match effect {
+            Some(notch::Effect::Activate { bundle_id, folder }) => {
+                notifier::activate(&banner::Activate { bundle_id, folder });
+            }
+            Some(notch::Effect::Spotify(command)) => spotify_bridge::control(command),
+            None => {}
+        }
+    });
+}
+
+pub fn notch_settled(generation: u64) {
+    DispatchQueue::main().exec_async(move || {
+        with_app(|app| {
+            if let Some(notch) = &mut app.notch {
+                notch.settled(generation);
+            }
+        });
+    });
+}
+
+pub fn track_changed(track: Track) {
     with_app(|app| {
-        app.store.set_music(&track_id, playing);
+        app.store.set_track(track, Instant::now());
         refresh(app);
     });
+}
+
+/// Every banner goes through here. With a notch on screen the notch is the
+/// only alert: a drop-down and the event's sound, with nothing posted to
+/// Notification Center (the user asked for the notch alone). Without one it's
+/// an ordinary banner.
+pub fn announce(banner: Banner) {
+    with_app(|app| announce_in(app, banner));
+}
+
+fn announce_in(app: &mut App, banner: Banner) {
+    match &mut app.notch {
+        Some(notch) => notch.arrive(&banner),
+        None => notifier::post(&banner),
+    }
 }
 
 pub fn art_ready(track_id: String, art: PathBuf) {
@@ -152,21 +212,8 @@ pub fn art_ready(track_id: String, art: PathBuf) {
 /// What one hook event means: a change to the session's state, a banner, or
 /// both. Worked out on the connection's thread.
 struct Prepared {
-    activity: Option<(String, String, Activity)>,
-    /// The flag marks a Claude Code banner, which is deduped and only posted
-    /// when no screen has a notch (see [`post_if_no_notch`]).
+    session: Option<(SessionEvent, Activity)>,
     banner: Option<(Banner, bool)>,
-}
-
-/// Claude Code and Spotify are already in the notch, so their banners would be
-/// the same news twice. They're the fallback for when no screen has a notch:
-/// lid closed, or external displays only.
-pub fn post_if_no_notch(banner: Banner) {
-    with_app(|app| {
-        if app.notch.is_none() {
-            notifier::post(&banner);
-        }
-    });
 }
 
 /// Runs on the connection's thread, so reading a long transcript never stalls
@@ -175,16 +222,14 @@ fn on_message(message: Message) {
     let prepared = prepare(message);
     DispatchQueue::main().exec_async(move || {
         with_app(|app| {
-            if let Some((session_id, project, activity)) = prepared.activity {
-                app.store
-                    .apply(&session_id, &project, activity, Instant::now());
+            if let Some((event, activity)) = prepared.session {
+                app.store.apply(event, activity, Instant::now());
                 refresh(app);
             }
-            if let Some((banner, from_hook)) = prepared.banner
-                && (!from_hook
-                    || (app.notch.is_none() && app.deduper.admit(&banner.thread, Instant::now())))
+            if let Some((banner, dedupe)) = prepared.banner
+                && (!dedupe || app.deduper.admit(&banner.thread, Instant::now()))
             {
-                notifier::post(&banner);
+                announce_in(app, banner);
             }
         });
     });
@@ -198,37 +243,53 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 fn prepare(message: Message) -> Prepared {
-    match message {
-        Message::Notify(notify) => Prepared {
-            activity: None,
-            banner: Some((Banner::from_notify(notify), false)),
-        },
-        Message::Hook { payload, host } => {
-            let activity = claude::activity(&payload).map(|activity| {
-                let field = |key: &str| {
-                    payload
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                let cwd = field("cwd");
-                let project = cwd
-                    .rsplit('/')
-                    .find(|p| !p.is_empty())
-                    .unwrap_or("")
-                    .to_string();
-                (field("session_id"), project, activity)
-            });
-            let banner = claude::alert(&payload).map(|alert| {
-                let session_title = alert
-                    .transcript_path
-                    .as_deref()
-                    .and_then(|path| std::fs::read_to_string(path).ok())
-                    .and_then(|transcript| title::session_title(&transcript));
-                (Banner::from_alert(alert, session_title, host), true)
-            });
-            Prepared { activity, banner }
+    let (payload, host) = match message {
+        Message::Notify(notify) => {
+            return Prepared {
+                session: None,
+                banner: Some((Banner::from_notify(notify), false)),
+            };
         }
-    }
+        Message::Hook { payload, host } => (payload, host),
+    };
+    let field = |key: &str| payload.get(key).and_then(|v| v.as_str());
+    let alert = claude::alert(&payload);
+    let activity = claude::activity(&payload);
+
+    // Reading the transcript costs a file read, so only the events where the
+    // title can be new or a banner needs it pay for it; tool events reuse the
+    // last one.
+    let wants_title = alert.is_some()
+        || matches!(
+            field("hook_event_name"),
+            Some("SessionStart" | "UserPromptSubmit")
+        );
+    let title = wants_title
+        .then(|| {
+            field("session_title").map(String::from).or_else(|| {
+                let transcript = std::fs::read_to_string(field("transcript_path")?).ok()?;
+                title::session_title(&transcript)
+            })
+        })
+        .flatten();
+
+    let session = activity.map(|activity| {
+        let detail = match &alert {
+            Some(alert) => alert.detail.clone(),
+            None if field("hook_event_name") == Some("PreToolUse") => {
+                claude::tool_summary(&payload)
+            }
+            None => None,
+        };
+        let event = SessionEvent {
+            id: field("session_id").unwrap_or_default().into(),
+            cwd: field("cwd").unwrap_or_default().into(),
+            host: host.clone(),
+            title: title.clone(),
+            detail,
+        };
+        (event, activity)
+    });
+    let banner = alert.map(|alert| (Banner::from_alert(alert, title, host), true));
+    Prepared { session, banner }
 }
