@@ -43,6 +43,39 @@ bundle would mean a second permission prompt. Each source gets its own
 `threadIdentifier` (`spotify`, `claude-<session>`) so Notification Center stacks
 them separately.
 
+**Session titles come from the transcript.** Hooks only get `session_title` when
+the user set one, so Peal reads `transcript_path`. It uses the last
+`custom-title` entry, then the last `ai-title` (the generated name in the session
+list), then the first real prompt, then the first 8 characters of the session ID.
+The read happens on the connection's thread, never the main one.
+
+**Hook payloads, from the hooks reference.** `Notification` carries
+`notification_type`. `permission_prompt` arrives about 6 s after the
+`PermissionRequest` for the same prompt, so Peal drops it as a repeat.
+`idle_prompt`, `elicitation_*` and `agent_needs_input` mean waiting. `Stop`
+carries `last_assistant_message`, and its first line becomes the banner body.
+Hooks inherit the parent environment, so `__CFBundleIdentifier` names the app
+the session runs in (checked: `com.microsoft.VSCode` from the extension). A click
+reopens that app, and VS Code also gets the session's folder so the right window
+comes forward. Command hooks default to a 600 s timeout; `async: true` hooks
+never block the session.
+
+**A held approval races the editor's prompt, and the first answer wins.**
+Verified 2026-11-29 in the terminal (Claude Code 2.1.291), in two runs:
+
+- A `PermissionRequest` hook that slept 20 s did not delay the prompt. It was on
+  screen within about 2 s while the hook was still running.
+- A hook that answered `{"behavior":"allow"}` after 8 s closed the open prompt
+  and ran the command, shown as "Allowed by PermissionRequest hook".
+
+So Peal can hold the hook while you decide in the notch, and answering in the
+editor still works the whole time. The timeout only bounds how long a hook
+process lingers after you answered elsewhere.
+
+**One banner per moment.** A question fires `PreToolUse` and then a
+`Notification`. The first banner for a session wins, and anything else for it
+within 3 s is dropped.
+
 **Ad-hoc signing.** Personal and reinstallable, no paid Apple account. Developer ID
 signing and notarization become necessary only if Peal ships as a binary.
 
@@ -131,7 +164,7 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 | `SessionStart` | Adds the session; project = basename of `cwd` |
 | `UserPromptSubmit` | Marks it working; clears a stale "waiting" |
 | `PreToolUse` | Marks it working, with the tool name |
-| `PermissionRequest` | Marks it waiting. When approving from the notch is on, holds the hook until Allow, Deny or a timeout. On a timeout it exits without a decision, so Claude Code shows its own prompt |
+| `PermissionRequest` | Marks it waiting. When approving from the notch is on, holds the hook until Allow, Deny or a timeout. Claude Code's own prompt shows in parallel, and the first answer wins |
 | `PostToolUse` | Clears waiting if it was answered elsewhere |
 | `Notification` | Question or idle prompt: marks it waiting |
 | `Stop` | Marks it finished; it clears itself after 10 minutes |
@@ -170,15 +203,9 @@ idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 
 ## Open
 
-**An approval held in the notch may hide the editor's prompt.** While a
-`PermissionRequest` hook is held, Claude Code probably doesn't show its own
-prompt, so you can't answer from VS Code until the timeout. If that's how it
-behaves, the timeout length is the whole tradeoff. **Verify this first: it
-decides whether approving from the notch is worth having.**
-
-**Session titles.** The hook JSON carries `cwd` and `transcript_path`, but probably
-no title. The candidates are the first user prompt from the transcript (one read
-per session), or project name only.
+**Approvals in the VS Code extension.** The race below was verified in the
+terminal. The extension runs the same engine, so it should behave the same.
+Confirm it when phase 5 lands.
 
 **Two alerts for one event.** An arrival in the notch plus a system banner is the
 same news twice. Check whether a notification can go into Notification Center

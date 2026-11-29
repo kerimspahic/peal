@@ -5,10 +5,10 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
 use std::time::Duration;
 
-use dispatch2::DispatchQueue;
 use peal_proto::{Envelope, Message, PROTOCOL_VERSION, socket_path};
 
-/// Binds the socket and hands each message to `on_message` on the main queue.
+/// Binds the socket and hands each message to `on_message`, on the thread
+/// that read it.
 pub fn listen(on_message: fn(Message)) -> io::Result<()> {
     let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
     if UnixStream::connect(&path).is_ok() {
@@ -54,7 +54,7 @@ fn read_one(stream: UnixStream, on_message: fn(Message)) {
     }
     match serde_json::from_str::<Envelope>(&line) {
         Ok(envelope) if envelope.v == PROTOCOL_VERSION => {
-            DispatchQueue::main().exec_async(move || on_message(envelope.message));
+            on_message(envelope.message);
         }
         Ok(envelope) => eprintln!(
             "peal-agent: protocol v{} from the CLI, expected v{PROTOCOL_VERSION}",

@@ -1,3 +1,5 @@
+mod install;
+
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -9,7 +11,8 @@ use peal_proto::{BUNDLE_ID, Envelope, Message, Notify, socket_path};
 
 const USAGE: &str = "usage:
   peal notify --title <text> [--source <name>] [--subtitle <text>] [--body <text>]
-  peal hook < hook.json";
+  peal hook < hook.json
+  peal install-hooks";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,6 +31,7 @@ fn main() -> ExitCode {
             let _ = read_hook().and_then(send);
             ExitCode::SUCCESS
         }
+        Some("install-hooks") => report(install::run()),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
@@ -62,6 +66,7 @@ fn read_hook() -> io::Result<Message> {
     io::stdin().read_to_string(&mut input)?;
     Ok(Message::Hook {
         payload: serde_json::from_str(&input)?,
+        host: std::env::var("__CFBundleIdentifier").ok(),
     })
 }
 

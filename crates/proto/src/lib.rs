@@ -34,6 +34,10 @@ pub enum Message {
     /// needs updating when Claude Code adds fields.
     Hook {
         payload: serde_json::Value,
+        /// Bundle ID of the app the session runs in (VS Code, Terminal…), from
+        /// the `__CFBundleIdentifier` that macOS sets and hooks inherit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
 }
 
@@ -76,10 +80,11 @@ mod tests {
     fn hook_payload_is_kept_verbatim() {
         let json = r#"{"v":1,"kind":"hook","payload":{"hook_event_name":"Stop","session_id":"abc","extra":[1,2]}}"#;
         let envelope: Envelope = serde_json::from_str(json).unwrap();
-        let Message::Hook { payload } = envelope.message else {
+        let Message::Hook { payload, host } = envelope.message else {
             panic!("expected a hook message");
         };
         assert_eq!(payload["hook_event_name"], "Stop");
         assert_eq!(payload["extra"][1], 2);
+        assert_eq!(host, None);
     }
 }

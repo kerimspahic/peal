@@ -1,0 +1,231 @@
+//! Which Claude Code hook events deserve a banner, and what they say.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Approval,
+    Question,
+    Waiting,
+    Finished,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Approval => "Approval needed",
+            Kind::Question => "Question",
+            Kind::Waiting => "Waiting for you",
+            Kind::Finished => "Finished",
+        }
+    }
+
+    /// The sound says what happened, so the bold line can say where.
+    pub fn sound(self) -> &'static str {
+        match self {
+            Kind::Approval => "Funk",
+            Kind::Question => "Submarine",
+            Kind::Waiting => "Ping",
+            Kind::Finished => "Glass",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Alert {
+    pub kind: Kind,
+    pub session_id: String,
+    pub cwd: String,
+    pub transcript_path: Option<String>,
+    pub detail: Option<String>,
+}
+
+pub fn alert(payload: &Value) -> Option<Alert> {
+    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+    let (kind, detail) = match field("hook_event_name")? {
+        "PermissionRequest" => (Kind::Approval, Some(tool_summary(payload)?)),
+        "PreToolUse" => match field("tool_name")? {
+            "AskUserQuestion" => (Kind::Question, first_question(payload)),
+            "ExitPlanMode" => (Kind::Question, Some("Plan ready for review".into())),
+            _ => return None,
+        },
+        "Notification" => match field("notification_type") {
+            // Sent about six seconds after the PermissionRequest for the same
+            // prompt, so it would only repeat a banner already shown.
+            Some("permission_prompt") => return None,
+            None
+            | Some(
+                "idle_prompt"
+                | "elicitation_dialog"
+                | "elicitation_url_dialog"
+                | "agent_needs_input",
+            ) => (Kind::Waiting, field("message").map(String::from)),
+            Some(_) => return None,
+        },
+        "Stop" => (
+            Kind::Finished,
+            field("last_assistant_message").and_then(first_line),
+        ),
+        _ => return None,
+    };
+    Some(Alert {
+        kind,
+        session_id: field("session_id").unwrap_or_default().into(),
+        cwd: field("cwd").unwrap_or_default().into(),
+        transcript_path: field("transcript_path").map(String::from),
+        detail,
+    })
+}
+
+fn tool_summary(payload: &Value) -> Option<String> {
+    let tool = payload["tool_name"].as_str()?;
+    let input = &payload["tool_input"];
+    let argument = match tool {
+        "Bash" => input["command"].as_str().and_then(first_line),
+        "Edit" | "Write" | "Read" | "MultiEdit" => input["file_path"].as_str().map(file_name),
+        "NotebookEdit" => input["notebook_path"].as_str().map(file_name),
+        "WebFetch" => input["url"].as_str().map(String::from),
+        _ => None,
+    };
+    Some(match argument {
+        Some(argument) => format!("{tool}: {argument}"),
+        None => tool.to_string(),
+    })
+}
+
+fn first_question(payload: &Value) -> Option<String> {
+    payload["tool_input"]["questions"][0]["question"]
+        .as_str()
+        .map(String::from)
+}
+
+fn first_line(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(String::from)
+}
+
+fn file_name(path: &str) -> String {
+    path.rsplit('/').next().unwrap_or(path).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn hook(event: &str, extra: Value) -> Value {
+        let mut payload = json!({
+            "hook_event_name": event,
+            "session_id": "7cfc47ba-417f",
+            "cwd": "/Users/me/Projects/peal",
+            "transcript_path": "/tmp/t.jsonl",
+        });
+        payload
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        payload
+    }
+
+    #[test]
+    fn approval_shows_the_command() {
+        let alert = alert(&hook(
+            "PermissionRequest",
+            json!({"tool_name": "Bash", "tool_input": {"command": "git push origin main\necho done"}}),
+        ))
+        .unwrap();
+        assert_eq!(alert.kind, Kind::Approval);
+        assert_eq!(alert.detail.as_deref(), Some("Bash: git push origin main"));
+        assert_eq!(alert.session_id, "7cfc47ba-417f");
+    }
+
+    #[test]
+    fn approval_shows_only_the_file_name_for_edits() {
+        let alert = alert(&hook(
+            "PermissionRequest",
+            json!({"tool_name": "Edit", "tool_input": {"file_path": "/Users/me/.zshrc"}}),
+        ))
+        .unwrap();
+        assert_eq!(alert.detail.as_deref(), Some("Edit: .zshrc"));
+    }
+
+    #[test]
+    fn approval_for_an_unknown_tool_names_the_tool() {
+        let alert = alert(&hook(
+            "PermissionRequest",
+            json!({"tool_name": "mcp__github__create_pr", "tool_input": {}}),
+        ))
+        .unwrap();
+        assert_eq!(alert.detail.as_deref(), Some("mcp__github__create_pr"));
+    }
+
+    #[test]
+    fn questions_come_from_ask_user_question_and_plans() {
+        let ask = alert(&hook(
+            "PreToolUse",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "Which bundle ID?"}]}}),
+        ))
+        .unwrap();
+        assert_eq!(ask.kind, Kind::Question);
+        assert_eq!(ask.detail.as_deref(), Some("Which bundle ID?"));
+
+        let plan = alert(&hook("PreToolUse", json!({"tool_name": "ExitPlanMode"}))).unwrap();
+        assert_eq!(plan.kind, Kind::Question);
+    }
+
+    #[test]
+    fn other_tool_uses_are_silent() {
+        assert_eq!(
+            alert(&hook("PreToolUse", json!({"tool_name": "Bash"}))),
+            None
+        );
+        assert_eq!(
+            alert(&hook("PostToolUse", json!({"tool_name": "Bash"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn the_permission_reminder_is_dropped() {
+        let reminder = hook(
+            "Notification",
+            json!({"notification_type": "permission_prompt", "message": "Claude needs your permission"}),
+        );
+        assert_eq!(alert(&reminder), None);
+    }
+
+    #[test]
+    fn idle_and_untyped_notifications_mean_waiting() {
+        let idle = alert(&hook(
+            "Notification",
+            json!({"notification_type": "idle_prompt", "message": "Claude is waiting for your input"}),
+        ))
+        .unwrap();
+        assert_eq!(idle.kind, Kind::Waiting);
+        assert_eq!(
+            idle.detail.as_deref(),
+            Some("Claude is waiting for your input")
+        );
+        assert!(alert(&hook("Notification", json!({"message": "hi"}))).is_some());
+        assert_eq!(
+            alert(&hook(
+                "Notification",
+                json!({"notification_type": "auth_success"})
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn finished_carries_the_first_line_of_the_last_message() {
+        let done = alert(&hook(
+            "Stop",
+            json!({"last_assistant_message": "\n\nScaffolded the workspace.\n\nDetails…"}),
+        ))
+        .unwrap();
+        assert_eq!(done.kind, Kind::Finished);
+        assert_eq!(done.detail.as_deref(), Some("Scaffolded the workspace."));
+    }
+}

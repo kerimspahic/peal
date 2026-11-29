@@ -11,7 +11,7 @@ like: [BRIEF.md](BRIEF.md).
 | Phase | What you get | Status |
 |---|---|---|
 | 0. Skeleton | Workspace, socket, CLI, bundle build, CI | done |
-| 1. Claude Code banners | Hooks give real banners; the old notifier can go | next |
+| 1. Claude Code banners | Hooks give real banners; the old notifier can go | done, in daily use |
 | 2. Spotify banners | Track-change banners with album art | |
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | |
@@ -33,12 +33,12 @@ like: [BRIEF.md](BRIEF.md).
 
 Replaces the current notifier script for Claude Code.
 
-- **Spike first, about 30 minutes.** Register a `PermissionRequest` hook that just
-  sleeps, and check whether the terminal and VS Code still show their own prompt
-  while it waits. Record the answer in DESIGN.md. It decides whether phase 5
-  exists as designed.
-- **Spike: hook payloads.** Log every hook event's JSON for a day. Settle where the
-  session title comes from (the first user prompt in the transcript, or none).
+- ~~**Spike first: does a held `PermissionRequest` hide the prompt?**~~ No. The
+  prompt shows in parallel, and a hook's late "allow" closes it. Phase 5 stands,
+  and it's better than designed. Details in DESIGN.md.
+- ~~**Spike: hook payloads.**~~ Settled from the hooks reference and the old
+  notifier script, without a day of logging. See "Session titles" and "Hook
+  payloads" in DESIGN.md.
 - Agent: ask for notification permission on first launch, then post banners with
   `UNUserNotificationCenter`.
 - Banner layout from the brief: `project · session` as the title, the event as
@@ -53,6 +53,7 @@ Replaces the current notifier script for Claude Code.
   backup and prints the diff.
 
 **Done when** the old notifier hook is removed and nothing is missed for a week.
+The old hooks were removed on 2026-11-29; the week of use runs from there.
 
 ## 2. Spotify banners
 
@@ -104,12 +105,15 @@ banners no longer duplicate the notch on the built-in display.
 
 ## 5. Approvals
 
-Only if the phase 1 spike shows a held hook is acceptable.
+The phase 1 spike showed that the notch and the editor's prompt race, and the
+first answer wins.
 
 - `PermissionRequest` keeps its connection open. Allow or Deny in the notch writes
   the decision back, and the CLI prints it for Claude Code.
-- **Timeout:** no decision, so Claude Code shows its own prompt.
-- Answered somewhere else: the next event for that session clears waiting.
+- The hook runs synchronously (not `async`) with a timeout of a few minutes.
+  Its prompt is already on screen in the editor the whole time.
+- Answered in the editor first: the next event for that session clears waiting,
+  and the held hook is released with no decision.
 - A global shortcut opens the notch; arrow keys pick a session and Return
   allows.
 

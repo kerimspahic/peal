@@ -1,0 +1,163 @@
+//! The session's name as Claude Code shows it, read from the transcript.
+
+use serde_json::Value;
+
+const MAX_CHARS: usize = 48;
+
+/// A title the user set wins over the generated one; an untitled session falls
+/// back to its first real prompt, which at least stays stable all session.
+pub fn session_title(transcript: &str) -> Option<String> {
+    let mut custom = None;
+    let mut generated = None;
+    let mut first_prompt = None;
+    for line in transcript.lines() {
+        // Substring checks first: parsing every line of a long transcript as
+        // JSON is the expensive part.
+        if line.contains(r#""type":"custom-title""#) {
+            custom = parse(line)
+                .and_then(|v| string(&v["customTitle"]))
+                .or(custom);
+        } else if line.contains(r#""type":"ai-title""#) {
+            generated = parse(line)
+                .and_then(|v| string(&v["aiTitle"]))
+                .or(generated);
+        } else if first_prompt.is_none() && line.contains(r#""type":"user""#) {
+            first_prompt = parse(line).as_ref().and_then(prompt_text);
+        }
+    }
+    custom.or(generated).or(first_prompt).map(|t| truncate(&t))
+}
+
+fn parse(line: &str) -> Option<Value> {
+    serde_json::from_str(line).ok()
+}
+
+fn string(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Subagent turns (sidechains) and harness bookkeeping (meta) aren't prompts;
+/// tool results carry no text blocks; markup like `<command-name>` is noise.
+fn prompt_text(entry: &Value) -> Option<String> {
+    if entry["type"] != "user" || entry["isSidechain"] == true || entry["isMeta"] == true {
+        return None;
+    }
+    let content = &entry["message"]["content"];
+    let raw = match content.as_str() {
+        Some(text) => text.to_string(),
+        None => content
+            .as_array()?
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let text = collapse_whitespace(&strip_markup(&raw));
+    (!text.is_empty()).then_some(text)
+}
+
+fn strip_markup(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        out.push_str(&rest[..start]);
+        let tag = &rest[start..];
+        let Some(end) = tag.find('>') else {
+            out.push_str(tag);
+            return out;
+        };
+        let name = &tag[1..end];
+        rest = if name == "system-reminder" {
+            // Reminders are injected context, not what the user typed.
+            match tag.find("</system-reminder>") {
+                Some(close) => &tag[close + "</system-reminder>".len()..],
+                None => "",
+            }
+        } else {
+            out.push(' ');
+            &tag[end + 1..]
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate(text: &str) -> String {
+    if text.chars().count() <= MAX_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(MAX_CHARS - 1).collect();
+    format!("{}…", kept.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transcript(lines: &[&str]) -> String {
+        lines.join("\n")
+    }
+
+    const PROMPT: &str = r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"Tidy my zsh config"}}"#;
+    const AI_OLD: &str = r#"{"type":"ai-title","aiTitle":"Zsh cleanup","sessionId":"s"}"#;
+    const AI_NEW: &str = r#"{"type":"ai-title","aiTitle":"Tidy zsh config","sessionId":"s"}"#;
+    const CUSTOM: &str = r#"{"type":"custom-title","customTitle":"dotfiles pass","sessionId":"s"}"#;
+
+    #[test]
+    fn custom_title_wins_and_the_latest_one_counts() {
+        let later =
+            r#"{"type":"custom-title","customTitle":"dotfiles, round two","sessionId":"s"}"#;
+        let t = transcript(&[PROMPT, AI_NEW, CUSTOM, later]);
+        assert_eq!(session_title(&t).as_deref(), Some("dotfiles, round two"));
+    }
+
+    #[test]
+    fn generated_title_beats_the_first_prompt() {
+        let t = transcript(&[PROMPT, AI_OLD, AI_NEW]);
+        assert_eq!(session_title(&t).as_deref(), Some("Tidy zsh config"));
+    }
+
+    #[test]
+    fn first_real_prompt_is_the_fallback() {
+        let sidechain =
+            r#"{"type":"user","isSidechain":true,"message":{"content":"subagent task"}}"#;
+        let meta = r#"{"type":"user","isMeta":true,"message":{"content":"caveat"}}"#;
+        let blocks = r#"{"type":"user","message":{"content":[{"type":"text","text":"<system-reminder>ctx</system-reminder>"},{"type":"text","text":"  Fix the\nflaky test "}]}}"#;
+        let t = transcript(&[sidechain, meta, blocks, PROMPT]);
+        assert_eq!(session_title(&t).as_deref(), Some("Fix the flaky test"));
+    }
+
+    #[test]
+    fn command_markup_is_stripped_but_its_text_kept() {
+        let cmd = r#"{"type":"user","message":{"content":"<command-name>/review</command-name>"}}"#;
+        assert_eq!(session_title(cmd).as_deref(), Some("/review"));
+    }
+
+    #[test]
+    fn nothing_to_read_gives_none() {
+        assert_eq!(session_title(""), None);
+        let only_tool_result =
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#;
+        assert_eq!(session_title(only_tool_result), None);
+    }
+
+    #[test]
+    fn long_titles_are_cut_by_character_not_byte() {
+        let long = format!(
+            r#"{{"type":"ai-title","aiTitle":"{}"}}"#,
+            "Überarbeitung ".repeat(6)
+        );
+        let title = session_title(&long).unwrap();
+        assert_eq!(title.chars().count(), 48);
+        assert!(title.ends_with('…'));
+    }
+}

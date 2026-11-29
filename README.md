@@ -56,18 +56,16 @@ Requires macOS 13 or later, Xcode Command Line Tools and a Rust toolchain
 binaries and assembles and ad-hoc signs `build/Peal.app`. With `install` it also
 copies the app to `~/Applications` and links `peal` into `~/.local/bin`.
 
-## Development
+`install` starts Peal, which registers itself as a login item and asks for
+notification permission. Then add the Claude Code hooks:
 
 ```sh
-cargo test                      # unit tests; none need a display
-cargo clippy --all-targets      # CI runs this with -D warnings
-./build.sh                      # bundle into build/, without installing
-build/Peal.app/Contents/MacOS/peal-agent   # run the agent in the foreground; it logs to stderr
+peal install-hooks
 ```
 
-Open it once. It registers itself as a login item, asks for notification
-permission, and offers to add its hooks to `~/.claude/settings.json`. It shows
-you exactly what it changed.
+This backs up `~/.claude/settings.json`, adds Peal's handler to each event it
+uses, leaves every other hook alone, and prints what changed. Running it again
+changes nothing.
 
 ## Usage
 
@@ -102,6 +100,19 @@ picks up changes to the file while it runs, so the file can live in your dotfile
 - **Notifications:** for banners and Notification Center history.
 - **Automation (Spotify):** for album art and the player buttons. Spotify's event
   doesn't include the artwork URL.
+
+## Development
+
+```sh
+cargo test                      # unit tests; none need a display
+cargo clippy --all-targets      # CI runs this with -D warnings
+./build.sh install              # rebuild, reinstall and restart the agent
+pkill -x peal-agent; open -gj --stderr /tmp/peal.log ~/Applications/Peal.app  # restart with a log
+```
+
+Launch the agent through `open`, never by running the binary directly. macOS
+only grants notification permission to an app started by LaunchServices. Run
+directly, it gets "Notifications are not allowed for this application".
 
 ## License
 

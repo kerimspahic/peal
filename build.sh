@@ -11,6 +11,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Resources/Info.plist "$app/Contents/"
 cp target/release/peal-agent target/release/peal "$app/Contents/MacOS/"
+cp -R Resources/Glyphs "$app/Contents/Resources/"
 
 if [ -f Design/icon.png ]; then
 	iconset=build/AppIcon.iconset
@@ -34,4 +35,7 @@ mkdir -p "$HOME/Applications" "$HOME/.local/bin"
 rm -rf "$HOME/Applications/Peal.app"
 cp -R "$app" "$HOME/Applications/"
 ln -sf "$HOME/Applications/Peal.app/Contents/MacOS/peal" "$HOME/.local/bin/peal"
-echo "Installed to ~/Applications/Peal.app; CLI linked at ~/.local/bin/peal"
+# Replace a running agent so the new build takes over straight away.
+pkill -x peal-agent || true
+open -gj "$HOME/Applications/Peal.app"
+echo "Installed to ~/Applications/Peal.app and started it; CLI linked at ~/.local/bin/peal"
