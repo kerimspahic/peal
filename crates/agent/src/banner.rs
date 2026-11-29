@@ -1,6 +1,7 @@
 //! What a system banner says, independent of how it's posted.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use peal_proto::Notify;
@@ -22,6 +23,21 @@ impl Glyph {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Image {
+    Glyph(Glyph),
+    /// A file Peal owns, such as cached album art.
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sound {
+    Default,
+    /// A system sound, by name.
+    Named(&'static str),
+    Silent,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Banner {
     /// Notification Center stacks banners by thread: one stack per session.
@@ -29,9 +45,8 @@ pub struct Banner {
     pub title: String,
     pub subtitle: Option<String>,
     pub body: Option<String>,
-    /// A system sound name; `None` plays the default sound.
-    pub sound: Option<&'static str>,
-    pub glyph: Glyph,
+    pub sound: Sound,
+    pub image: Option<Image>,
     /// What a click brings to the front.
     pub activate: Option<Activate>,
 }
@@ -46,15 +61,15 @@ impl Banner {
     pub fn from_notify(notify: Notify) -> Self {
         Self {
             thread: format!("source-{}", notify.source),
-            glyph: if notify.source == "claude" {
+            image: Some(Image::Glyph(if notify.source == "claude" {
                 Glyph::Claude
             } else {
                 Glyph::Default
-            },
+            })),
             title: notify.title,
             subtitle: notify.subtitle,
             body: notify.body,
-            sound: None,
+            sound: Sound::Default,
             activate: None,
         }
     }
@@ -79,8 +94,8 @@ impl Banner {
             title,
             subtitle: Some(alert.kind.label().into()),
             body: alert.detail,
-            sound: Some(alert.kind.sound()),
-            glyph: Glyph::Claude,
+            sound: Sound::Named(alert.kind.sound()),
+            image: Some(Image::Glyph(Glyph::Claude)),
             activate: host.map(|bundle_id| Activate {
                 bundle_id,
                 folder: (!alert.cwd.is_empty()).then_some(alert.cwd),
@@ -135,7 +150,7 @@ mod tests {
         assert_eq!(banner.title, "peal · Notch design");
         assert_eq!(banner.subtitle.as_deref(), Some("Approval needed"));
         assert_eq!(banner.body.as_deref(), Some("Bash: git push"));
-        assert_eq!(banner.sound, Some("Funk"));
+        assert_eq!(banner.sound, Sound::Named("Funk"));
         assert_eq!(banner.thread, "claude-7cfc47ba-417f-41d6");
         assert_eq!(
             banner.activate,
@@ -162,8 +177,8 @@ mod tests {
             body: Some("nightly".into()),
         });
         assert_eq!(banner.thread, "source-backup");
-        assert_eq!(banner.glyph, Glyph::Default);
-        assert_eq!(banner.sound, None);
+        assert_eq!(banner.image, Some(Image::Glyph(Glyph::Default)));
+        assert_eq!(banner.sound, Sound::Default);
     }
 
     #[test]

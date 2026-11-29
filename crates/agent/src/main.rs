@@ -3,6 +3,8 @@ mod claude;
 mod login;
 mod notifier;
 mod socket;
+mod spotify;
+mod spotify_bridge;
 mod title;
 
 use std::cell::RefCell;
@@ -25,6 +27,7 @@ fn main() {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     notifier::start();
+    spotify_bridge::start();
     login::register_if_installed();
     if let Err(err) = socket::listen(on_message) {
         eprintln!("peal-agent: {err}");
@@ -46,6 +49,13 @@ fn on_message(message: Message) {
             notifier::post(&banner);
         }
     });
+}
+
+/// `~/Library/Caches/Peal`, created on first use.
+pub fn cache_dir() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/Peal");
+    std::fs::create_dir_all(&dir).ok()?;
+    Some(dir)
 }
 
 fn prepare(message: Message) -> Option<(Banner, bool)> {

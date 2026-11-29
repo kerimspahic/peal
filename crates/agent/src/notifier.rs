@@ -1,6 +1,6 @@
 //! Posting banners through UserNotifications, and acting on a click.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use block2::RcBlock;
@@ -14,7 +14,7 @@ use objc2_user_notifications::{
     UNUserNotificationCenterDelegate,
 };
 
-use crate::banner::{Activate, Banner};
+use crate::banner::{Activate, Banner, Image, Sound};
 
 const BUNDLE_KEY: &str = "activateBundle";
 const FOLDER_KEY: &str = "activateFolder";
@@ -86,11 +86,19 @@ pub fn post(banner: &Banner) {
     }
     content.setThreadIdentifier(&NSString::from_str(&banner.thread));
     let sound = match banner.sound {
-        Some(name) => UNNotificationSound::soundNamed(&NSString::from_str(name)),
-        None => UNNotificationSound::defaultSound(),
+        Sound::Default => Some(UNNotificationSound::defaultSound()),
+        Sound::Named(name) => Some(UNNotificationSound::soundNamed(&NSString::from_str(name))),
+        Sound::Silent => None,
     };
-    content.setSound(Some(&sound));
-    if let Some(attachment) = attachment(banner.glyph.file_name()) {
+    content.setSound(sound.as_deref());
+    let source = match &banner.image {
+        Some(Image::Glyph(glyph)) => {
+            resources_dir().map(|dir| dir.join("Glyphs").join(glyph.file_name()))
+        }
+        Some(Image::File(path)) => Some(path.clone()),
+        None => None,
+    };
+    if let Some(attachment) = source.as_deref().and_then(attachment) {
         content.setAttachments(&NSArray::from_retained_slice(&[attachment]));
     }
     if let Some(target) = &banner.activate {
@@ -122,14 +130,14 @@ pub fn post(banner: &Banner) {
 }
 
 /// The system moves an attachment's file into its own store, so each banner
-/// gets a fresh copy of the glyph rather than the one inside the signed bundle.
-fn attachment(glyph: &str) -> Option<Retained<UNNotificationAttachment>> {
-    let source = resources_dir()?.join("Glyphs").join(glyph);
-    let cache = PathBuf::from(std::env::var_os("HOME")?).join("Library/Caches/Peal");
-    std::fs::create_dir_all(&cache).ok()?;
+/// gets a fresh copy rather than the glyph inside the signed bundle or the art
+/// in the cache. The extension stays, since it's how the type is detected.
+fn attachment(source: &Path) -> Option<Retained<UNNotificationAttachment>> {
+    let cache = crate::cache_dir()?;
     let id = NSUUID::UUID().UUIDString().to_string();
-    let copy = cache.join(format!("{id}.png"));
-    std::fs::copy(&source, &copy).ok()?;
+    let extension = source.extension()?.to_str()?;
+    let copy = cache.join(format!("{id}.{extension}"));
+    std::fs::copy(source, &copy).ok()?;
     let url = NSURL::fileURLWithPath(&NSString::from_str(copy.to_str()?));
     unsafe {
         UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
@@ -152,7 +160,7 @@ fn resources_dir() -> Option<PathBuf> {
     Some(exe.parent()?.parent()?.join("Resources"))
 }
 
-fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
+pub fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
     let key = NSString::from_str(key);
     let key: &AnyObject = &key;
     let value = info.objectForKey(key)?;

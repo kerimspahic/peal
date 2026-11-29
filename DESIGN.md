@@ -32,10 +32,22 @@ bundle identity no longer matters for it.
 **Event-driven throughout.** Spotify posts `com.spotify.client.PlaybackStateChanged`
 on every change, and hooks push every Claude Code event. Peal never polls.
 
-**Album art costs one AppleScript call per track.** The Spotify event carries
-`Has Artwork` but no URL. Peal asks for `artwork url of current track` through
-`NSAppleScript` (in-process, not by spawning `osascript`) and caches the result by
-track ID.
+**Album art costs one AppleScript call per track, off the main thread.** The
+Spotify event carries `Has Artwork` but no URL. Peal asks for `artwork url of
+current track` by running `osascript` on a worker thread, with a 30 s timeout.
+It downloads the image with `NSData` on the same thread and caches it by track
+ID in `~/Library/Caches/Peal/art`. The first try used `NSAppleScript` in-process.
+That has to run on the main thread, and it froze the main thread for as long as
+the first-run Automation prompt stayed open. A hung Spotify would do the same to
+the notch. One short process per track change costs less than that risk. The
+lookup is skipped when Spotify isn't running, because `tell` would launch it.
+
+**Spotify events are delivered immediately.** The observer is registered with
+`NSNotificationSuspensionBehaviorDeliverImmediately`: Peal is an accessory app,
+never the active one, so a suspended observer would hear nothing. Only a real
+change gets a banner: another track starting, or the same track resuming after a
+pause. Seeks, volume changes, pauses, repeats and ads stay silent. Track banners
+make no sound.
 
 **One bundle.** The small banner icon is fixed per bundle, but album art and the
 Claude glyph tell the two apart far better than two small icons would. A second
@@ -145,8 +157,8 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 - **Input:** tracking areas handle hover. A Carbon `RegisterEventHotKey` handles the
   global shortcut and needs no permission. The panel can become key without
   activating Peal, so arrow keys and Return work while your app stays in front.
-- **Spotify:** an `NSDistributedNotificationCenter` observer on the main queue. Art
-  is fetched with `NSURLSession`, off the main thread. The progress bar is one
+- **Spotify:** an `NSDistributedNotificationCenter` observer on the main thread.
+  The art lookup and download run on a worker thread. The progress bar is one
   `CABasicAnimation` per track, from the current position to the end over the
   remaining time. That makes no per-second updates.
 - **Banners:** `UNUserNotificationCenter`, with the attachment image written to

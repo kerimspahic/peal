@@ -1,0 +1,146 @@
+//! Spotify's playback event in, banners with album art out.
+
+use std::cell::RefCell;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{NSObject, NSObjectProtocol};
+use objc2::{AnyThread, define_class, msg_send, sel};
+use objc2_app_kit::NSRunningApplication;
+use objc2_foundation::{
+    NSData, NSDistributedNotificationCenter, NSNotification, NSNotificationSuspensionBehavior,
+    NSString, NSURL,
+};
+
+use crate::notifier::{self, string_for};
+use crate::spotify::{self, Playback, State, Tracker};
+
+const PLAYBACK_CHANGED: &str = "com.spotify.client.PlaybackStateChanged";
+
+/// Long enough for the first-run Automation prompt to be answered; a
+/// lookup that takes longer posts the banner without art.
+const ART_TIMEOUT: Duration = Duration::from_secs(30);
+
+thread_local! {
+    static TRACKER: RefCell<Tracker> = RefCell::default();
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[name = "PealSpotifyObserver"]
+    struct Observer;
+
+    unsafe impl NSObjectProtocol for Observer {}
+
+    impl Observer {
+        #[unsafe(method(playbackChanged:))]
+        fn playback_changed(&self, notification: &NSNotification) {
+            if let Some(playback) = parse(notification) {
+                on_playback(playback);
+            }
+        }
+    }
+);
+
+/// Delivered immediately rather than queued: Peal is an accessory app and is
+/// never the active one, so a suspended observer would hear nothing.
+pub fn start() {
+    let observer: Retained<Observer> = unsafe { msg_send![Observer::alloc(), init] };
+    unsafe {
+        NSDistributedNotificationCenter::defaultCenter()
+            .addObserver_selector_name_object_suspensionBehavior(
+                &observer,
+                sel!(playbackChanged:),
+                Some(&NSString::from_str(PLAYBACK_CHANGED)),
+                None,
+                NSNotificationSuspensionBehavior::DeliverImmediately,
+            );
+    }
+    // Observers aren't retained by the center; this one lives as long as Peal.
+    std::mem::forget(observer);
+}
+
+fn parse(notification: &NSNotification) -> Option<Playback> {
+    let info = notification.userInfo()?;
+    let field = |key| string_for(&info, key);
+    Some(Playback {
+        track_id: field("Track ID")?,
+        name: field("Name").unwrap_or_default(),
+        artist: field("Artist").unwrap_or_default(),
+        album: field("Album").unwrap_or_default(),
+        state: State::parse(&field("Player State")?)?,
+    })
+}
+
+/// Runs on the main thread, where the notification arrives. The art lookup
+/// and download run on a thread of their own: the first lookup waits on the
+/// Automation prompt, and a hung Spotify must never freeze Peal's UI.
+fn on_playback(playback: Playback) {
+    let Some(change) = TRACKER.with_borrow_mut(|tracker| tracker.update(&playback)) else {
+        return;
+    };
+    let spotify_running = !NSRunningApplication::runningApplicationsWithBundleIdentifier(
+        &NSString::from_str(spotify::BUNDLE_ID),
+    )
+    .is_empty();
+    thread::spawn(move || {
+        let art = spotify_running
+            .then(artwork_url)
+            .flatten()
+            .and_then(|url| cached_art(&playback.track_id, &url));
+        notifier::post(&spotify::banner(&playback, change, art));
+    });
+}
+
+/// Spotify's event carries no artwork URL, so this is the one AppleScript call
+/// per track change, and the only reason Peal needs Automation permission.
+/// It runs as `osascript` rather than NSAppleScript, which is main-thread
+/// only. It's skipped when Spotify isn't running, because `tell` would launch
+/// it.
+fn artwork_url() -> Option<String> {
+    let mut child = Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            &format!(
+                "tell application id \"{}\" to artwork url of current track",
+                spotify::BUNDLE_ID
+            ),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait().ok()? {
+            Some(status) if status.success() => break,
+            Some(_) => return None,
+            None if started.elapsed() > ART_TIMEOUT => {
+                let _ = child.kill();
+                return None;
+            }
+            None => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let mut url = String::new();
+    child.stdout?.read_to_string(&mut url).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+fn cached_art(track_id: &str, url: &str) -> Option<PathBuf> {
+    let dir = crate::cache_dir()?.join("art");
+    std::fs::create_dir_all(&dir).ok()?;
+    let path = dir.join(spotify::art_file_name(track_id));
+    if path.exists() {
+        return Some(path);
+    }
+    let url = NSURL::URLWithString(&NSString::from_str(url))?;
+    let data = NSData::dataWithContentsOfURL(&url)?;
+    std::fs::write(&path, data.to_vec()).ok()?;
+    Some(path)
+}

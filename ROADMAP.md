@@ -12,7 +12,7 @@ like: [BRIEF.md](BRIEF.md).
 |---|---|---|
 | 0. Skeleton | Workspace, socket, CLI, bundle build, CI | done |
 | 1. Claude Code banners | Hooks give real banners; the old notifier can go | done, in daily use |
-| 2. Spotify banners | Track-change banners with album art | |
+| 2. Spotify banners | Track-change banners with album art | built; art waits on the Automation prompt |
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | |
@@ -60,8 +60,8 @@ The old hooks were removed on 2026-11-29; the week of use runs from there.
 Replaces the `osascript` poll.
 
 - Observe `com.spotify.client.PlaybackStateChanged`.
-- Get the album art through `NSAppleScript` (which brings the Automation prompt),
-  download it off the main thread, and cache it by track ID.
+- Get the album art through `osascript` on a worker thread (which brings the
+  Automation prompt), download it there, and cache it by track ID.
 - Banner layout from the brief: track, artist, then album or `Resumed · album`.
   No banner for a pause.
 - Unit-test the change detection: new track, resume, and the same track's
