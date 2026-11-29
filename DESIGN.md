@@ -55,6 +55,14 @@ bundle would mean a second permission prompt. Each source gets its own
 `threadIdentifier` (`spotify`, `claude-<session>`) so Notification Center stacks
 them separately.
 
+**The notch replaces banners where there is one.** A banner plus the notch is the
+same news twice, and the Notification Center copy is a third. While a screen has a
+notch, Claude Code and Spotify post no banners. With no notch (lid closed, or
+external displays only) they come back as the fallback. `peal notify` always
+posts, since the notch has nothing to show for it. Claude Code's own terminal
+notifications are turned off with `"preferredNotifChannel":
+"notifications_disabled"` in `~/.claude/settings.json`.
+
 **Session titles come from the transcript.** Hooks only get `session_title` when
 the user set one, so Peal reads `transcript_path`. It uses the last
 `custom-title` entry, then the last `ai-title` (the generated name in the session
@@ -240,11 +248,6 @@ idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 **Approvals in the VS Code extension.** The race below was verified in the
 terminal. The extension runs the same engine, so it should behave the same.
 Confirm it when phase 5 lands.
-
-**Two alerts for one event.** An arrival in the notch plus a system banner is the
-same news twice. Check whether a notification can go into Notification Center
-without a banner. If it can't, choose: notch-only on the notched display and
-banners everywhere else.
 
 **Follow Focus.** Banners follow Focus by themselves. For the notch's own
 arrivals, `INFocusStatusCenter` may need an entitlement that ad-hoc signing can't

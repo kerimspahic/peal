@@ -17,7 +17,7 @@ use objc2_foundation::{
     NSString, NSURL,
 };
 
-use crate::notifier::{self, string_for};
+use crate::notifier::string_for;
 use crate::spotify::{self, Playback, State, Tracker};
 
 const PLAYBACK_CHANGED: &str = "com.spotify.client.PlaybackStateChanged";
@@ -98,7 +98,8 @@ fn on_playback(playback: Playback) {
             let track_id = playback.track_id.clone();
             DispatchQueue::main().exec_async(move || crate::art_ready(track_id, art));
         }
-        notifier::post(&spotify::banner(&playback, change, art));
+        let banner = spotify::banner(&playback, change, art);
+        DispatchQueue::main().exec_async(move || crate::post_if_no_notch(banner));
     });
 }
 

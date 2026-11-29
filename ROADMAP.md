@@ -97,8 +97,8 @@ a full-screen browser, and the idle check still reads 0% CPU with no wake-ups.
   animation per track), previous / play-pause / next, and Open Spotify.
 - **Arrivals:** a new event drops down for 4 s, then folds into its wing. When
   the panel is already open, the new event slides in as a row instead.
-- **Spike:** can a notification reach Notification Center without a banner?
-  Decide the double-alert policy from the answer.
+- ~~**Spike:** can a notification reach Notification Center without a banner?~~
+  Decided without it: no banners while a screen has a notch. See DESIGN.md.
 
 **Done when** the player replaces reaching for Spotify for skip and pause, and
 banners no longer duplicate the notch on the built-in display.

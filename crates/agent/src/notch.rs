@@ -108,8 +108,6 @@ impl Notch {
         let view = panel.contentView()?;
         view.setWantsLayer(true);
         let root = view.layer()?;
-        // Top-down coordinates, so the path reads like the shape.
-        root.setGeometryFlipped(true);
 
         let shape = CAShapeLayer::new();
         shape.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(width, height)));
@@ -156,7 +154,7 @@ impl Notch {
         let bars = (0..4)
             .map(|i| {
                 let bar = CALayer::new();
-                // Bottom edge: in the flipped root, y = 0 is the bottom of a sublayer's own bounds.
+                // Grow from the bottom edge.
                 bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
                 bar.setFrame(CGRect::new(
                     CGPoint::new(
@@ -223,6 +221,8 @@ impl Notch {
 
     /// Notch-sized when closed, so the growth starts from the hardware's own
     /// outline; full width with both wings when open.
+    /// Layer coordinates run bottom-up: y = h is the top edge, where the ears
+    /// flare out into the menu bar, and y = 0 is the rounded bottom.
     fn path(&self, open: bool) -> CFRetained<CGMutablePath> {
         let (h, b) = (self.height, BOTTOM_RADIUS);
         let inset = if open { EAR } else { EAR + WING };
@@ -231,14 +231,14 @@ impl Notch {
         let p = Some(&*path);
         let none = std::ptr::null();
         unsafe {
-            CGMutablePath::move_to_point(p, none, x0 - EAR, 0.0);
-            CGMutablePath::add_quad_curve_to_point(p, none, x0, 0.0, x0, EAR);
-            CGMutablePath::add_line_to_point(p, none, x0, h - b);
-            CGMutablePath::add_quad_curve_to_point(p, none, x0, h, x0 + b, h);
-            CGMutablePath::add_line_to_point(p, none, x1 - b, h);
-            CGMutablePath::add_quad_curve_to_point(p, none, x1, h, x1, h - b);
-            CGMutablePath::add_line_to_point(p, none, x1, EAR);
-            CGMutablePath::add_quad_curve_to_point(p, none, x1, 0.0, x1 + EAR, 0.0);
+            CGMutablePath::move_to_point(p, none, x0 - EAR, h);
+            CGMutablePath::add_quad_curve_to_point(p, none, x0, h, x0, h - EAR);
+            CGMutablePath::add_line_to_point(p, none, x0, b);
+            CGMutablePath::add_quad_curve_to_point(p, none, x0, 0.0, x0 + b, 0.0);
+            CGMutablePath::add_line_to_point(p, none, x1 - b, 0.0);
+            CGMutablePath::add_quad_curve_to_point(p, none, x1, 0.0, x1, b);
+            CGMutablePath::add_line_to_point(p, none, x1, h - EAR);
+            CGMutablePath::add_quad_curve_to_point(p, none, x1, h, x1 + EAR, h);
         }
         CGMutablePath::close_subpath(p);
         path

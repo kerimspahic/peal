@@ -153,7 +153,20 @@ pub fn art_ready(track_id: String, art: PathBuf) {
 /// both. Worked out on the connection's thread.
 struct Prepared {
     activity: Option<(String, String, Activity)>,
+    /// The flag marks a Claude Code banner, which is deduped and only posted
+    /// when no screen has a notch (see [`post_if_no_notch`]).
     banner: Option<(Banner, bool)>,
+}
+
+/// Claude Code and Spotify are already in the notch, so their banners would be
+/// the same news twice. They're the fallback for when no screen has a notch:
+/// lid closed, or external displays only.
+pub fn post_if_no_notch(banner: Banner) {
+    with_app(|app| {
+        if app.notch.is_none() {
+            notifier::post(&banner);
+        }
+    });
 }
 
 /// Runs on the connection's thread, so reading a long transcript never stalls
@@ -167,8 +180,9 @@ fn on_message(message: Message) {
                     .apply(&session_id, &project, activity, Instant::now());
                 refresh(app);
             }
-            if let Some((banner, dedupe)) = prepared.banner
-                && (!dedupe || app.deduper.admit(&banner.thread, Instant::now()))
+            if let Some((banner, from_hook)) = prepared.banner
+                && (!from_hook
+                    || (app.notch.is_none() && app.deduper.admit(&banner.thread, Instant::now())))
             {
                 notifier::post(&banner);
             }
