@@ -100,6 +100,10 @@ fn number_for(info: &NSDictionary, key: &str) -> Option<f64> {
 /// and download run on a thread of their own: the first lookup waits on the
 /// Automation prompt, and a hung Spotify must never freeze Peal's UI.
 fn on_playback(playback: Playback) {
+    // Off in settings: no state, no banner, and no AppleScript for the art.
+    if !crate::spotify_enabled() {
+        return;
+    }
     if playback.state == State::Stopped {
         crate::music_stopped();
     } else {

@@ -167,7 +167,41 @@ signing and notarization become necessary only if Peal ships as a binary.
 
 **Settings are one JSON file.** `~/.config/peal/config.json`. Foundation and
 `serde` both read JSON, so there's no TOML parser to add. The panel behind the
-gear and the file are two views of the same data.
+gear and the file are two views of the same data: `config.rs` holds the struct,
+the edits the panel can make, and `route`, which decides for each event whether
+it drops down, becomes a banner, or stays quiet, and with which sound. Every key
+has a default. A file that doesn't parse leaves the running settings alone, so
+a typo never resets them. Peal writes the whole file and renames it into place;
+keys it doesn't know are dropped on that write. Two dispatch sources watch it:
+one on the folder, for editors that save by renaming a new file in, and one on
+the file, for writes in place, re-armed after every change because a renamed-in
+file is a new inode. Peal's own save comes back through the watch and changes
+nothing. The panel applies its own edit before telling the owner, so the echo
+doesn't rebuild a switch while it's animating.
+
+**The settings panel takes the keyboard.** Like the shortcut, it lets the panel
+become key, so popups and segmented controls behave as in any window, and it
+doesn't close when the cursor leaves (a popup's menu takes it outside). Done,
+Escape, the shortcut or a click in another app closes it.
+
+**Defaults keep today's behaviour.** The mock-up shows "Stay quiet when it's in
+front" and "Follow Focus" on. Both change what you get today, so both default
+to off; turn them on from the gear.
+
+**Follow Focus can't read Focus.** `INFocusStatusCenter` needs the
+Communication Notifications entitlement
+(`com.apple.developer.usernotifications.communication`). Checked on 2026-11-29,
+macOS 27.2: a small probe, ad-hoc signed with that entitlement, is killed at
+launch (exit 137), because ad-hoc signing can't carry an entitlement that needs
+a provisioning profile. Without it the call aborts in TCC. So Follow Focus is
+the fallback the roadmap planned: arrivals stop dropping down from the notch and
+are posted as banners, which macOS holds back in a Focus on its own. The wings
+still show what's live. With Developer ID signing and a profile this could read
+Focus directly.
+
+**"Stay quiet when it's in front" means the front app.** If the app a Claude
+Code session runs in (`__CFBundleIdentifier`) is the frontmost app, its arrival
+is skipped. Matching the window would need Screen Recording.
 
 ## Architecture
 
@@ -240,8 +274,8 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 - **Banners:** `UNUserNotificationCenter`, with the attachment image written to
   `~/Library/Caches/Peal/` first, because attachments must be file URLs.
 - **Login item:** `SMAppService.mainApp.register()`.
-- **Config:** read at launch. A dispatch source watches the file for changes, and
-  the store re-reads it when they land.
+- **Config:** read at launch. Dispatch sources on the file and its folder
+  watch for changes, and the agent re-reads it when they land.
 
 ### Claude Code hooks
 
@@ -303,16 +337,8 @@ if it doesn't, clicking into the app fixes it, and Peal needs another way.
 more than one keyboard layout is enabled. Registration fails quietly and
 logs; the notch still opens on hover and click.
 
-**Follow Focus.** Banners follow Focus by themselves. For the notch's own
-arrivals, `INFocusStatusCenter` may need an entitlement that ad-hoc signing can't
-grant.
-
 **Hide while sharing the screen.** There is no API that says "the screen is being
 shared", and recent macOS doesn't reliably respect `sharingType = .none`.
-
-**"No banner if that window is in front."** The front app's bundle ID is free.
-Matching the actual window needs window titles, which need Screen Recording
-permission. Start with the coarse check.
 
 **Level meter.** Reading Spotify's actual audio needs a Core Audio tap and a
 permission. Until then the bars are decorative and move only while music plays.

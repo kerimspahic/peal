@@ -1,0 +1,417 @@
+//! `~/.config/peal/config.json`, and what it decides. The settings panel and
+//! the file are two views of this one struct. Every field has a default, so
+//! a partial file, or none, works; unknown fields are ignored.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::banner::{Origin, Sound};
+use crate::claude::Kind;
+
+/// The system's alert sounds, in `/System/Library/Sounds`.
+pub const SOUNDS: &[&str] = &[
+    "Basso",
+    "Blow",
+    "Bottle",
+    "Frog",
+    "Funk",
+    "Glass",
+    "Hero",
+    "Morse",
+    "Ping",
+    "Pop",
+    "Purr",
+    "Sosumi",
+    "Submarine",
+    "Tink",
+];
+pub const NO_SOUND: &str = "None";
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    pub notch: NotchConfig,
+    pub spotify: SourceConfig,
+    pub claude: ClaudeConfig,
+    /// Anything that runs `peal notify`.
+    pub scripts: SourceConfig,
+    pub sounds: Sounds,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NotchConfig {
+    pub open_on: OpenOn,
+    pub no_notch: NoNotch,
+    /// `INFocusStatusCenter` needs an entitlement ad-hoc signing can't grant,
+    /// so following Focus means arrivals become banners, which Focus filters.
+    pub follow_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenOn {
+    #[default]
+    Hover,
+    Click,
+    /// Only ⌃⌥Space, which opens the notch whatever this says.
+    Shortcut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoNotch {
+    #[default]
+    Pill,
+    Banners,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SourceConfig {
+    pub enabled: bool,
+}
+
+impl Default for SourceConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ClaudeConfig {
+    pub enabled: bool,
+    pub approve_from_notch: bool,
+    /// No arrival while the session's app is the front app. Matching the
+    /// window itself would need Screen Recording.
+    pub quiet_when_in_front: bool,
+    /// Finished sessions still show, but don't drop down or play a sound.
+    pub only_when_needed: bool,
+}
+
+impl Default for ClaudeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            approve_from_notch: true,
+            quiet_when_in_front: false,
+            only_when_needed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Sounds {
+    pub approval: String,
+    pub question: String,
+    pub waiting: String,
+    pub finished: String,
+}
+
+impl Default for Sounds {
+    fn default() -> Self {
+        Self {
+            approval: Kind::Approval.sound().into(),
+            question: Kind::Question.sound().into(),
+            waiting: Kind::Waiting.sound().into(),
+            finished: Kind::Finished.sound().into(),
+        }
+    }
+}
+
+impl Sounds {
+    pub fn name(&self, kind: Kind) -> &str {
+        match kind {
+            Kind::Approval => &self.approval,
+            Kind::Question => &self.question,
+            Kind::Waiting => &self.waiting,
+            Kind::Finished => &self.finished,
+        }
+    }
+
+    fn name_mut(&mut self, kind: Kind) -> &mut String {
+        match kind {
+            Kind::Approval => &mut self.approval,
+            Kind::Question => &mut self.question,
+            Kind::Waiting => &mut self.waiting,
+            Kind::Finished => &mut self.finished,
+        }
+    }
+
+    /// A name that isn't a system sound falls back to the event's default
+    /// rather than going silent.
+    pub fn sound(&self, kind: Kind) -> Sound {
+        let name = self.name(kind);
+        if name == NO_SOUND {
+            return Sound::Silent;
+        }
+        let named = SOUNDS.iter().find(|s| **s == name).copied();
+        Sound::Named(named.unwrap_or(kind.sound()))
+    }
+}
+
+/// Every on/off switch on the settings board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Spotify,
+    Claude,
+    Scripts,
+    ApproveFromNotch,
+    QuietWhenInFront,
+    OnlyWhenNeeded,
+    FollowFocus,
+}
+
+impl Switch {
+    pub const ALL: [Switch; 7] = [
+        Switch::Spotify,
+        Switch::Claude,
+        Switch::Scripts,
+        Switch::ApproveFromNotch,
+        Switch::QuietWhenInFront,
+        Switch::OnlyWhenNeeded,
+        Switch::FollowFocus,
+    ];
+
+    pub fn get(self, config: &Config) -> bool {
+        match self {
+            Switch::Spotify => config.spotify.enabled,
+            Switch::Claude => config.claude.enabled,
+            Switch::Scripts => config.scripts.enabled,
+            Switch::ApproveFromNotch => config.claude.approve_from_notch,
+            Switch::QuietWhenInFront => config.claude.quiet_when_in_front,
+            Switch::OnlyWhenNeeded => config.claude.only_when_needed,
+            Switch::FollowFocus => config.notch.follow_focus,
+        }
+    }
+
+    fn slot(self, config: &mut Config) -> &mut bool {
+        match self {
+            Switch::Spotify => &mut config.spotify.enabled,
+            Switch::Claude => &mut config.claude.enabled,
+            Switch::Scripts => &mut config.scripts.enabled,
+            Switch::ApproveFromNotch => &mut config.claude.approve_from_notch,
+            Switch::QuietWhenInFront => &mut config.claude.quiet_when_in_front,
+            Switch::OnlyWhenNeeded => &mut config.claude.only_when_needed,
+            Switch::FollowFocus => &mut config.notch.follow_focus,
+        }
+    }
+}
+
+/// One edit from the settings panel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Change {
+    Switch(Switch, bool),
+    OpenOn(OpenOn),
+    NoNotch(NoNotch),
+    Sound(Kind, String),
+}
+
+/// Where an event is announced, and with what sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    /// Drop down from the notch (or the pill), playing the sound itself.
+    Arrival(Sound),
+    Banner(Sound),
+    Nothing,
+}
+
+impl Config {
+    pub fn apply(&mut self, change: Change) {
+        match change {
+            Change::Switch(switch, on) => *switch.slot(self) = on,
+            Change::OpenOn(open_on) => self.notch.open_on = open_on,
+            Change::NoNotch(no_notch) => self.notch.no_notch = no_notch,
+            Change::Sound(kind, name) => *self.sounds.name_mut(kind) = name,
+        }
+    }
+
+    pub fn enabled(&self, origin: Origin) -> bool {
+        match origin {
+            Origin::Claude(_) => self.claude.enabled,
+            Origin::Spotify => self.spotify.enabled,
+            Origin::Script => self.scripts.enabled,
+        }
+    }
+
+    /// `drawn` is whether Peal draws on this event's screen (the notch, or
+    /// the pill); `in_front` whether the app it would bring forward already
+    /// is.
+    pub fn route(&self, origin: Origin, sound: Sound, drawn: bool, in_front: bool) -> Route {
+        if !self.enabled(origin) {
+            return Route::Nothing;
+        }
+        let sound = match origin {
+            Origin::Claude(kind) => {
+                if self.claude.only_when_needed && kind == Kind::Finished {
+                    return Route::Nothing;
+                }
+                if self.claude.quiet_when_in_front && in_front {
+                    return Route::Nothing;
+                }
+                self.sounds.sound(kind)
+            }
+            Origin::Spotify | Origin::Script => sound,
+        };
+        if drawn && !self.notch.follow_focus {
+            Route::Arrival(sound)
+        } else {
+            Route::Banner(sound)
+        }
+    }
+}
+
+pub fn path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/peal/config.json"))
+}
+
+pub fn parse(text: &str) -> serde_json::Result<Config> {
+    serde_json::from_str(text)
+}
+
+/// No file is the defaults. A file that doesn't parse is an error, so the
+/// caller can keep what it has rather than reset everything over a typo.
+pub fn load(path: &Path) -> io::Result<Config> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(parse(&text)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Written whole and renamed into place, so a reader never sees half a file.
+pub fn save(config: &Config, path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path.parent().expect("the config path has a parent"))?;
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, serde_json::to_string_pretty(config)? + "\n")?;
+    std::fs::rename(&temp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_readme_example_parses_and_the_rest_defaults() {
+        let config = parse(
+            r#"{
+              "notch":   { "openOn": "click", "noNotch": "banners" },
+              "spotify": { "enabled": false },
+              "claude":  { "enabled": true, "approveFromNotch": false },
+              "somethingNew": 1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.notch.open_on, OpenOn::Click);
+        assert_eq!(config.notch.no_notch, NoNotch::Banners);
+        assert!(!config.spotify.enabled);
+        assert!(!config.claude.approve_from_notch);
+        assert!(config.scripts.enabled);
+        assert_eq!(config.sounds.approval, "Funk");
+        assert_eq!(parse("{}").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn a_bad_file_is_an_error_not_the_defaults() {
+        assert!(parse(r#"{"notch": {"openOn": "wave"}}"#).is_err());
+        assert!(parse("{").is_err());
+    }
+
+    #[test]
+    fn saves_round_trip_through_the_file() {
+        let dir = std::env::temp_dir().join(format!("peal-config-{}", std::process::id()));
+        let path = dir.join("config.json");
+        assert_eq!(load(&path).unwrap(), Config::default());
+        let mut config = Config::default();
+        config.apply(Change::Switch(Switch::FollowFocus, true));
+        config.apply(Change::Sound(Kind::Finished, NO_SOUND.into()));
+        save(&config, &path).unwrap();
+        assert_eq!(load(&path).unwrap(), config);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_switch_flips_its_own_field() {
+        for switch in Switch::ALL {
+            let mut config = Config::default();
+            let before = switch.get(&config);
+            config.apply(Change::Switch(switch, !before));
+            assert_eq!(switch.get(&config), !before);
+            for other in Switch::ALL.into_iter().filter(|s| *s != switch) {
+                assert_eq!(other.get(&config), other.get(&Config::default()));
+            }
+        }
+    }
+
+    #[test]
+    fn sounds_fall_back_to_the_default_or_go_silent() {
+        let mut sounds = Sounds::default();
+        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Funk"));
+        sounds.approval = "Hero".into();
+        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Hero"));
+        sounds.approval = "Kazoo".into();
+        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Funk"));
+        sounds.approval = NO_SOUND.into();
+        assert_eq!(sounds.sound(Kind::Approval), Sound::Silent);
+    }
+
+    #[test]
+    fn routes_follow_the_switches() {
+        let config = Config::default();
+        let finished = Origin::Claude(Kind::Finished);
+        let ding = Sound::Named("Glass");
+        assert_eq!(
+            config.route(finished, Sound::Default, true, false),
+            Route::Arrival(ding)
+        );
+        assert_eq!(
+            config.route(finished, Sound::Default, false, false),
+            Route::Banner(ding)
+        );
+        assert_eq!(
+            config.route(Origin::Spotify, Sound::Silent, true, true),
+            Route::Arrival(Sound::Silent)
+        );
+
+        let mut quiet = config.clone();
+        quiet.claude.quiet_when_in_front = true;
+        assert_eq!(
+            quiet.route(finished, Sound::Default, true, true),
+            Route::Nothing
+        );
+        assert_eq!(
+            quiet.route(Origin::Script, Sound::Default, true, true),
+            Route::Arrival(Sound::Default)
+        );
+
+        let mut needed = config.clone();
+        needed.claude.only_when_needed = true;
+        assert_eq!(
+            needed.route(finished, Sound::Default, true, false),
+            Route::Nothing
+        );
+        assert_eq!(
+            needed.route(Origin::Claude(Kind::Approval), Sound::Default, true, false),
+            Route::Arrival(Sound::Named("Funk"))
+        );
+
+        let mut focus = config.clone();
+        focus.notch.follow_focus = true;
+        assert_eq!(
+            focus.route(finished, Sound::Default, true, false),
+            Route::Banner(ding)
+        );
+
+        let mut off = config;
+        off.scripts.enabled = false;
+        assert_eq!(
+            off.route(Origin::Script, Sound::Default, true, false),
+            Route::Nothing
+        );
+    }
+}

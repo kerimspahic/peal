@@ -16,7 +16,7 @@ like: [BRIEF.md](BRIEF.md).
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | built; in daily use |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | built; in daily use |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
-| 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | |
+| 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | built; Focus uses the fallback; needs a real run |
 | 7. Screens without a notch | The pill on external displays | |
 | 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | |
 
@@ -129,15 +129,19 @@ prompt.
 
 ## 6. Settings
 
-- The `config.json` schema, read at launch and watched for edits.
-- The panel behind the gear, writing the same file.
-- Sources on or off, open on hover or click, approve from the notch, a sound per
-  event.
-- Skip the banner when that app is in front (front app only, no Screen
-  Recording).
-- Only interrupt when Claude needs you.
-- Follow Focus: try `INFocusStatusCenter`. If it needs an entitlement, banners
-  follow Focus on their own and the notch skips arrivals.
+- ~~The `config.json` schema, read at launch and watched for edits.~~
+- ~~The panel behind the gear, writing the same file.~~
+- ~~Sources on or off, open on hover or click, approve from the notch, a sound
+  per event.~~ Open on a shortcut only, too.
+- ~~Skip the banner when that app is in front (front app only, no Screen
+  Recording).~~
+- ~~Only interrupt when Claude needs you.~~
+- ~~Follow Focus: try `INFocusStatusCenter`. If it needs an entitlement, banners
+  follow Focus on their own and the notch skips arrivals.~~ It needs one, so
+  the fallback is built. See DESIGN.md.
+- Not yet checked in a real session: the switches, popups and segmented
+  controls in a panel of an app that is never active, and the file watch across
+  editors' saves.
 
 **Done when** every switch on the settings board works and survives a restart.
 

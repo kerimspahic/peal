@@ -18,15 +18,17 @@ use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSColor, NSControlSize, NSEvent, NSFont, NSFontWeightBold,
-    NSFontWeightRegular, NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView,
-    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSResponder, NSScreen, NSSound,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+    NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSFont, NSFontWeightBold, NSFontWeightRegular,
+    NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView, NSLineBreakMode,
+    NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSound, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
-use objc2_foundation::{NSNumber, NSString, ns_string};
+use objc2_foundation::{NSArray, NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
     CASpringAnimation, CATextLayer, CATransaction, CATransform3D, kCAAlignmentLeft,
@@ -36,6 +38,8 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Banner, Glyph, Image, Sound};
+use crate::claude::Kind;
+use crate::config::{self, Change, Config, NoNotch, OpenOn, Switch};
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
 use crate::store::{Left, NotchModel, PanelModel, Right};
 
@@ -108,6 +112,13 @@ pub enum Action {
     Next,
     Previous,
     OpenSpotify,
+    Settings,
+    Toggle(usize, bool),
+    OpenOn(usize),
+    NoNotch(usize),
+    Sound(usize, usize),
+    Preview(usize),
+    Reveal,
 }
 
 /// What the owner should do after an event, because it reaches outside the
@@ -122,6 +133,22 @@ pub enum Effect {
         session: String,
         decision: Decision,
     },
+    Configure(Change),
+    RevealConfig,
+}
+
+/// The sound rows, in order; a popup's tag indexes this.
+const SOUND_KINDS: [Kind; 4] = [
+    Kind::Approval,
+    Kind::Question,
+    Kind::Waiting,
+    Kind::Finished,
+];
+const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
+const NO_NOTCH: [NoNotch; 2] = [NoNotch::Pill, NoNotch::Banners];
+
+fn sound_choices() -> impl Iterator<Item = &'static str> {
+    std::iter::once(config::NO_SOUND).chain(config::SOUNDS.iter().copied())
 }
 
 thread_local! {
@@ -267,6 +294,48 @@ define_class!(
         fn open_spotify(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::OpenSpotify));
         }
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Settings));
+        }
+        #[unsafe(method(doneSettings:))]
+        fn done_settings(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowClaude));
+        }
+        #[unsafe(method(toggle:))]
+        fn toggle(&self, sender: &NSSwitch) {
+            let on = sender.state() == NSControlStateValueOn;
+            // The source tiles dim while off; done here, on the sender, so
+            // the switch isn't rebuilt under the click.
+            let tag = sender.tag().max(0) as usize;
+            if tag < 3
+                && let Some(tile) = unsafe { sender.superview() }
+            {
+                tile.setAlphaValue(if on { 1.0 } else { 0.5 });
+            }
+            crate::notch_event(Event::Action(Action::Toggle(tag, on)));
+        }
+        #[unsafe(method(pickOpenOn:))]
+        fn pick_open_on(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::OpenOn(sender.selectedSegment().max(0) as usize)));
+        }
+        #[unsafe(method(pickNoNotch:))]
+        fn pick_no_notch(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::NoNotch(sender.selectedSegment().max(0) as usize)));
+        }
+        #[unsafe(method(pickSound:))]
+        fn pick_sound(&self, sender: &NSPopUpButton) {
+            let item = sender.indexOfSelectedItem().max(0) as usize;
+            crate::notch_event(Event::Action(Action::Sound(sender.tag().max(0) as usize, item)));
+        }
+        #[unsafe(method(previewSound:))]
+        fn preview_sound(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::Preview(sender.tag().max(0) as usize)));
+        }
+        #[unsafe(method(revealConfig:))]
+        fn reveal_config(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Reveal));
+        }
     }
 );
 
@@ -275,6 +344,7 @@ enum Mode {
     Closed,
     Arrival,
     Open(Tab),
+    Settings,
 }
 
 /// The visible black body, centred under the notch: everything but the ears.
@@ -322,6 +392,10 @@ pub struct Notch {
     tick: u64,
     /// The keyboard's row, while the shortcut has the panel open.
     selected: Option<usize>,
+    /// Whether the panel has the keyboard: opened by the shortcut, or showing
+    /// settings, whose popups and switches want a key window.
+    keyboard: bool,
+    config: Config,
 }
 
 impl Notch {
@@ -505,6 +579,8 @@ impl Notch {
             elapsed: None,
             tick: 0,
             selected: None,
+            keyboard: false,
+            config: Config::default(),
         };
         notch.shape.setPath(Some(&notch.path(body)));
         notch.show_wings(false);
@@ -516,7 +592,19 @@ impl Notch {
     }
 
     pub fn is_open(&self) -> bool {
-        matches!(self.mode, Mode::Open(_))
+        matches!(self.mode, Mode::Open(_) | Mode::Settings)
+    }
+
+    /// The settings changed. The panel's own edits are already in `config`,
+    /// so only an edit to the file rebuilds the settings under the cursor.
+    pub fn configure(&mut self, config: &Config) {
+        if *config == self.config {
+            return;
+        }
+        self.config = config.clone();
+        if self.mode == Mode::Settings {
+            self.show_settings();
+        }
     }
 
     /// The store changed: keep the latest, and redraw whatever is showing.
@@ -541,7 +629,7 @@ impl Notch {
                 self.hover += 1;
             }
             Event::Moved => {
-                if !self.is_open() && self.model != NotchModel::Idle && self.over_wings() {
+                if self.config.notch.open_on == OpenOn::Hover && self.can_open() {
                     self.open(None);
                 }
             }
@@ -552,12 +640,12 @@ impl Notch {
                 self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
             }
             Event::Clicked => {
-                if !self.is_open() && self.model != NotchModel::Idle && self.over_wings() {
+                if self.config.notch.open_on != OpenOn::Shortcut && self.can_open() {
                     self.open(None);
                 }
             }
             Event::Shortcut => {
-                if self.selected.is_some() {
+                if self.keyboard {
                     self.close();
                 } else {
                     self.open_for_keyboard();
@@ -566,12 +654,18 @@ impl Notch {
             Event::Key(code) => return self.key(code),
             // You clicked into another app: it has the keyboard again.
             Event::ResignedKey => {
-                if self.selected.is_some() {
+                if self.keyboard {
                     self.close();
                 }
             }
+            // Settings stay until Done, Escape or a click elsewhere: a popup's
+            // menu takes the cursor outside the notch.
             Event::CloseIfOutside(hover) => {
-                if hover == self.hover && !self.inside && self.is_open() {
+                if hover == self.hover
+                    && !self.inside
+                    && self.is_open()
+                    && self.mode != Mode::Settings
+                {
                     self.close();
                 }
             }
@@ -629,6 +723,10 @@ impl Notch {
         }
     }
 
+    fn can_open(&self) -> bool {
+        !self.is_open() && self.model != NotchModel::Idle && self.over_wings()
+    }
+
     fn open(&mut self, tab: Option<Tab>) {
         let tab = tab.unwrap_or_else(|| {
             let has_sessions = !self.panel_model.sessions.is_empty();
@@ -644,6 +742,9 @@ impl Notch {
             }
         });
         let force = self.mode != Mode::Open(tab);
+        if self.mode == Mode::Settings {
+            self.release_keyboard();
+        }
         self.mode = Mode::Open(tab);
         self.show_open(tab, force);
     }
@@ -658,18 +759,25 @@ impl Notch {
     /// request, and takes key focus without activating Peal, so the app you
     /// were in stays in front.
     fn open_for_keyboard(&mut self) {
-        KEYABLE.set(true);
         self.selected = Some(panel_view::first_selection(&self.panel_model));
         self.mode = Mode::Open(Tab::Claude);
         self.show_open(Tab::Claude, true);
+        self.take_keyboard();
+    }
+
+    fn take_keyboard(&mut self) {
+        self.keyboard = true;
+        KEYABLE.set(true);
         self.panel.makeKeyWindow();
         self.panel.makeFirstResponder(Some(&self.canvas));
     }
 
     fn release_keyboard(&mut self) {
-        if self.selected.take().is_none() {
+        self.selected = None;
+        if !self.keyboard {
             return;
         }
+        self.keyboard = false;
         KEYABLE.set(false);
         if self.panel.isKeyWindow() {
             // Ordering the key panel out hands the keyboard back to the app
@@ -684,9 +792,15 @@ impl Notch {
     /// Return allows, never denies: a key pressed by mistake should cost
     /// nothing. Escape only closes.
     fn key(&mut self, code: u16) -> Option<Effect> {
+        if !self.keyboard {
+            return None;
+        }
+        if code == KEY_ESCAPE {
+            self.close();
+            return None;
+        }
         let selected = self.selected?;
         match code {
-            KEY_ESCAPE => self.close(),
             KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Claude) => {
                 let next = panel_view::step(&self.panel_model, selected, code == KEY_UP);
                 if next != selected {
@@ -748,8 +862,33 @@ impl Notch {
                     folder: None,
                 });
             }
+            Action::Settings => {
+                self.show_settings();
+                self.take_keyboard();
+            }
+            Action::Toggle(index, on) => {
+                return self.change(Change::Switch(*Switch::ALL.get(index)?, on));
+            }
+            Action::OpenOn(index) => return self.change(Change::OpenOn(*OPEN_ON.get(index)?)),
+            Action::NoNotch(index) => return self.change(Change::NoNotch(*NO_NOTCH.get(index)?)),
+            Action::Sound(kind, item) => {
+                let kind = *SOUND_KINDS.get(kind)?;
+                let name = sound_choices().nth(item)?;
+                let effect = self.change(Change::Sound(kind, name.into()));
+                play(self.config.sounds.sound(kind));
+                return effect;
+            }
+            Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
+            Action::Reveal => return Some(Effect::RevealConfig),
         }
         None
+    }
+
+    /// The panel's copy changes at once, so the owner's echo of it doesn't
+    /// rebuild the controls.
+    fn change(&mut self, change: Change) -> Option<Effect> {
+        self.config.apply(change.clone());
+        Some(Effect::Configure(change))
     }
 
     fn show_closed(&mut self) {
@@ -786,6 +925,19 @@ impl Notch {
         let (content, height) = self.panel_view(&view);
         self.set_content(Some(content));
         self.shown = Some(view);
+        self.show_wings(false);
+        self.transition(Body {
+            width: PANEL_WIDTH,
+            height,
+            radius: 32.0,
+        });
+    }
+
+    fn show_settings(&mut self) {
+        self.mode = Mode::Settings;
+        self.selected = None;
+        let (content, height) = self.settings_view();
+        self.set_content(Some(content));
         self.show_wings(false);
         self.transition(Body {
             width: PANEL_WIDTH,
@@ -1068,6 +1220,13 @@ impl Notch {
             music_bg,
             PRIMARY,
             rect(left + 112.0, y, 70.0, 28.0),
+        ));
+        content.addSubview(&self.symbol_button(
+            "gearshape",
+            "Settings",
+            sel!(showSettings:),
+            SECONDARY,
+            rect(left + width - 64.0, y, 30.0, 28.0),
         ));
         content.addSubview(&self.symbol_button(
             "chevron.up",
@@ -1398,6 +1557,327 @@ impl Notch {
         }
     }
 
+    /// The board from the settings mock-up, in native controls: sources,
+    /// how it opens, Claude Code's switches, sounds, and screens without a
+    /// notch. Every control writes through [`Notch::change`].
+    fn settings_view(&self) -> (Retained<NSView>, CGFloat) {
+        let config = &self.config;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let column = (width - 10.0) / 2.0;
+        let right = left + column + 10.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+
+        content.addSubview(&self.label(
+            "Settings",
+            13.0,
+            Weight::Bold,
+            PRIMARY,
+            rect(left + 4.0, y + 5.0, 200.0, 18.0),
+        ));
+        content.addSubview(&self.pill_button(
+            "Done",
+            sel!(doneSettings:),
+            SELECTED_TAB,
+            PRIMARY,
+            rect(left + width - 64.0, y, 64.0, 28.0),
+        ));
+
+        y -= 28.0;
+        content.addSubview(&self.section("Show in the notch", rect(left + 4.0, y, width, 14.0)));
+        let tile_height = 88.0;
+        y -= 8.0 + tile_height;
+        let tile_width = (width - 20.0) / 3.0;
+        let music = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("music.note"),
+            None,
+        );
+        let tiles = [
+            (Switch::Spotify, "Spotify", "Art, meter and player", music),
+            (
+                Switch::Claude,
+                "Claude Code",
+                "Terminal and VS Code",
+                self.claude_glyph.clone(),
+            ),
+            (
+                Switch::Scripts,
+                "Other scripts",
+                "Anything run by peal notify",
+                self.default_glyph.clone(),
+            ),
+        ];
+        for (i, (switch, name, detail, glyph)) in tiles.into_iter().enumerate() {
+            let x = left + i as CGFloat * (tile_width + 10.0);
+            let tile = self.box_view(rect(x, y, tile_width, tile_height), ROW, 16.0);
+            let icon = self.image_view(
+                glyph.as_deref(),
+                rect(12.0, tile_height - 12.0 - 32.0, 32.0, 32.0),
+                8.0,
+            );
+            icon.setContentTintColor(Some(&ns_color(PRIMARY)));
+            tile.addSubview(&icon);
+            tile.addSubview(&self.switch(
+                switch,
+                rect(
+                    tile_width - 12.0 - 38.0,
+                    tile_height - 12.0 - 22.0,
+                    38.0,
+                    22.0,
+                ),
+            ));
+            tile.addSubview(&self.label(
+                name,
+                13.0,
+                Weight::Bold,
+                PRIMARY,
+                rect(12.0, 28.0, tile_width - 24.0, 17.0),
+            ));
+            tile.addSubview(&self.label(
+                detail,
+                11.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(12.0, 12.0, tile_width - 24.0, 14.0),
+            ));
+            if !switch.get(config) {
+                tile.setAlphaValue(0.5);
+            }
+            content.addSubview(&tile);
+        }
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Opens when you", rect(left + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section("Claude Code", rect(right + 4.0, y, column, 14.0)));
+        y -= 8.0;
+        let open_on = OPEN_ON.iter().position(|o| *o == config.notch.open_on);
+        content.addSubview(&self.segmented(
+            &["Hover", "Click", "Shortcut"],
+            open_on.unwrap_or(0),
+            sel!(pickOpenOn:),
+            rect(left, y - 26.0, column, 26.0),
+        ));
+        content.addSubview(&self.label(
+            "⌃⌥Space opens it from anywhere",
+            11.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(left + 4.0, y - 26.0 - 22.0, column - 8.0, 14.0),
+        ));
+        let claude_rows = [
+            (
+                Switch::ApproveFromNotch,
+                "Allow and Deny here",
+                "The editor's prompt stays up too",
+            ),
+            (
+                Switch::QuietWhenInFront,
+                "Stay quiet when it's in front",
+                "Its app is already the front app",
+            ),
+            (
+                Switch::OnlyWhenNeeded,
+                "Only when it needs me",
+                "Finished shows, without a drop-down",
+            ),
+        ];
+        let group = self.switch_group(&claude_rows, column);
+        let group_height = group.frame().size.height;
+        group.setFrameOrigin(CGPoint::new(right, y - group_height));
+        content.addSubview(&group);
+        y -= group_height;
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Sounds", rect(left + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section(
+            "Screens without a notch",
+            rect(right + 4.0, y, column, 14.0),
+        ));
+        y -= 8.0;
+        let row_height = 36.0;
+        let sounds_height = row_height * SOUND_KINDS.len() as CGFloat;
+        let sounds = self.box_view(
+            rect(left, y - sounds_height, column, sounds_height),
+            ROW,
+            16.0,
+        );
+        for (i, kind) in SOUND_KINDS.into_iter().enumerate() {
+            let row_y = sounds_height - (i + 1) as CGFloat * row_height;
+            let dot = match kind {
+                Kind::Approval => CLAY,
+                Kind::Question => 0xF2C14E,
+                Kind::Waiting => CLAY_TEXT,
+                Kind::Finished => GREEN,
+            };
+            sounds.addSubview(&self.box_view(rect(14.0, row_y + 14.0, 8.0, 8.0), dot, 4.0));
+            sounds.addSubview(&self.label(
+                kind_name(kind),
+                13.0,
+                Weight::Regular,
+                PRIMARY,
+                rect(30.0, row_y + 9.0, 80.0, 17.0),
+            ));
+            sounds.addSubview(&self.sound_popup(
+                kind,
+                i,
+                rect(column - 14.0 - 28.0 - 116.0, row_y + 7.0, 116.0, 22.0),
+            ));
+            let preview = self.symbol_button(
+                "play.fill",
+                "Preview",
+                sel!(previewSound:),
+                SECONDARY,
+                rect(column - 14.0 - 28.0, row_y + 4.0, 28.0, 28.0),
+            );
+            preview.setTag(i as isize);
+            sounds.addSubview(&preview);
+        }
+        content.addSubview(&sounds);
+
+        let no_notch = NO_NOTCH.iter().position(|n| *n == config.notch.no_notch);
+        content.addSubview(&self.segmented(
+            &["Pill at the top", "Banners only"],
+            no_notch.unwrap_or(0),
+            sel!(pickNoNotch:),
+            rect(right, y - 26.0, column, 26.0),
+        ));
+        let focus = self.switch_group(
+            &[(
+                Switch::FollowFocus,
+                "Follow Focus modes",
+                "Arrivals become banners Focus filters",
+            )],
+            column,
+        );
+        focus.setFrameOrigin(CGPoint::new(
+            right,
+            y - 26.0 - 10.0 - focus.frame().size.height,
+        ));
+        content.addSubview(&focus);
+        y -= sounds_height;
+
+        y -= 16.0 + 20.0;
+        content.addSubview(&self.label(
+            "Saved as you go to ~/.config/peal/config.json",
+            11.0,
+            Weight::Regular,
+            SECONDARY,
+            rect(left + 4.0, y + 4.0, width - 140.0, 14.0),
+        ));
+        content.addSubview(&self.pill_button(
+            "Reveal in Finder",
+            sel!(revealConfig:),
+            None,
+            SECONDARY,
+            rect(left + width - 128.0, y, 128.0, 22.0),
+        ));
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    fn section(&self, title: &str, frame: CGRect) -> Retained<NSTextField> {
+        self.label(&title.to_uppercase(), 11.0, Weight::Bold, GREY_DOT, frame)
+    }
+
+    /// Rows of title, detail and a switch in one rounded box.
+    fn switch_group(&self, rows: &[(Switch, &str, &str)], width: CGFloat) -> Retained<NSView> {
+        let row_height = 46.0;
+        let height = row_height * rows.len() as CGFloat;
+        let group = self.box_view(rect(0.0, 0.0, width, height), ROW, 16.0);
+        let text_width = width - 14.0 - 38.0 - 22.0;
+        for (i, (switch, title, detail)) in rows.iter().enumerate() {
+            let row_y = height - (i + 1) as CGFloat * row_height;
+            if i > 0 {
+                group.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_height, width - 14.0, 1.0),
+                    ROW_INNER,
+                    0.0,
+                ));
+            }
+            group.addSubview(&self.label(
+                title,
+                13.0,
+                Weight::Regular,
+                PRIMARY,
+                rect(14.0, row_y + 23.0, text_width, 17.0),
+            ));
+            group.addSubview(&self.label(
+                detail,
+                11.0,
+                Weight::Regular,
+                SECONDARY,
+                rect(14.0, row_y + 8.0, text_width, 14.0),
+            ));
+            group.addSubview(
+                &self.switch(*switch, rect(width - 14.0 - 38.0, row_y + 12.0, 38.0, 22.0)),
+            );
+        }
+        group
+    }
+
+    fn switch(&self, switch: Switch, frame: CGRect) -> Retained<NSSwitch> {
+        let control = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), frame);
+        control.setState(if switch.get(&self.config) {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        let index = Switch::ALL.iter().position(|s| *s == switch).unwrap_or(0);
+        control.setTag(index as isize);
+        self.target(&control, sel!(toggle:));
+        control
+    }
+
+    fn segmented(
+        &self,
+        labels: &[&str],
+        selected: usize,
+        action: Sel,
+        frame: CGRect,
+    ) -> Retained<NSSegmentedControl> {
+        let labels: Vec<_> = labels.iter().map(|l| NSString::from_str(l)).collect();
+        let target: &AnyObject = &self.actions;
+        let control = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&labels),
+                NSSegmentSwitchTracking::SelectOne,
+                Some(target),
+                Some(action),
+                self.mtm,
+            )
+        };
+        control.setFrame(frame);
+        control.setSelectedSegment(selected as isize);
+        control
+    }
+
+    fn sound_popup(&self, kind: Kind, tag: usize, frame: CGRect) -> Retained<NSPopUpButton> {
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
+        let titles: Vec<_> = sound_choices().map(NSString::from_str).collect();
+        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+        let current = self.config.sounds.name(kind);
+        let chosen = if sound_choices().any(|s| s == current) {
+            current
+        } else {
+            kind.sound()
+        };
+        popup.selectItemWithTitle(&NSString::from_str(chosen));
+        popup.setControlSize(NSControlSize::Small);
+        popup.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        popup.setTag(tag as isize);
+        self.target(&popup, sel!(pickSound:));
+        popup
+    }
+
+    fn target(&self, control: &NSControl, action: Sel) {
+        let target: &AnyObject = &self.actions;
+        unsafe {
+            control.setTarget(Some(target));
+            control.setAction(Some(action));
+        }
+    }
+
     fn blank_canvas(&self) -> Retained<NSView> {
         NSView::initWithFrame(
             NSView::alloc(self.mtm),
@@ -1587,6 +2067,15 @@ fn structure(view: &PanelView) -> PanelView {
         music.remaining = None;
     }
     view
+}
+
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Approval => "Approval",
+        Kind::Question => "Question",
+        Kind::Waiting => "Waiting",
+        Kind::Finished => "Finished",
+    }
 }
 
 fn play(sound: Sound) {

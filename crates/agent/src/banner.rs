@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use peal_proto::Notify;
 
-use crate::claude::Alert;
+use crate::claude::{Alert, Kind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
@@ -38,10 +38,20 @@ pub enum Sound {
     Silent,
 }
 
+/// Where an event came from, which decides whether and how it's announced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Claude(Kind),
+    Spotify,
+    /// `peal notify`.
+    Script,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Banner {
     /// Notification Center stacks banners by thread: one stack per session.
     pub thread: String,
+    pub origin: Origin,
     pub title: String,
     pub subtitle: Option<String>,
     pub body: Option<String>,
@@ -64,6 +74,7 @@ impl Banner {
     pub fn from_notify(notify: Notify) -> Self {
         Self {
             thread: format!("source-{}", notify.source),
+            origin: Origin::Script,
             image: Some(Image::Glyph(if notify.source == "claude" {
                 Glyph::Claude
             } else {
@@ -95,6 +106,7 @@ impl Banner {
         };
         Self {
             thread: format!("claude-{}", alert.session_id),
+            origin: Origin::Claude(alert.kind),
             title,
             subtitle: Some(alert.kind.label().into()),
             body: alert.detail,

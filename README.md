@@ -86,14 +86,26 @@ Claude Code hooks call `peal hook`, which reads the hook's JSON from stdin:
 
 `~/.config/peal/config.json`, also editable from the gear in the open notch. Peal
 picks up changes to the file while it runs, so the file can live in your dotfiles.
+Every key is optional; these are the defaults.
 
 ```json
 {
-  "notch":   { "openOn": "hover", "noNotch": "pill" },
+  "notch":   { "openOn": "hover", "noNotch": "pill", "followFocus": false },
   "spotify": { "enabled": true },
-  "claude":  { "enabled": true, "approveFromNotch": true }
+  "claude":  {
+    "enabled": true,
+    "approveFromNotch": true,
+    "quietWhenInFront": false,
+    "onlyWhenNeeded": false
+  },
+  "scripts": { "enabled": true },
+  "sounds":  { "approval": "Funk", "question": "Submarine", "waiting": "Ping", "finished": "Glass" }
 }
 ```
+
+`openOn` is `hover`, `click` or `shortcut`; ⌃⌥Space opens the notch whichever
+it is. A sound is any name in `/System/Library/Sounds`, or `None`. A file that
+doesn't parse is ignored until it does, and Peal keeps the settings it had.
 
 ## Permissions
 

@@ -49,10 +49,15 @@ and the settings panel.
   grey outline.
 - **Music tab:** 112 pt art, track, `artist · album`, a progress bar with times,
   previous / play-pause / next, and **Open Spotify**.
-- **Settings** (behind the gear): which sources show in the notch, open on hover
-  or click, approve from the notch, skip the banner when that window is in front,
-  only interrupt when Claude needs you, follow Focus, a sound for each event, and
-  what to do on screens without a notch.
+- **Settings** (behind the gear, in the panel's place, with **Done**): three
+  source tiles with a switch each (Spotify, Claude Code, other scripts; a tile
+  dims while off); "Opens when you" as a segmented control (Hover, Click,
+  Shortcut); Claude Code's switches (Allow and Deny here, stay quiet when its
+  app is in front, only when it needs me); a sound popup and a preview button
+  for each event; "Screens without a notch" (pill or banners only) and Follow
+  Focus. The footer names `~/.config/peal/config.json` with **Reveal in
+  Finder**. Native `NSSwitch`, `NSSegmentedControl` and `NSPopUpButton` in the
+  dark appearance, so the switches take the system accent colour.
 
 ### Colour
 

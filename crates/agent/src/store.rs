@@ -228,6 +228,12 @@ impl Store {
         });
     }
 
+    /// Claude Code was switched off in settings. Held requests go with their
+    /// sessions, which releases their hooks.
+    pub fn clear_sessions(&mut self) {
+        self.sessions.clear();
+    }
+
     /// Spotify quit: the track leaves at once, paused or not.
     pub fn clear_music(&mut self) {
         self.music = None;

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::banner::{Activate, Banner, Image, Sound};
+use crate::banner::{Activate, Banner, Image, Origin, Sound};
 
 pub const BUNDLE_ID: &str = "com.spotify.client";
 
@@ -80,6 +80,7 @@ pub fn banner(playback: &Playback, change: Change, art: Option<PathBuf>) -> Bann
     };
     Banner {
         thread: "spotify".into(),
+        origin: Origin::Spotify,
         title: playback.name.clone(),
         subtitle: (!playback.artist.is_empty()).then(|| playback.artist.clone()),
         body: (!playback.album.is_empty()).then_some(body),
