@@ -69,6 +69,22 @@ terminal notifications are turned off with `"preferredNotifChannel":
 Checked along the way: a `.passive` notification files into Notification Center
 with no banner and no sound. If history is ever wanted, that is the switch.
 
+**Screens without a notch get a pill, for arrivals only.** Every screen
+whose `safeAreaInsets.top` is 0 gets its own pill panel: 360 × 52 pt, centred
+just under that screen's menu bar (the top of `visibleFrame`). An arrival drops
+in from under the menu bar on a spring, stays 4 s, then rises and fades away,
+and the panel is ordered out. With Reduce Motion it only fades. It ignores the
+mouse. The notch and every pill show the same arrival at once, and the sound
+plays once, from the caller, not per surface. The pill shows no live state: a
+permanent wing over another screen's content would cost more than it tells.
+"Banners only" turns the pills off. While the notch is showing an arrival, no
+banner is added for other screens; with no notch and banners only, events are
+ordinary banners. `NSGlassEffectView` is in the `objc2-app-kit` 0.3.2
+bindings, but the class only exists from macOS 26, so it is looked up by name
+at run time. Before that the pill is an `NSVisualEffectView` with the HUD
+material. Its text uses the system label colours, since glass follows light
+and dark mode.
+
 **Hover opens on movement over the wings, not on entry.** The window grows and
 shrinks with the shape, so a cursor resting near the top of the screen gets
 "mouse entered" events it never moved for. The panel opens only when the mouse
@@ -345,10 +361,6 @@ permission. Until then the bars are decorative and move only while music plays.
 
 **Covered menu bar items.** The wings cover roughly 70 pt beside the notch, which
 can hide the end of a long app menu or the first status items.
-
-**Glass on the pill.** macOS 26's glass view may not be in the `objc2` bindings
-yet. If it isn't, use a few `msg_send!` calls, falling back to
-`NSVisualEffectView`.
 
 ## Risks
 

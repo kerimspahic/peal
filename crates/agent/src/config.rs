@@ -211,6 +211,19 @@ pub enum Change {
     Sound(Kind, String),
 }
 
+/// Which of Peal's own surfaces show an arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Surfaces {
+    pub notch: bool,
+    pub pills: bool,
+}
+
+impl Surfaces {
+    pub fn any(self) -> bool {
+        self.notch || self.pills
+    }
+}
+
 /// Where an event is announced, and with what sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
@@ -238,9 +251,18 @@ impl Config {
         }
     }
 
-    /// `drawn` is whether Peal draws on this event's screen (the notch, or
-    /// the pill); `in_front` whether the app it would bring forward already
-    /// is.
+    /// The notch where there is one, and a pill on every other screen unless
+    /// those are set to banners. "Banners only" never adds a banner while
+    /// the notch is showing the same arrival.
+    pub fn surfaces(&self, notch: bool, other_screens: bool) -> Surfaces {
+        Surfaces {
+            notch,
+            pills: other_screens && self.notch.no_notch == NoNotch::Pill,
+        }
+    }
+
+    /// `drawn` is whether Peal draws the arrival itself (the notch, or the
+    /// pill); `in_front` whether the app it would bring forward already is.
     pub fn route(&self, origin: Origin, sound: Sound, drawn: bool, in_front: bool) -> Route {
         if !self.enabled(origin) {
             return Route::Nothing;
@@ -358,6 +380,32 @@ mod tests {
         assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Funk"));
         sounds.approval = NO_SOUND.into();
         assert_eq!(sounds.sound(Kind::Approval), Sound::Silent);
+    }
+
+    #[test]
+    fn other_screens_get_the_pill_unless_set_to_banners() {
+        let pill = Config::default();
+        let both = pill.surfaces(true, true);
+        assert!(both.notch && both.pills);
+        let lid_closed = pill.surfaces(false, true);
+        assert!(!lid_closed.notch && lid_closed.pills);
+        assert!(!pill.surfaces(true, false).pills);
+
+        let mut banners = Config::default();
+        banners.notch.no_notch = NoNotch::Banners;
+        assert_eq!(
+            banners.surfaces(true, true),
+            Surfaces {
+                notch: true,
+                pills: false
+            }
+        );
+        let nothing_drawn = banners.surfaces(false, true);
+        assert!(!nothing_drawn.any());
+        assert_eq!(
+            banners.route(Origin::Script, Sound::Default, nothing_drawn.any(), false),
+            Route::Banner(Sound::Default)
+        );
     }
 
     #[test]

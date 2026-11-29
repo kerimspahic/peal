@@ -55,9 +55,9 @@ const BAR_WIDTH: CGFloat = 3.0;
 const BAR_GAP: CGFloat = 2.5;
 const BAR_HEIGHT: CGFloat = 13.0;
 const PANEL_WIDTH: CGFloat = 580.0;
-const ARRIVAL_WIDTH: CGFloat = 360.0;
+pub const ARRIVAL_WIDTH: CGFloat = 360.0;
 const ARRIVAL_DEPTH: CGFloat = 52.0;
-const ARRIVAL_TIME: Duration = Duration::from_secs(4);
+pub const ARRIVAL_TIME: Duration = Duration::from_secs(4);
 /// Long enough to cross the gap between the wing and the opening panel.
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
@@ -428,22 +428,7 @@ impl Notch {
                 defer: false
             ]
         };
-        unsafe { panel.setReleasedWhenClosed(false) };
-        // Panels hide whenever their app isn't active, and Peal never is.
-        panel.setHidesOnDeactivate(false);
-        panel.setLevel(NSMainMenuWindowLevel + 3);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                // Without this, macOS 13+ keeps the panel off another app's
-                // full-screen Space, the case the notch matters most in.
-                | NSWindowCollectionBehavior::CanJoinAllApplications
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(false);
+        overlay(&panel);
         panel.setAcceptsMouseMovedEvents(true);
         let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
         panel.setAppearance(dark.as_deref());
@@ -682,31 +667,21 @@ impl Notch {
     }
 
     /// A new event drops down for a few seconds, then folds into its wing.
-    /// With the panel open, the new row is already there, so only the sound
-    /// plays.
+    /// With the panel open, the new row is already there. The caller plays
+    /// the sound, once for the notch and every pill.
     pub fn arrive(&mut self, banner: &Banner) {
-        play(banner.sound);
         if self.is_open() {
             return;
         }
         self.arrival += 1;
         self.mode = Mode::Arrival;
-        let line = [banner.subtitle.as_deref(), banner.body.as_deref()]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let picture = match &banner.image {
-            Some(Image::File(path)) => image(path),
-            Some(Image::Glyph(Glyph::Claude)) => self.claude_glyph.clone(),
-            Some(Image::Glyph(Glyph::Default)) | None => self.default_glyph.clone(),
-        };
+        let picture = picture(banner, &self.claude_glyph, &self.default_glyph);
         let body = Body {
             width: ARRIVAL_WIDTH,
             height: self.height + ARRIVAL_DEPTH,
             radius: 22.0,
         };
-        let content = self.arrival_view(body, &banner.title, &line, picture.as_deref());
+        let content = self.arrival_view(body, &banner.title, &banner.line(), picture.as_deref());
         self.set_content(Some(content));
         self.show_wings(false);
         self.transition(body);
@@ -2078,7 +2053,41 @@ fn kind_name(kind: Kind) -> &'static str {
     }
 }
 
-fn play(sound: Sound) {
+/// Above the menu bar on every Space, full-screen ones included, and never
+/// hidden for want of being the active app.
+pub fn overlay(panel: &NSPanel) {
+    unsafe { panel.setReleasedWhenClosed(false) };
+    // Panels hide whenever their app isn't active, and Peal never is.
+    panel.setHidesOnDeactivate(false);
+    panel.setLevel(NSMainMenuWindowLevel + 3);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            // Without this, macOS 13+ keeps the panel off another app's
+            // full-screen Space, the case the notch matters most in.
+            | NSWindowCollectionBehavior::CanJoinAllApplications
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(false);
+}
+
+/// What an arrival shows beside its text: album art, or the source's glyph.
+pub fn picture(
+    banner: &Banner,
+    claude: &Option<Retained<NSImage>>,
+    default: &Option<Retained<NSImage>>,
+) -> Option<Retained<NSImage>> {
+    match &banner.image {
+        Some(Image::File(path)) => image(path),
+        Some(Image::Glyph(Glyph::Claude)) => claude.clone(),
+        Some(Image::Glyph(Glyph::Default)) | None => default.clone(),
+    }
+}
+
+pub fn play(sound: Sound) {
     let name = match sound {
         Sound::Named(name) => name,
         Sound::Default => "Tink",
@@ -2089,18 +2098,18 @@ fn play(sound: Sound) {
     }
 }
 
-fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
+pub fn rect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
     CGRect::new(CGPoint::new(x, y), CGSize::new(width, height))
 }
 
-fn without_actions(f: impl FnOnce()) {
+pub fn without_actions(f: impl FnOnce()) {
     CATransaction::begin();
     CATransaction::setDisableActions(true);
     f();
     CATransaction::commit();
 }
 
-fn image(path: &Path) -> Option<Retained<NSImage>> {
+pub fn image(path: &Path) -> Option<Retained<NSImage>> {
     NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))
 }
 
@@ -2109,7 +2118,7 @@ fn channels(hex: u32) -> (CGFloat, CGFloat, CGFloat) {
     (channel(16), channel(8), channel(0))
 }
 
-fn rgb(hex: u32) -> CFRetained<CGColor> {
+pub fn rgb(hex: u32) -> CFRetained<CGColor> {
     let (r, g, b) = channels(hex);
     CGColor::new_srgb(r, g, b, 1.0)
 }

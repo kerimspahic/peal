@@ -89,6 +89,16 @@ impl Banner {
         }
     }
 
+    /// The second line of an arrival in the notch or the pill, which has room
+    /// for one line under the title.
+    pub fn line(&self) -> String {
+        [self.subtitle.as_deref(), self.body.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+
     /// Session first: the bold line says which session; the sound has already
     /// said what happened.
     pub fn from_alert(alert: Alert, session_title: Option<String>, host: Option<String>) -> Self {
@@ -165,6 +175,7 @@ mod tests {
             Some("com.microsoft.VSCode".into()),
         );
         assert_eq!(banner.title, "peal · Notch design");
+        assert_eq!(banner.line(), "Approval needed · Bash: git push");
         assert_eq!(banner.subtitle.as_deref(), Some("Approval needed"));
         assert_eq!(banner.body.as_deref(), Some("Bash: git push"));
         assert_eq!(banner.sound, Sound::Named("Funk"));

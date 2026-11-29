@@ -17,7 +17,7 @@ like: [BRIEF.md](BRIEF.md).
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | built; in daily use |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | built; Focus uses the fallback; needs a real run |
-| 7. Screens without a notch | The pill on external displays | |
+| 7. Screens without a notch | The pill on external displays | built; needs an external display to check |
 | 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | |
 
 ## 0. Skeleton (done)
@@ -147,9 +147,12 @@ prompt.
 
 ## 7. Screens without a notch
 
-- A pill that drops from the top centre of other displays.
-- Glass on macOS 26, falling back to `NSVisualEffectView`.
-- The config choice between the pill and banners only.
+- ~~A pill that drops from the top centre of other displays.~~ Arrivals only;
+  live state stays in the notch.
+- ~~Glass on macOS 26, falling back to `NSVisualEffectView`.~~
+- ~~The config choice between the pill and banners only.~~
+- Not yet checked on a real external display: placement under its menu bar,
+  the glass over real content, and full-screen Spaces there.
 
 **Done when** an external display gets the same alerts as the built-in one.
 

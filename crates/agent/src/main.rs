@@ -6,6 +6,7 @@ mod login;
 mod notch;
 mod notifier;
 mod panel_view;
+mod pill;
 mod socket;
 mod space;
 mod spotify;
@@ -42,6 +43,8 @@ use store::{SessionEvent, Store, Track};
 struct App {
     store: Store,
     notch: Option<Notch>,
+    /// One per screen without a notch.
+    pills: Vec<pill::Pill>,
     deduper: Deduper,
     /// Permission requests the notch can answer, by session: each sender
     /// reaches the connection thread holding that hook open. Dropping one
@@ -76,6 +79,7 @@ fn main() {
     APP.set(Some(App {
         store: Store::default(),
         notch: None,
+        pills: Vec::new(),
         deduper: Deduper::default(),
         held: HashMap::new(),
         config: load_config().unwrap_or_default(),
@@ -87,9 +91,9 @@ fn main() {
     DispatchQueue::main().exec_async(|| {
         let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
         with_app(|app| {
-            build_notch(app, mtm);
+            build_surfaces(app, mtm);
             if app.notch.is_none() {
-                eprintln!("peal-agent: no screen with a notch; banners only");
+                eprintln!("peal-agent: no screen with a notch");
             }
             refresh(app);
         });
@@ -107,11 +111,13 @@ fn main() {
     app.run();
 }
 
-fn build_notch(app: &mut App, mtm: MainThreadMarker) {
-    app.notch = Notch::new(mtm, notch::resources_dir().as_deref());
+fn build_surfaces(app: &mut App, mtm: MainThreadMarker) {
+    let resources = notch::resources_dir();
+    app.notch = Notch::new(mtm, resources.as_deref());
     if let Some(notch) = &mut app.notch {
         notch.configure(&app.config);
     }
+    app.pills = pill::build(mtm, resources.as_deref());
 }
 
 /// `None` when the file doesn't parse, so a typo keeps what's running
@@ -185,12 +191,13 @@ fn reveal_config(config: &Config) {
 }
 
 /// Displays change (lid closed, monitor plugged in, resolution): rebuild the
-/// notch for whatever screen has one now.
+/// notch for whatever screen has one now, and a pill for every other.
 fn watch_screens(mtm: MainThreadMarker) {
     let rebuild = RcBlock::new(move |_: NonNull<NSNotification>| {
         with_app(|app| {
             app.notch = None;
-            build_notch(app, mtm);
+            app.pills.clear();
+            build_surfaces(app, mtm);
             refresh(app);
         });
     });
@@ -311,10 +318,10 @@ pub fn spotify_enabled() -> bool {
     enabled
 }
 
-/// Every banner goes through here. With a notch on screen the notch is the
-/// only alert: a drop-down and the event's sound, with nothing posted to
-/// Notification Center (the user asked for the notch alone). Without one it's
-/// an ordinary banner.
+/// Every banner goes through here. Where Peal draws (the notch, and a pill
+/// on each screen without one) that is the only alert: a drop-down and the
+/// event's sound, played once, with nothing posted to Notification Center
+/// (the user asked for the notch alone). Otherwise it's an ordinary banner.
 pub fn announce(banner: Banner) {
     with_app(|app| announce_in(app, banner));
 }
@@ -326,20 +333,38 @@ fn announce_in(app: &mut App, mut banner: Banner) {
             .and_then(|front| front.bundleIdentifier())
             .is_some_and(|id| id.to_string() == target.bundle_id)
     });
-    let route = app
+    let surfaces = app
         .config
-        .route(banner.origin, banner.sound, app.notch.is_some(), in_front);
-    match (route, &mut app.notch) {
-        (Route::Arrival(sound), Some(notch)) => {
-            banner.sound = sound;
-            notch.arrive(&banner);
+        .surfaces(app.notch.is_some(), !app.pills.is_empty());
+    match app
+        .config
+        .route(banner.origin, banner.sound, surfaces.any(), in_front)
+    {
+        Route::Arrival(sound) => {
+            notch::play(sound);
+            if let Some(notch) = app.notch.as_mut().filter(|_| surfaces.notch) {
+                notch.arrive(&banner);
+            }
+            if surfaces.pills {
+                for pill in &mut app.pills {
+                    pill.arrive(&banner);
+                }
+            }
         }
-        (Route::Arrival(sound) | Route::Banner(sound), _) => {
+        Route::Banner(sound) => {
             banner.sound = sound;
             notifier::post(&banner);
         }
-        (Route::Nothing, _) => {}
+        Route::Nothing => {}
     }
+}
+
+pub fn pill_done(index: usize, arrival: u64) {
+    with_app(|app| {
+        if let Some(pill) = app.pills.get_mut(index) {
+            pill.done(arrival);
+        }
+    });
 }
 
 pub fn art_ready(track_id: String, art: PathBuf) {

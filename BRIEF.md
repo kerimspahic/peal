@@ -93,16 +93,21 @@ you". Spotify gets no accent: the album art is its colour.
   notch black, so the wings disappear into it. In full screen the top edge also
   reveals the menu bar, so only the notch itself should open the panel.
 - **No notch** (external displays, older Macs): a pill drops from the top centre
-  of the screen. It sits over real content there, so it can be glass on macOS 26
-  rather than black. Alternatively, that display shows banners only.
+  of the screen, just under its menu bar, for each arrival. It sits over real
+  content there, so it's glass on macOS 26 (a HUD material before that) rather
+  than black: 360 × 52 pt, fully rounded, art or glyph in a 34 pt circle, the
+  title in bold 13 pt and the line under it in 12 pt, in the system label
+  colours. It stays 4 s, then rises away. It carries no live state.
+  Alternatively, those displays show banners only.
 - **Touch targets:** at least 44 pt for playback controls, 32 pt for the pill
   buttons in rows.
 
 ## 2. Banners
 
 The OS draws them and bolds the title, which is the only line reliably read at a
-glance. Peal keeps banners for arrivals (on screens without a notch, or when the
-notch is set to quiet) and for the history in Notification Center.
+glance. Peal keeps banners for arrivals when it draws nothing itself (no notch,
+and other screens set to banners only) or when following Focus, and for the
+history in Notification Center.
 
 ```
 ┌──────────────────────────────────────────────┐
@@ -161,8 +166,6 @@ legible at 20 pt in a wing.
 
 ## Still to design
 
-- **The pill** for screens without a notch: its size, glass or black, and how it
-  enters.
 - **A long session list:** where the open panel stops growing and starts
   scrolling.
 - **Arrival while the panel is open:** the arrival can't drop down when the panel
