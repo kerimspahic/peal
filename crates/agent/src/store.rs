@@ -15,6 +15,8 @@ const WORKING_STALE: Duration = Duration::from_secs(10 * 60);
 const WAITING_STALE: Duration = Duration::from_secs(60 * 60);
 /// Finished sessions clear themselves after this long.
 const FINISHED_STALE: Duration = Duration::from_secs(10 * 60);
+/// A paused track stays in the notch this long, then leaves it and the panel.
+const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -80,6 +82,12 @@ struct Music {
     art: Option<PathBuf>,
 }
 
+impl Music {
+    fn visible(&self, now: Instant) -> bool {
+        self.track.playing || now.duration_since(self.reported_at) < PAUSED_STALE
+    }
+}
+
 /// The open panel's Music tab.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MusicRow {
@@ -96,6 +104,8 @@ pub enum Left {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Right {
     Meter,
+    /// The meter, still: the track is paused.
+    Paused,
     Working(usize),
     Waiting(usize),
 }
@@ -163,6 +173,11 @@ impl Store {
         });
     }
 
+    /// Spotify quit: the track leaves at once, paused or not.
+    pub fn clear_music(&mut self) {
+        self.music = None;
+    }
+
     /// Art arrives after the playback event, from the download thread; it
     /// only applies if that track is still the current one.
     pub fn set_art(&mut self, track_id: &str, art: PathBuf) {
@@ -178,15 +193,20 @@ impl Store {
                 .count()
         };
         let (waiting, working) = (count(SessionState::Waiting), count(SessionState::Working));
-        let playing = self.music.as_ref().filter(|m| m.track.playing);
+        let music = self.music.as_ref().filter(|m| m.visible(now));
 
         // Music keeps the left wing. Claude takes the right one while it
-        // needs you, then hands it back to the meter.
-        if let Some(music) = playing {
+        // needs you, then hands it back to the meter. A paused track shows a
+        // still meter, unless a session is working.
+        if let Some(music) = music {
             let right = if waiting > 0 {
                 Right::Waiting(waiting)
-            } else {
+            } else if music.track.playing {
                 Right::Meter
+            } else if working > 0 {
+                Right::Working(working)
+            } else {
+                Right::Paused
             };
             return NotchModel::Wings {
                 left: Left::Art(music.art.clone()),
@@ -237,7 +257,7 @@ impl Store {
                     _ => a.age.cmp(&b.age),
                 })
         });
-        let music = self.music.as_ref().map(|m| {
+        let music = self.music.as_ref().filter(|m| m.visible(now)).map(|m| {
             let mut track = m.track.clone();
             if track.playing {
                 track.position += now.duration_since(m.reported_at);
@@ -256,8 +276,14 @@ impl Store {
     /// When the model will next change with no new event, so the caller can
     /// wake once for it instead of polling.
     pub fn next_expiry(&self, now: Instant) -> Option<Duration> {
+        let paused = self
+            .music
+            .as_ref()
+            .filter(|m| !m.track.playing && m.visible(now))
+            .map(|m| (m.reported_at + PAUSED_STALE).duration_since(now));
         self.live(now)
             .map(|(_, s)| (s.last_event + stale_after(s.state)).duration_since(now))
+            .chain(paused)
             .min()
     }
 
@@ -334,12 +360,36 @@ mod tests {
     }
 
     #[test]
-    fn paused_music_leaves_the_notch() {
+    fn paused_music_stays_a_while_then_leaves_the_notch_and_panel() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.set_track(track("t1", true), t0);
+        store.set_track(track("t1", false), t0);
+        assert_eq!(store.model(t0), wings(Left::Art(None), Right::Paused));
+        assert!(store.panel(t0).music.is_some());
+        assert_eq!(store.next_expiry(t0), Some(PAUSED_STALE));
+        let later = t0 + PAUSED_STALE;
+        assert_eq!(store.model(later), NotchModel::Idle);
+        assert!(store.panel(later).music.is_none());
+    }
+
+    #[test]
+    fn paused_music_yields_the_right_wing_to_working_sessions() {
         let mut store = Store::default();
         let now = Instant::now();
-        store.set_track(track("t1", true), now);
         store.set_track(track("t1", false), now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        assert_eq!(store.model(now), wings(Left::Art(None), Right::Working(1)));
+    }
+
+    #[test]
+    fn quitting_spotify_clears_the_track_at_once() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.set_track(track("t1", false), now);
+        store.clear_music();
         assert_eq!(store.model(now), NotchModel::Idle);
+        assert!(store.panel(now).music.is_none());
     }
 
     #[test]
@@ -354,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn working_sessions_are_counted_in_grey() {
+    fn working_sessions_are_counted() {
         let mut store = Store::default();
         let now = Instant::now();
         store.apply(event("a", "/p/peal"), Activity::Working, now);

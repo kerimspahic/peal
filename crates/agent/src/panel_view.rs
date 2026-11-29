@@ -82,7 +82,7 @@ fn row(session: &SessionRow) -> RowView {
                 Some(detail) => format!("Working · {detail} · {age}"),
                 None => format!("Working · {age}"),
             },
-            Tone::Grey,
+            Tone::Green,
             None,
         ),
         SessionState::Finished => (
@@ -91,7 +91,7 @@ fn row(session: &SessionRow) -> RowView {
             } else {
                 format!("Finished {age} ago")
             },
-            Tone::Green,
+            Tone::Grey,
             None,
         ),
     };
@@ -188,7 +188,7 @@ mod tests {
     fn working_row_names_the_tool_without_a_detail_box() {
         let row = row(&session(SessionState::Working, 400));
         assert_eq!(row.status, "Working · Bash: git push · 6 min");
-        assert_eq!(row.tone, Tone::Grey);
+        assert_eq!(row.tone, Tone::Green);
         assert_eq!(row.detail, None);
     }
 

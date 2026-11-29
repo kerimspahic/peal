@@ -180,6 +180,13 @@ pub fn notch_settled(generation: u64) {
     });
 }
 
+pub fn music_stopped() {
+    with_app(|app| {
+        app.store.clear_music();
+        refresh(app);
+    });
+}
+
 pub fn track_changed(track: Track) {
     with_app(|app| {
         app.store.set_track(track, Instant::now());

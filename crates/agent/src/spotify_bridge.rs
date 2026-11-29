@@ -100,7 +100,11 @@ fn number_for(info: &NSDictionary, key: &str) -> Option<f64> {
 /// and download run on a thread of their own: the first lookup waits on the
 /// Automation prompt, and a hung Spotify must never freeze Peal's UI.
 fn on_playback(playback: Playback) {
-    crate::track_changed(playback.track());
+    if playback.state == State::Stopped {
+        crate::music_stopped();
+    } else {
+        crate::track_changed(playback.track());
+    }
     let Some(change) = TRACKER.with_borrow_mut(|tracker| tracker.update(&playback)) else {
         return;
     };

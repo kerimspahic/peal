@@ -62,10 +62,12 @@ pub fn activity(payload: &Value) -> Option<Activity> {
         },
         "PermissionRequest" => Activity::Waiting,
         "Notification" => match field("notification_type") {
+            // Sent a minute after a turn ends, and after an interrupt (which
+            // skips Stop). The session is done, not blocked on you.
+            Some("idle_prompt") => Activity::Finished,
             None
             | Some(
                 "permission_prompt"
-                | "idle_prompt"
                 | "elicitation_dialog"
                 | "elicitation_url_dialog"
                 | "agent_needs_input",
@@ -189,6 +191,10 @@ mod tests {
             Some(Activity::Waiting)
         );
         assert_eq!(at("Stop", json!({})), Some(Activity::Finished));
+        assert_eq!(
+            at("Notification", json!({"notification_type": "idle_prompt"})),
+            Some(Activity::Finished)
+        );
         assert_eq!(
             at("SessionEnd", json!({"reason": "clear"})),
             Some(Activity::Ended)

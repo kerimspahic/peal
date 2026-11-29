@@ -68,6 +68,9 @@ Replaces the `osascript` poll.
   repeated events.
 
 **Done when** the old poll and the cloned app bundle are deleted.
+The old poll's LaunchAgent was unloaded on 2026-11-29; its plist is renamed
+`local.spotify-notify.plist.disabled-by-peal`, and the script and cloned app are
+still on disk.
 
 ## 3. The notch, closed
 

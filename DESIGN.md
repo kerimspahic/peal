@@ -69,11 +69,14 @@ terminal notifications are turned off with `"preferredNotifChannel":
 Checked along the way: a `.passive` notification files into Notification Center
 with no banner and no sound. If history is ever wanted, that is the switch.
 
-**Hover opens on movement, not on entry.** The window grows and shrinks with the
-shape, so a cursor resting near the top of the screen gets "mouse entered" events
-it never moved for. The panel opens only when the mouse moves over the black
-body itself, or on a click. Leaving closes it after 350 ms, long enough to cross
-from a wing into the opening panel.
+**Hover opens on movement over the wings, not on entry.** The window grows and
+shrinks with the shape, so a cursor resting near the top of the screen gets
+"mouse entered" events it never moved for. The panel opens only when the mouse
+moves over, or clicks, the strip at the very top: the wings either side of the
+camera, one notch-height tall. Never the space below it, where an arrival or a
+closing panel was a moment ago. While a shape shrinks, the still-larger window
+ignores the mouse, so a click there reaches the app underneath. Leaving closes
+the panel after 350 ms, long enough to cross from a wing into the opening panel.
 
 **Session titles come from the transcript.** Hooks only get `session_title` when
 the user set one, so Peal reads `transcript_path`. It uses the last

@@ -29,8 +29,8 @@ use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{NSNumber, NSString, ns_string};
 use objc2_quartz_core::{
     CABasicAnimation, CALayer, CAMediaTiming, CAMediaTimingFunction, CAShapeLayer,
-    CASpringAnimation, CATextLayer, CATransaction, kCAAlignmentLeft, kCAGravityResizeAspectFill,
-    kCAMediaTimingFunctionEaseInEaseOut,
+    CASpringAnimation, CATextLayer, CATransaction, CATransform3D, kCAAlignmentLeft,
+    kCAGravityResizeAspectFill, kCAMediaTimingFunctionEaseInEaseOut,
 };
 
 use crate::banner::{Banner, Glyph, Image, Sound};
@@ -473,7 +473,7 @@ impl Notch {
                 self.hover += 1;
             }
             Event::Moved => {
-                if !self.is_open() && self.model != NotchModel::Idle && self.under_mouse() {
+                if !self.is_open() && self.model != NotchModel::Idle && self.over_wings() {
                     self.open(None);
                 }
             }
@@ -484,7 +484,7 @@ impl Notch {
                 self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
             }
             Event::Clicked => {
-                if !self.is_open() && self.model != NotchModel::Idle {
+                if !self.is_open() && self.model != NotchModel::Idle && self.over_wings() {
                     self.open(None);
                 }
             }
@@ -542,6 +542,8 @@ impl Notch {
     pub fn settled(&mut self, generation: u64) {
         if generation == self.generation.get() {
             self.place_window(self.body);
+            let idle = self.body.width <= self.notch_width && self.body.height <= self.height;
+            self.panel.setIgnoresMouseEvents(idle);
         }
     }
 
@@ -663,7 +665,10 @@ impl Notch {
             height: from.height.max(to.height),
             radius: to.radius,
         });
-        self.panel.setIgnoresMouseEvents(idle);
+        // While a shape shrinks, the window is still the larger size; clicks
+        // there belong to the app underneath, not to a panel that is closing.
+        let shrinking = to.width < from.width || to.height < from.height;
+        self.panel.setIgnoresMouseEvents(idle || shrinking);
         if !idle {
             without_actions(|| self.shape.setOpacity(1.0));
         }
@@ -746,15 +751,14 @@ impl Notch {
         path
     }
 
-    /// Whether the cursor is over the black body itself, not the transparent
-    /// rest of a window that is mid-transition.
-    fn under_mouse(&self) -> bool {
+    /// Only the strip at the very top, the wings either side of the camera,
+    /// opens the panel. Never the space below it, where an arrival or a
+    /// closing panel was a moment ago.
+    fn over_wings(&self) -> bool {
         let mouse = NSEvent::mouseLocation();
-        let left = self.top_center.x - self.body.width / 2.0;
-        mouse.x >= left
-            && mouse.x <= left + self.body.width
+        (mouse.x - self.top_center.x).abs() <= self.notch_width / 2.0 + WING
             && mouse.y <= self.top_center.y
-            && mouse.y >= self.top_center.y - self.body.height
+            && mouse.y >= self.top_center.y - self.height
     }
 
     fn after(&self, delay: Duration, event: Event) {
@@ -796,7 +800,13 @@ impl Notch {
                 self.start_meter();
                 return;
             }
-            Right::Working(n) => (format!("{n} working"), GREY_DOT, 0xC7C7CC),
+            Right::Paused => {
+                self.label.setOpacity(0.0);
+                self.dot.setOpacity(0.0);
+                self.show_paused_meter();
+                return;
+            }
+            Right::Working(n) => (format!("{n} working"), GREEN, 0xC7C7CC),
             Right::Waiting(n) => (format!("{n} waiting"), CLAY, CLAY_TEXT),
         };
         self.stop_meter();
@@ -813,6 +823,9 @@ impl Notch {
     /// Decorative: reading Spotify's real audio needs a Core Audio tap and
     /// a permission. Runs in the render server, so Peal does no work per frame.
     fn start_meter(&self) {
+        for bar in &self.bars {
+            without_actions(|| bar.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0)));
+        }
         let ease =
             CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseInEaseOut });
         for (bar, duration) in self.bars.iter().zip([0.42, 0.55, 0.38, 0.5]) {
@@ -828,6 +841,17 @@ impl Notch {
             pulse.setRepeatCount(f32::INFINITY);
             pulse.setTimingFunction(Some(&ease));
             bar.addAnimation_forKey(&pulse, Some(ns_string!("pulse")));
+        }
+    }
+
+    /// The meter, still and dimmed: the track is paused, not gone.
+    fn show_paused_meter(&self) {
+        for (bar, scale) in self.bars.iter().zip([0.45, 0.7, 0.55, 0.35]) {
+            bar.removeAllAnimations();
+            without_actions(|| {
+                bar.setTransform(CATransform3D::new_scale(1.0, scale, 1.0));
+                bar.setOpacity(0.4);
+            });
         }
     }
 

@@ -17,9 +17,9 @@ and the settings panel.
 - **It extends the hardware.** Pure `#000`, no border, no shadow while it's
   closed. When it's idle, it's exactly the notch and nothing more.
 - **Live, not history.** It shows what's happening now. Anything that's over
-  leaves the notch: a finished session after ten minutes, a paused track once
-  Spotify quits.
-- **Quiet by default.** Grey means worth a glance. Colour means you're needed.
+  leaves the notch: a finished session after ten minutes, a paused track after
+  five minutes (at once if Spotify quits).
+- **Quiet by default.** Green means working, grey means done. Clay means you're needed.
   Only one state uses colour.
 - **Native, not themed.** System font, SF Symbols, real AppKit controls in the
   dark appearance, and system colours wherever one exists. It should look like
@@ -31,7 +31,8 @@ and the settings panel.
 |---|---|---|
 | Idle | nothing (it's just the notch) | nothing |
 | Playing | album art, 20 pt | level meter |
-| Claude working | Claude glyph | grey dot, `2 working` |
+| Paused | album art | the meter, still and dimmed; a working count takes it over |
+| Claude working | Claude glyph | green dot, `2 working` |
 | Needs you | Claude glyph, clay ring | clay dot, `2 waiting` |
 | Both | album art | Claude takes the right wing while it needs you, then hands it back to the meter |
 | Arrival | drops down for 4 s with the banner's text, then folds back into its wing | |
@@ -57,8 +58,8 @@ and the settings panel.
 | Rows inside the open panel | `#1C1C1E` (dark system grey 6) |
 | Primary text | `#F5F5F7` |
 | Secondary text | `#AEAEB2` |
-| Working dot | `#8E8E93` (system grey) |
-| Finished tick | system green |
+| Working dot | system green `#30D158` |
+| Finished dot | `#8E8E93` (system grey) |
 | Needs you: dot, ring, text | clay `#E08A66`, text `#F0A07E` |
 
 Clay is the one custom colour. It is Claude's source accent and means "waiting on
