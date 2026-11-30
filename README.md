@@ -1,31 +1,39 @@
 # Peal
 
-A live strip around the MacBook notch for the things you're waiting on: the track
-that's playing, and the Claude Code session that needs you.
+[![CI](https://github.com/kerimspahic/peal/actions/workflows/ci.yml/badge.svg)](https://github.com/kerimspahic/peal/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-- **Now Playing for Spotify.** Spotify removed track-change notifications from its
-  macOS client. Peal shows the current track's art in the notch, opens into a
-  small player on hover, and drops the notch down when the track changes. It's
-  driven by Spotify's own playback events, not by polling.
+A live strip around the MacBook notch for the things you're waiting on: the
+track that's playing, and the Claude Code session that needs you. Native macOS,
+written in Rust on AppKit.
+
+![An approval request dropping down from the notch](docs/screenshots/arrival-approval.png)
+
 - **Claude Code, at a glance.** Every running session in one place: which are
   working, which have finished, and which are waiting on you. Approve or deny a
-  tool call from the notch without switching to the editor. It works the same for
-  the terminal and the VS Code extension, because both run the same hooks.
+  tool call from the notch without switching to the editor. It works the same
+  for the terminal and the VS Code extension, because both run the same hooks.
+- **Now Playing for Spotify.** Spotify's macOS client no longer shows
+  track-change notifications. Peal shows the current track's art in the notch,
+  opens into a small player on hover, and drops down when the track changes.
+  It's driven by Spotify's own playback events, not by polling.
 - **A sender for anything else.** `peal notify` gives any script the same
-  treatment.
+  drop-down.
 
-No dock icon, no menu bar item, no preferences window. Settings sit behind a gear
-in the open notch and are saved to one JSON file.
+No dock icon, no menu bar item, no preferences window. Settings sit behind a
+gear in the open notch and are saved to one JSON file.
+
+> **Status: early, and built from source.** Peal works and is in daily use, but
+> there are no signed releases yet, and the app icon and accessibility pass are
+> still to come. See [ROADMAP.md](ROADMAP.md).
 
 ## What it looks like
 
 When something happens, the notch drops down for four seconds with what it was
 and plays the event's sound. Nothing is posted to Notification Center.
 
-![An approval request dropping down from the notch](docs/screenshots/arrival-approval.png)
-
 Then it folds into the wings either side of the camera. Green means a session is
-working, clay means one needs you; with music playing, the left wing shows the
+working, clay means one needs you. With music playing, the left wing shows the
 album art and the right one a level meter.
 
 ![The notch at rest, with one session waiting](docs/screenshots/wings-waiting.png)
@@ -33,9 +41,7 @@ album art and the right one a level meter.
 Hover over the wings and it opens. The Claude Code tab lists every session:
 waiting first, oldest at the top, then working, then finished. A permission
 request shows the whole command, and Allow or Deny answers it from here while
-the editor's own prompt stays open; whichever you answer first wins. Return
-allows, Escape only closes, and nothing denies by default. A command too long
-to show in full can only be denied here, never allowed unseen.
+the editor's own prompt stays open; whichever you answer first wins.
 
 ![The open notch: an approval with Allow and Deny, a working session and a finished one](docs/screenshots/panel.png)
 
@@ -47,47 +53,15 @@ The Music tab is a small player: art, track, a progress bar, and play/pause,
 next and previous. On screens without a notch, arrivals drop in as a pill under
 the menu bar instead.
 
-## Status
+## Requirements
 
-**Early development.** Phases 1–7 of [ROADMAP.md](ROADMAP.md) are built: the
-notch, Spotify, Claude Code sessions and approvals, settings, and the pill on
-screens without a notch. Phase 8, getting it ready to share, is next.
-The design is in [BRIEF.md](BRIEF.md), and the architecture and the decisions
-behind it are in [DESIGN.md](DESIGN.md).
-
-## How it works
-
-```
-Peal.app/Contents/MacOS/peal-agent   # launched at login: owns the notch, posts banners
-Peal.app/Contents/MacOS/peal         # run by hooks and scripts: sends one message, exits
-```
-
-The **agent** is a small AppKit app with no window chrome of its own. It draws
-the notch with Core Animation, listens for Spotify's
-`com.spotify.client.PlaybackStateChanged` event, and keeps a table of Claude Code
-sessions. When nothing is happening it does nothing at all: no timers, no polling,
-no redraws.
-
-The **CLI** is a separate, much smaller binary. Claude Code hooks call it with the
-hook's JSON on stdin; it passes that to the agent over a Unix socket and exits. For
-an approval it waits for your answer and hands it back to Claude Code.
-
-```
-Claude Code hook ─▶ peal hook ─▶ Unix socket ─▶ peal-agent ─▶ the notch
-                         ▲                          │
-                         └──── allow / deny ────────┘   (approvals only)
-```
-
-Every hook runs async except `PermissionRequest`, which waits up to four
-minutes for Allow or Deny. If the agent isn't running, can't be reached, or you
-answer in the editor instead, the hook exits quietly and Claude Code carries on
-as if Peal weren't installed: Peal never denies anything on its own, and never
-blocks a session. A held request is let go as soon as its own tool call runs
-(you allowed it in the editor), its agent moves on to another call (you denied
-it), or the session stops or ends.
-
-It works over full-screen apps. On a notched MacBook, full-screen windows leave
-the strip beside the notch black, so the notch extends straight into it.
+- macOS 13 or later. A notched MacBook gets the full notch; other screens get
+  the pill.
+- Xcode Command Line Tools (`xcode-select --install`).
+- A Rust toolchain via [rustup](https://rustup.rs). `rust-toolchain.toml` pins
+  the version, and rustup fetches it on the first build.
+- Optional: [Claude Code](https://claude.com/claude-code) and the Spotify
+  desktop app. Each half works without the other.
 
 ## Install
 
@@ -96,42 +70,91 @@ git clone https://github.com/kerimspahic/peal
 cd peal && ./build.sh install
 ```
 
-Requires macOS 13 or later, Xcode Command Line Tools and a Rust toolchain
-(`rustup`; `rust-toolchain.toml` pins the version). `build.sh` builds both
-binaries and assembles and ad-hoc signs `build/Peal.app`. With `install` it also
-copies the app to `~/Applications` and links `peal` into `~/.local/bin`.
+`build.sh` builds both binaries and assembles and ad-hoc signs
+`build/Peal.app`. With `install` it also copies the app to `~/Applications`,
+links `peal` into `~/.local/bin`, and starts it. On first launch Peal registers
+itself as a login item and asks for notification permission.
 
-`install` starts Peal, which registers itself as a login item and asks for
-notification permission. Then add the Claude Code hooks:
+Make sure `~/.local/bin` is on your `PATH`, then add the Claude Code hooks:
 
 ```sh
 peal install-hooks
 ```
 
-This backs up `~/.claude/settings.json`, adds Peal's handler to each event it
-uses, leaves every other hook alone, and prints what changed. Running it again
-changes nothing.
+This backs up `~/.claude/settings.json`, adds Peal's handler to the eight hook
+events it uses, leaves every other hook alone, and prints what changed. Running
+it again changes nothing. Start a new Claude Code session to pick them up.
 
 ## Usage
+
+Once the hooks are in, there is nothing to run: sessions show up in the notch
+as they start. Open the notch by hovering over the wings, or with **⌃⌥Space**
+from anywhere.
+
+| Key | In the open notch |
+|---|---|
+| Return | Allow the selected request |
+| Escape | Close the notch (never denies) |
+
+To send your own notification from a script:
 
 ```sh
 peal notify --source backup --title "Backup finished" --body "nightly-backup.sh"
 ```
 
-`--source` selects the glyph and how banners group. An unknown source gets a
+`--title` is required; `--subtitle`, `--body` and `--source` are optional.
+`--source` picks the glyph and how arrivals group. An unknown source gets a
 default glyph rather than an error.
 
-Claude Code hooks call `peal hook`, which reads the hook's JSON from stdin:
+## How approvals stay safe
 
-```json
-{ "type": "command", "command": "peal hook" }
+Every hook runs async except `PermissionRequest`, which waits up to four minutes
+for Allow or Deny.
+
+- **Peal never denies on its own.** If the agent isn't running, can't be
+  reached, or you answer in the editor instead, the hook exits quietly and
+  Claude Code carries on as if Peal weren't installed.
+- **Nothing is allowed unseen.** A command too long to show in full can only be
+  denied from the notch.
+- **Held requests let go on their own.** A held request is released as soon as
+  its tool call runs (you allowed it in the editor), its agent moves on (you
+  denied it), or the session stops or ends.
+
+## How it works
+
 ```
+Peal.app/Contents/MacOS/peal-agent   # launched at login: owns the notch
+Peal.app/Contents/MacOS/peal         # run by hooks and scripts: sends one message, exits
+```
+
+The **agent** is a small AppKit app with no window chrome of its own. It draws
+the notch with Core Animation, listens for Spotify's
+`com.spotify.client.PlaybackStateChanged` event, and keeps a table of Claude
+Code sessions. When nothing is happening it does nothing at all: no timers, no
+polling, no redraws.
+
+The **CLI** is a separate, much smaller binary. Claude Code hooks call it with
+the hook's JSON on stdin; it passes that to the agent over a Unix socket
+(mode `0600`) and exits. For an approval it waits for your answer and hands it
+back to Claude Code.
+
+```
+Claude Code hook ─▶ peal hook ─▶ Unix socket ─▶ peal-agent ─▶ the notch
+                         ▲                          │
+                         └──── allow / deny ────────┘   (approvals only)
+```
+
+It works over full-screen apps. On a notched MacBook, full-screen windows leave
+the strip beside the notch black, so the notch extends straight into it.
+
+The design is in [BRIEF.md](BRIEF.md), and the architecture and the decisions
+behind it are in [DESIGN.md](DESIGN.md).
 
 ## Settings
 
-`~/.config/peal/config.json`, also editable from the gear in the open notch. Peal
-picks up changes to the file while it runs, so the file can live in your dotfiles.
-Every key is optional; these are the defaults.
+`~/.config/peal/config.json`, also editable from the gear in the open notch.
+Peal picks up changes to the file while it runs, so it can live in your
+dotfiles. Every key is optional; these are the defaults.
 
 ```json
 {
@@ -148,15 +171,32 @@ Every key is optional; these are the defaults.
 }
 ```
 
-`openOn` is `hover`, `click` or `shortcut`; ⌃⌥Space opens the notch whichever
-it is. A sound is any name in `/System/Library/Sounds`, or `None`. A file that
-doesn't parse is ignored until it does, and Peal keeps the settings it had.
+- `openOn`: `hover`, `click` or `shortcut`. ⌃⌥Space opens the notch whichever
+  it is.
+- `noNotch`: `pill` or `banners`, for screens without a notch.
+- Sounds: any name in `/System/Library/Sounds`, or `None`.
+
+A file that doesn't parse is ignored until it does, and Peal keeps the settings
+it had.
 
 ## Permissions
 
-- **Notifications:** for banners and Notification Center history.
-- **Automation (Spotify):** for album art and the player buttons. Spotify's event
-  doesn't include the artwork URL.
+- **Notifications:** for system banners, used on screens without a notch when
+  `noNotch` is `banners`.
+- **Automation (Spotify):** for album art and the player buttons. Spotify's
+  playback event doesn't include the artwork URL.
+
+## Uninstall
+
+```sh
+pkill -x peal-agent
+rm -rf ~/Applications/Peal.app ~/.local/bin/peal
+rm -rf ~/.config/peal ~/Library/Caches/Peal ~/Library/Application\ Support/Peal
+```
+
+Then remove the `peal hook` entries from `~/.claude/settings.json` (or restore
+the `settings.json.peal-backup-*` file next to it), and remove Peal from
+System Settings › General › Login Items if it's still listed.
 
 ## Development
 
@@ -171,6 +211,9 @@ Launch the agent through `open`, never by running the binary directly.
 `UNUserNotificationCenter` only works in an app started by LaunchServices; run
 directly, the agent aborts at launch.
 
+Issues and pull requests are welcome. CI runs `cargo fmt --check`, clippy, the
+tests and the bundle build on every push.
+
 ## License
 
-MIT
+[MIT](LICENSE)

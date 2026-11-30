@@ -18,7 +18,7 @@ like: [BRIEF.md](BRIEF.md).
 | 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | built; Focus uses the fallback; needs a real run |
 | 7. Screens without a notch | The pill on external displays | built; needs an external display to check |
-| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | |
+| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | started; repo public, README rewritten |
 
 ## 0. Skeleton (done)
 
@@ -165,7 +165,8 @@ prompt.
 - **Performance pass in Instruments:** no main-thread work per frame, memory under
   30 MB, hook round trip under 10 ms.
 - README hero image and real screenshots.
-- Make the repo public. Developer ID signing only if binaries get shipped.
+- ~~Make the repo public.~~ Done on 2026-11-30. Developer ID signing only if
+  binaries get shipped.
 
 **Done when** someone else can clone it, run `./build.sh install`, and have it
 working without asking you anything.

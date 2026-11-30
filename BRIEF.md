@@ -6,10 +6,6 @@ banners** are drawn by macOS: they announce arrivals and keep the history in
 Notification Center. The notch is where the design work is. For banners, the
 design work is choosing what text goes in which slot.
 
-Working canvas: [Peal on Claude](https://claude.ai/artifact/1CaUx5Y5NwtQZ1wpXww27d)
-(private). It holds every state below, an interactive prototype of the open notch,
-and the settings panel.
-
 ## 1. The notch
 
 ### Principles
