@@ -44,6 +44,11 @@ pub enum Message {
         /// payload's `cwd`, it doesn't follow a `cd` in a Bash call.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_dir: Option<String>,
+        /// How the session was started, from `CLAUDE_CODE_ENTRYPOINT`:
+        /// `claude-vscode` for the VS Code extension's own panel, `cli` for
+        /// a terminal, even one inside VS Code.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entrypoint: Option<String>,
     },
 }
 
@@ -130,6 +135,7 @@ mod tests {
             payload,
             host,
             project_dir,
+            entrypoint,
         } = envelope.message
         else {
             panic!("expected a hook message");
@@ -138,5 +144,6 @@ mod tests {
         assert_eq!(payload["extra"][1], 2);
         assert_eq!(host, None);
         assert_eq!(project_dir, None);
+        assert_eq!(entrypoint, None);
     }
 }

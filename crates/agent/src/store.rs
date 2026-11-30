@@ -22,6 +22,9 @@ const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
 /// Async hooks can land after `SessionEnd`; for this long they don't bring
 /// the session back.
 const ENDED_FOR: Duration = Duration::from_secs(10 * 60);
+/// A finished session says "1 done" in the wing this long, or until the
+/// panel is opened. The row stays in the panel until `FINISHED_STALE`.
+const DONE_SHOWN: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -37,6 +40,8 @@ pub struct SessionEvent {
     /// Where the session was started; see [`crate::claude::session_folder`].
     pub folder: String,
     pub host: Option<String>,
+    /// Started from the VS Code extension's panel, not a terminal.
+    pub in_extension: bool,
     /// Only worked out for the events where it can change; `None` keeps the
     /// last one.
     pub title: Option<String>,
@@ -66,6 +71,7 @@ impl SessionEvent {
 struct Session {
     folder: String,
     host: Option<String>,
+    in_extension: bool,
     title: Option<String>,
     detail: Option<String>,
     state: SessionState,
@@ -99,6 +105,7 @@ pub struct SessionRow {
     pub state: SessionState,
     pub age: Duration,
     pub host: Option<String>,
+    pub in_extension: bool,
     pub folder: String,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
@@ -140,8 +147,16 @@ pub struct MusicRow {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Left {
+    /// Album art, with the meter in the right wing.
     Art(Option<PathBuf>),
-    Claude { needs_you: bool },
+    /// Album art with the meter beside it: Claude has the right wing.
+    ArtAndMeter {
+        art: Option<PathBuf>,
+        playing: bool,
+    },
+    Claude {
+        needs_you: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,8 +164,22 @@ pub enum Right {
     Meter,
     /// The meter, still: the track is paused.
     Paused,
-    Working(usize),
-    Waiting(usize),
+    Claude(Status),
+}
+
+/// What Claude's wing counts. `done` is only counted when nothing is waiting
+/// or working, since those matter more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Status {
+    pub waiting: usize,
+    pub working: usize,
+    pub done: usize,
+}
+
+impl Status {
+    fn any(self) -> bool {
+        self.waiting + self.working + self.done > 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,6 +201,9 @@ pub struct Store {
     ended: HashMap<String, Instant>,
     music: Option<Music>,
     requests: u64,
+    /// When the panel was last opened: sessions that finished before then
+    /// have been seen, so the wing stops saying "done".
+    seen: Option<Instant>,
 }
 
 impl Store {
@@ -226,6 +258,8 @@ impl Store {
                 host: event
                     .host
                     .or_else(|| previous.as_ref().and_then(|p| p.host.clone())),
+                in_extension: event.in_extension
+                    || previous.as_ref().is_some_and(|p| p.in_extension),
                 title: event.title.or_else(|| previous.and_then(|p| p.title)),
                 detail: event.detail,
                 state,
@@ -320,46 +354,69 @@ impl Store {
         }
     }
 
+    /// Claude has the right wing whenever a session is live, in priority
+    /// order: waiting, working, then just finished. Music keeps the left
+    /// wing, and its meter moves beside the art while Claude has the right.
     pub fn model(&self, now: Instant) -> NotchModel {
+        let status = self.status(now);
+        let music = self.music.as_ref().filter(|m| m.visible(now));
+        match (music, status.any()) {
+            (Some(music), true) => NotchModel::Wings {
+                left: Left::ArtAndMeter {
+                    art: music.art.clone(),
+                    playing: music.track.playing,
+                },
+                right: Right::Claude(status),
+            },
+            (Some(music), false) => NotchModel::Wings {
+                left: Left::Art(music.art.clone()),
+                right: if music.track.playing {
+                    Right::Meter
+                } else {
+                    Right::Paused
+                },
+            },
+            (None, true) => NotchModel::Wings {
+                left: Left::Claude {
+                    needs_you: status.waiting > 0,
+                },
+                right: Right::Claude(status),
+            },
+            (None, false) => NotchModel::Idle,
+        }
+    }
+
+    fn status(&self, now: Instant) -> Status {
         let count = |state| {
             self.live(now)
                 .filter(|(_, session)| session.state == state)
                 .count()
         };
         let (waiting, working) = (count(SessionState::Waiting), count(SessionState::Working));
-        let music = self.music.as_ref().filter(|m| m.visible(now));
-
-        // Music keeps the left wing. Claude takes the right one while it
-        // needs you, then hands it back to the meter. A paused track shows a
-        // still meter, unless a session is working.
-        if let Some(music) = music {
-            let right = if waiting > 0 {
-                Right::Waiting(waiting)
-            } else if music.track.playing {
-                Right::Meter
-            } else if working > 0 {
-                Right::Working(working)
-            } else {
-                Right::Paused
-            };
-            return NotchModel::Wings {
-                left: Left::Art(music.art.clone()),
-                right,
-            };
-        }
-        if waiting > 0 {
-            NotchModel::Wings {
-                left: Left::Claude { needs_you: true },
-                right: Right::Waiting(waiting),
-            }
-        } else if working > 0 {
-            NotchModel::Wings {
-                left: Left::Claude { needs_you: false },
-                right: Right::Working(working),
-            }
+        let done = if waiting + working == 0 {
+            self.just_done(now).count()
         } else {
-            NotchModel::Idle
+            0
+        };
+        Status {
+            waiting,
+            working,
+            done,
         }
+    }
+
+    /// Finished sessions the wing still announces.
+    fn just_done(&self, now: Instant) -> impl Iterator<Item = &Session> {
+        self.live(now).map(|(_, s)| s).filter(move |s| {
+            s.state == SessionState::Finished
+                && now.duration_since(s.since) < DONE_SHOWN
+                && self.seen.is_none_or(|seen| s.since > seen)
+        })
+    }
+
+    /// The panel was opened: whatever has finished has been seen.
+    pub fn saw_panel(&mut self, now: Instant) {
+        self.seen = Some(now);
     }
 
     /// Waiting first, oldest at the top so a stale approval stands out; then
@@ -375,6 +432,7 @@ impl Store {
                 state: s.state,
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
+                in_extension: s.in_extension,
                 folder: s.folder.clone(),
                 approval: s.approval_left(now),
                 request: s.approval_left(now).map(|_| s.request),
@@ -418,10 +476,14 @@ impl Store {
             .filter(|m| !m.track.playing && m.visible(now))
             .map(|m| (m.reported_at + PAUSED_STALE).duration_since(now));
         let approvals = self.live(now).filter_map(|(_, s)| s.approval_left(now));
+        let done = self
+            .just_done(now)
+            .map(|s| (s.since + DONE_SHOWN).duration_since(now));
         self.live(now)
             .map(|(_, s)| (s.last_event + stale_after(s.state)).duration_since(now))
             .chain(paused)
             .chain(approvals)
+            .chain(done)
             .min()
     }
 
@@ -472,6 +534,18 @@ mod tests {
 
     fn wings(left: Left, right: Right) -> NotchModel {
         NotchModel::Wings { left, right }
+    }
+
+    fn claude(waiting: usize, working: usize, done: usize) -> Right {
+        Right::Claude(Status {
+            waiting,
+            working,
+            done,
+        })
+    }
+
+    fn art_and_meter(playing: bool) -> Left {
+        Left::ArtAndMeter { art: None, playing }
     }
 
     fn event(id: &str, folder: &str) -> SessionEvent {
@@ -531,7 +605,10 @@ mod tests {
         let now = Instant::now();
         store.set_track(track("t1", false), now);
         store.apply(event("a", "/p/peal"), Activity::Working, now);
-        assert_eq!(store.model(now), wings(Left::Art(None), Right::Working(1)));
+        assert_eq!(
+            store.model(now),
+            wings(art_and_meter(false), claude(0, 1, 0))
+        );
     }
 
     #[test]
@@ -563,7 +640,7 @@ mod tests {
         store.apply(event("b", "/p/api"), Activity::Working, now);
         assert_eq!(
             store.model(now),
-            wings(Left::Claude { needs_you: false }, Right::Working(2))
+            wings(Left::Claude { needs_you: false }, claude(0, 2, 0))
         );
     }
 
@@ -601,37 +678,87 @@ mod tests {
     }
 
     #[test]
-    fn waiting_beats_working_and_rings_the_glyph() {
+    fn waiting_and_working_both_count_and_waiting_rings_the_glyph() {
         let mut store = Store::default();
         let now = Instant::now();
         store.apply(event("a", "/p/peal"), Activity::Working, now);
         store.apply(event("b", "/p/api"), Activity::Waiting, now);
         assert_eq!(
             store.model(now),
-            wings(Left::Claude { needs_you: true }, Right::Waiting(1))
+            wings(Left::Claude { needs_you: true }, claude(1, 1, 0))
         );
     }
 
     #[test]
-    fn music_keeps_the_left_wing_while_claude_takes_the_right() {
+    fn music_moves_over_and_claude_keeps_the_right_wing_while_live() {
         let mut store = Store::default();
         let now = Instant::now();
         store.set_track(track("t1", true), now);
         store.apply(event("a", "/p/peal"), Activity::Working, now);
-        assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
+        assert_eq!(
+            store.model(now),
+            wings(art_and_meter(true), claude(0, 1, 0))
+        );
         store.apply(event("a", "/p/peal"), Activity::Waiting, now);
-        assert_eq!(store.model(now), wings(Left::Art(None), Right::Waiting(1)));
-        store.apply(event("a", "/p/peal"), Activity::Working, now);
-        assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
+        assert_eq!(
+            store.model(now),
+            wings(art_and_meter(true), claude(1, 0, 0))
+        );
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        assert_eq!(
+            store.model(now),
+            wings(art_and_meter(true), claude(0, 0, 1))
+        );
+        let later = now + DONE_SHOWN;
+        assert_eq!(store.model(later), wings(Left::Art(None), Right::Meter));
     }
 
     #[test]
-    fn finished_and_ended_sessions_leave_the_closed_notch() {
+    fn a_finished_session_says_done_for_a_while_then_leaves_the_closed_notch() {
         let mut store = Store::default();
         let now = Instant::now();
         store.apply(event("a", "/p/peal"), Activity::Working, now);
         store.apply(event("a", "/p/peal"), Activity::Finished, now);
-        assert_eq!(store.model(now), NotchModel::Idle);
+        assert_eq!(
+            store.model(now),
+            wings(Left::Claude { needs_you: false }, claude(0, 0, 1))
+        );
+        assert_eq!(store.next_expiry(now), Some(DONE_SHOWN));
+        assert_eq!(store.model(now + DONE_SHOWN), NotchModel::Idle);
+        assert_eq!(store.panel(now + DONE_SHOWN).sessions.len(), 1);
+    }
+
+    #[test]
+    fn opening_the_panel_sees_what_has_finished() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Finished, t0);
+        store.saw_panel(t0 + Duration::from_secs(5));
+        assert_eq!(store.model(t0 + Duration::from_secs(5)), NotchModel::Idle);
+        let t1 = t0 + Duration::from_secs(10);
+        store.apply(event("b", "/p/api"), Activity::Finished, t1);
+        assert_eq!(
+            store.model(t1),
+            wings(Left::Claude { needs_you: false }, claude(0, 0, 1))
+        );
+    }
+
+    #[test]
+    fn done_is_not_counted_while_another_session_works() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        store.apply(event("b", "/p/api"), Activity::Working, now);
+        assert_eq!(
+            store.model(now),
+            wings(Left::Claude { needs_you: false }, claude(0, 1, 0))
+        );
+    }
+
+    #[test]
+    fn ended_sessions_leave_the_closed_notch() {
+        let mut store = Store::default();
+        let now = Instant::now();
         store.apply(event("b", "/p/api"), Activity::Waiting, now);
         store.apply(event("b", "/p/api"), Activity::Ended, now);
         assert_eq!(store.model(now), NotchModel::Idle);
@@ -656,7 +783,7 @@ mod tests {
         store.apply(event("a", "/p/peal"), Activity::Waiting, t0);
         assert_eq!(
             store.model(t0 + WORKING_STALE + Duration::from_secs(1)),
-            wings(Left::Claude { needs_you: true }, Right::Waiting(1))
+            wings(Left::Claude { needs_you: true }, claude(1, 0, 0))
         );
     }
 

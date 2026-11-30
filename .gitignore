@@ -10,3 +10,7 @@ Resources/AppIcon.icns
 
 # cargo
 target/
+target-main/
+
+# Claude Code's agent worktrees
+.claude/worktrees/

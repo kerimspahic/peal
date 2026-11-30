@@ -232,6 +232,7 @@ mod tests {
             state,
             age: Duration::from_secs(age_secs),
             host: Some("com.microsoft.VSCode".into()),
+            in_extension: false,
             folder: "/p/peal".into(),
             approval: None,
             request: None,

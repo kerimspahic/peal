@@ -58,7 +58,8 @@ them separately.
 **The notch replaces banners where there is one.** A banner plus the notch is the
 same news twice, and a Notification Center copy would be a third. While a screen
 has a notch, every event (Claude Code, Spotify, `peal notify`) becomes an
-*arrival*: the notch drops down for 4 s with the banner's title and text, plays
+*arrival*: the notch drops down with the banner's title and text (2 s for a
+finished session, 4 s for anything else, held while the cursor is over it), plays
 the event's sound itself, then folds back into its wing. Nothing is posted to
 Notification Center; the user asked for the notch alone. With the panel already
 open, the new row appears there and only the sound plays. With no notch (lid
@@ -72,7 +73,7 @@ with no banner and no sound. If history is ever wanted, that is the switch.
 **Screens without a notch get a pill, for arrivals only.** Every screen
 whose `safeAreaInsets.top` is 0 gets its own pill panel: 360 × 52 pt, centred
 just under that screen's menu bar (the top of `visibleFrame`). An arrival drops
-in from under the menu bar on a spring, stays 4 s, then rises and fades away,
+in from under the menu bar on a spring, stays as long as the notch's arrival, then rises and fades away,
 and the panel is ordered out. With Reduce Motion it only fades. It ignores the
 mouse. The notch and every pill show the same arrival at once, and the sound
 plays once, from the caller, not per surface. The pill shows no live state: a
@@ -199,6 +200,22 @@ found while building phase 3:
   before the app finishes launching.
 
 Verified over full-screen VS Code on a 16-inch MacBook Pro (notch 185×32 pt).
+
+**Claude has the right wing whenever a session is live.** It used to have it
+only while a session waited; with music playing, working sessions were hidden
+behind the meter. Now the meter moves beside the art in the left wing, and the
+right wing counts waiting, working and just finished, in that order. "Done"
+lasts 2 minutes, or until the panel is opened (`Store::saw_panel`), so it reads
+as news, not as a state. The wings lay out from their outer edges, 8 pt in:
+the icon used to be centred in its wing while the label started beside the
+camera, so nothing lined up. At 10 pt, `2 working` no longer fits.
+
+**Themes change the inside, never the shape.** This reverses "native, not
+themed" for what's inside the notch only. A black closed notch reads as the
+hardware; a tinted one reads as a sticker. `theme.rs` holds each palette as
+plain values, and Hardware, the default, is the old look. Glass cuts the black
+shape back to the camera's row with a mask, so the glass under the panel sees
+the desktop rather than the black.
 
 **Wing contents use layers, not views.** The label is a `CATextLayer` with the
 system font at 11 pt semibold. At 12 pt, "2 waiting" needs a wing of about

@@ -89,6 +89,7 @@ pub fn banner(playback: &Playback, change: Change, art: Option<PathBuf>) -> Bann
         activate: Some(Activate {
             bundle_id: BUNDLE_ID.into(),
             folder: None,
+            session: None,
         }),
         passive: false,
     }

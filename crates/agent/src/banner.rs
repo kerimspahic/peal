@@ -68,6 +68,9 @@ pub struct Banner {
 pub struct Activate {
     pub bundle_id: String,
     pub folder: Option<String>,
+    /// A session in the VS Code extension's own panel, whose tab can be
+    /// brought up by ID once its window is in front.
+    pub session: Option<String>,
 }
 
 impl Banner {
@@ -114,6 +117,7 @@ impl Banner {
         folder: &str,
         session_title: Option<String>,
         host: Option<String>,
+        in_extension: bool,
     ) -> Self {
         let title = crate::store::session_name(folder, session_title.as_deref(), &alert.session_id);
         Self {
@@ -127,6 +131,7 @@ impl Banner {
             activate: host.map(|bundle_id| Activate {
                 bundle_id,
                 folder: (!folder.is_empty()).then(|| folder.to_string()),
+                session: in_extension.then(|| alert.session_id.clone()),
             }),
             passive: false,
         }
@@ -176,6 +181,7 @@ mod tests {
             "/Users/me/Projects/peal",
             Some("Notch design".into()),
             Some("com.microsoft.VSCode".into()),
+            false,
         );
         assert_eq!(banner.title, "peal · Notch design");
         assert_eq!(banner.line(), "Approval needed · Bash: git push");
@@ -188,13 +194,28 @@ mod tests {
             Some(Activate {
                 bundle_id: "com.microsoft.VSCode".into(),
                 folder: Some("/Users/me/Projects/peal".into()),
+                session: None,
             })
         );
     }
 
     #[test]
+    fn a_session_in_the_extension_carries_its_id_to_the_click() {
+        let alert = alert(Kind::Finished);
+        let id = alert.session_id.clone();
+        let banner = Banner::from_alert(
+            alert,
+            "/Users/me/Projects/peal",
+            None,
+            Some("com.microsoft.VSCode".into()),
+            true,
+        );
+        assert_eq!(banner.activate.unwrap().session, Some(id));
+    }
+
+    #[test]
     fn untitled_session_is_named_by_its_project_and_short_id() {
-        let banner = Banner::from_alert(alert(Kind::Finished), "/Users/me/api/", None, None);
+        let banner = Banner::from_alert(alert(Kind::Finished), "/Users/me/api/", None, None, false);
         assert_eq!(banner.title, "api · 7cfc47ba");
         assert_eq!(banner.activate, None);
     }

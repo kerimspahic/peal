@@ -21,20 +21,24 @@ written in Rust on AppKit.
   drop-down.
 
 No dock icon, no menu bar item, no preferences window. Settings sit behind a
-gear in the open notch and are saved to one JSON file.
+gear in the open notch and are saved to one JSON file; **Quit Peal** is at the
+bottom of them.
 
 > **Status: early, and built from source.** Peal works and is in daily use, but
-> there are no signed releases yet, and the app icon and accessibility pass are
-> still to come. See [ROADMAP.md](ROADMAP.md).
+> there are no signed releases yet, and the accessibility pass is still to
+> come. See [ROADMAP.md](ROADMAP.md).
 
 ## What it looks like
 
-When something happens, the notch drops down for four seconds with what it was
-and plays the event's sound. Nothing is posted to Notification Center.
+When something happens, the notch drops down with what it was and plays the
+event's sound: two seconds for a finished session, four for anything that may
+need you, with a line along its bottom edge counting down. Nothing is posted to
+Notification Center.
 
 Then it folds into the wings either side of the camera. Green means a session is
-working, clay means one needs you. With music playing, the left wing shows the
-album art and the right one a level meter.
+working, clay means one needs you, a grey check means one just finished. The
+right wing is Claude's whenever a session is live; with music playing, the album
+art and a level meter share the left one.
 
 ![The notch at rest, with one session waiting](docs/screenshots/wings-waiting.png)
 
@@ -167,7 +171,8 @@ dotfiles. Every key is optional; these are the defaults.
     "onlyWhenNeeded": false
   },
   "scripts": { "enabled": true },
-  "sounds":  { "approval": "Funk", "question": "Submarine", "waiting": "Ping", "finished": "Glass" }
+  "sounds":  { "approval": "Funk", "question": "Submarine", "waiting": "Ping", "finished": "Glass" },
+  "look":    { "theme": "hardware", "accent": "theme" }
 }
 ```
 
@@ -175,6 +180,10 @@ dotfiles. Every key is optional; these are the defaults.
   it is.
 - `noNotch`: `pill` or `banners`, for screens without a notch.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
+- `theme`: `hardware`, `system`, `mono`, `terminal` or `glass` (macOS 26 and
+  later; `hardware` before). The closed notch is black in every theme.
+- `accent`: `theme`, or `system` to give Allow the accent colour from System
+  Settings.
 
 A file that doesn't parse is ignored until it does, and Peal keeps the settings
 it had.

@@ -158,7 +158,7 @@ prompt.
 
 ## 8. Ready to share
 
-- The Ring icon as `Design/icon.png`, and the final Claude and default glyphs.
+- ~~The Ring icon as `Design/icon.png`~~, and the final Claude and default glyphs.
 - Accessibility: VoiceOver labels on every control, and an announcement for each
   arrival.
 - Best-effort hiding while the screen is shared.

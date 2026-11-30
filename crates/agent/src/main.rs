@@ -12,7 +12,9 @@ mod space;
 mod spotify;
 mod spotify_bridge;
 mod store;
+mod theme;
 mod title;
+mod vscode;
 mod watch;
 
 use std::cell::RefCell;
@@ -286,13 +288,16 @@ pub fn notch_event(event: notch::Event) {
                 effect = notch.handle(event);
                 // Opening or closing changes whether the ages need ticking.
                 if notch.is_open() != was_open {
+                    if notch.is_open() {
+                        app.store.saw_panel(Instant::now());
+                    }
                     refresh(app);
                 }
             }
         });
         match effect {
-            Some(notch::Effect::Activate { bundle_id, folder }) => {
-                notifier::activate(&banner::Activate { bundle_id, folder });
+            Some(notch::Effect::Activate(target)) => {
+                notifier::activate(&target);
             }
             Some(notch::Effect::Spotify(command)) => spotify_bridge::control(command),
             Some(notch::Effect::Answer {
@@ -304,6 +309,10 @@ pub fn notch_event(event: notch::Event) {
             }
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
+            Some(notch::Effect::Quit) => {
+                let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
+                NSApplication::sharedApplication(mtm).terminate(None);
+            }
             None => {}
         }
     });
@@ -432,6 +441,7 @@ struct Pending {
     notify: Option<Banner>,
     folder: String,
     host: Option<String>,
+    in_extension: bool,
     /// From the payload, when the user named the session.
     title: Option<String>,
     transcript: Option<String>,
@@ -513,8 +523,13 @@ fn on_message(message: Message, connection: socket::Connection) {
                     (Some(banner), _) => (banner, false, false),
                     (None, Some(alert)) => {
                         let always = alert.kind == claude::Kind::Approval;
-                        let banner =
-                            Banner::from_alert(alert, &pending.folder, title, pending.host);
+                        let banner = Banner::from_alert(
+                            alert,
+                            &pending.folder,
+                            title,
+                            pending.host,
+                            pending.in_extension,
+                        );
                         (banner, true, always)
                     }
                     (None, None) => return,
@@ -565,7 +580,7 @@ pub fn cache_dir() -> Option<PathBuf> {
 }
 
 fn prepare(message: Message) -> Prepared {
-    let (payload, host, project_dir) = match message {
+    let (payload, host, project_dir, entrypoint) = match message {
         Message::Notify(notify) => {
             return Prepared {
                 session: None,
@@ -574,6 +589,7 @@ fn prepare(message: Message) -> Prepared {
                     notify: Some(Banner::from_notify(notify)),
                     folder: String::new(),
                     host: None,
+                    in_extension: false,
                     title: None,
                     transcript: None,
                     idle: false,
@@ -584,13 +600,15 @@ fn prepare(message: Message) -> Prepared {
             payload,
             host,
             project_dir,
-        } => (payload, host, project_dir),
+            entrypoint,
+        } => (payload, host, project_dir, entrypoint),
     };
     let field = |key: &str| payload.get(key).and_then(|v| v.as_str());
     let folder = claude::session_folder(project_dir.as_deref(), field("cwd").unwrap_or_default());
     let alert = claude::alert(&payload);
     let activity = claude::activity(&payload);
     let id = field("session_id").unwrap_or_default();
+    let in_extension = entrypoint.as_deref() == Some("claude-vscode");
 
     // Reading the transcript costs a file read, so only the events where the
     // title can be new or a banner needs it pay for it; tool events reuse the
@@ -613,6 +631,7 @@ fn prepare(message: Message) -> Prepared {
             id: id.into(),
             folder: folder.clone(),
             host: host.clone(),
+            in_extension,
             title: field("session_title").map(String::from),
             detail,
             hold: claude::hold(&payload),
@@ -625,6 +644,7 @@ fn prepare(message: Message) -> Prepared {
         notify: None,
         folder,
         host,
+        in_extension,
         title: field("session_title").map(String::from),
         transcript: field("transcript_path").map(String::from),
         idle: field("notification_type") == Some("idle_prompt"),

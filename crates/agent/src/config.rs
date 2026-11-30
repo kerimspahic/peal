@@ -38,6 +38,48 @@ pub struct Config {
     /// Anything that runs `peal notify`.
     pub scripts: SourceConfig,
     pub sounds: Sounds,
+    pub look: Look,
+}
+
+/// How the notch looks inside. The closed shape is black in every theme: it
+/// has to read as the hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Look {
+    pub theme: Theme,
+    pub accent: Accent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Hardware,
+    System,
+    Mono,
+    Terminal,
+    /// Liquid Glass below the camera line on macOS 26; Hardware before it.
+    Glass,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 5] = [
+        Theme::Hardware,
+        Theme::System,
+        Theme::Mono,
+        Theme::Terminal,
+        Theme::Glass,
+    ];
+}
+
+/// Allow: the theme's own colour, or the accent colour
+/// set in System Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Accent {
+    #[default]
+    Theme,
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -209,6 +251,8 @@ pub enum Change {
     OpenOn(OpenOn),
     NoNotch(NoNotch),
     Sound(Kind, String),
+    Theme(Theme),
+    Accent(Accent),
 }
 
 /// Which of Peal's own surfaces show an arrival.
@@ -240,6 +284,8 @@ impl Config {
             Change::OpenOn(open_on) => self.notch.open_on = open_on,
             Change::NoNotch(no_notch) => self.notch.no_notch = no_notch,
             Change::Sound(kind, name) => *self.sounds.name_mut(kind) = name,
+            Change::Theme(theme) => self.look.theme = theme,
+            Change::Accent(accent) => self.look.accent = accent,
         }
     }
 
@@ -363,6 +409,25 @@ mod tests {
         assert!(config.scripts.enabled);
         assert_eq!(config.sounds.approval, "Funk");
         assert_eq!(parse("{}").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn the_look_parses_and_unknown_themes_are_an_error() {
+        let config = parse(r#"{ "look": { "theme": "terminal", "accent": "system" } }"#).unwrap();
+        assert_eq!(
+            config.look,
+            Look {
+                theme: Theme::Terminal,
+                accent: Accent::System,
+            }
+        );
+        assert_eq!(parse("{}").unwrap().look.theme, Theme::Hardware);
+        assert!(parse(r#"{ "look": { "theme": "neon" } }"#).is_err());
+        let mut config = Config::default();
+        config.apply(Change::Theme(Theme::Glass));
+        config.apply(Change::Accent(Accent::System));
+        assert_eq!(config.look.theme, Theme::Glass);
+        assert_eq!(config.look.accent, Accent::System);
     }
 
     #[test]

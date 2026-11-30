@@ -19,51 +19,79 @@ use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
     NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSFont, NSFontWeightBold, NSFontWeightRegular,
-    NSFontWeightSemibold, NSImage, NSImageScaling, NSImageView, NSLineBreakMode,
-    NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSSound, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSControlStateValueOn, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSPanel,
+    NSPopUpButton, NSResponder, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSSound,
+    NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
     NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
-use objc2_foundation::{NSArray, NSNumber, NSString, NSValue, ns_string};
+use objc2_foundation::{
+    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSRange,
+    NSString, NSValue, ns_string,
+};
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
-    CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction, CATransform3D,
-    NSValueCATransform3DAdditions, kCAAlignmentLeft, kCAFillModeBackwards,
-    kCAGravityResizeAspectFill, kCALineCapRound, kCAMediaTimingFunctionEaseInEaseOut,
-    kCAMediaTimingFunctionEaseOut,
+    CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction, CATransform3D, CATransition,
+    NSValueCATransform3DAdditions, kCAAlignmentCenter, kCAAlignmentLeft, kCACornerCurveContinuous,
+    kCAFillModeBackwards, kCAGravityResizeAspectFill, kCALineCapRound, kCALineJoinRound,
+    kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut,
+    kCAMediaTimingFunctionLinear, kCATransitionFromBottom, kCATransitionFromTop, kCATransitionPush,
 };
 
 use peal_proto::Decision;
 
-use crate::banner::{Banner, Glyph, Image, Sound};
+use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
 use crate::claude::Kind;
-use crate::config::{self, Change, Config, NoNotch, OpenOn, Switch};
+use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Switch, Theme};
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
-use crate::store::{Left, NotchModel, PanelModel, Right, SessionRow};
+use crate::store::{Left, NotchModel, PanelModel, Right, SessionRow, SessionState, Status};
+use crate::theme::{self, Fill, Paint, Palette};
 
 /// The concave flare where the shape meets the menu bar.
 const EAR: CGFloat = 6.0;
+/// A continuous corner spans this many times its nominal radius...
+const CORNER_EXTENT: CGFloat = 1.25;
+/// ...with its control points this far along, from the corner.
+const CORNER_PULL: CGFloat = 0.25;
 /// Each wing. Much wider and the wings start covering app menus.
 const WING: CGFloat = 74.0;
+/// Both wings lay out from their outer edge, this far in, so the two sides
+/// mirror each other whatever they hold. At 10 pt, "2 working" no longer
+/// fits beside the camera.
+const INSET: CGFloat = 8.0;
 const ICON: CGFloat = 20.0;
 const DOT: CGFloat = 7.0;
+const CHECK: CGFloat = 9.0;
+/// Between a status mark and its count.
+const MARK_GAP: CGFloat = 4.0;
+/// Between the waiting count and the working one beside it.
+const PAIR_GAP: CGFloat = 8.0;
+/// Between the art and the meter, when they share the left wing.
+const ART_GAP: CGFloat = 6.0;
 /// 11 pt keeps "2 waiting" inside the wing; 12 pt needs about 85 pt.
 const LABEL_SIZE: CGFloat = 11.0;
 const BAR_WIDTH: CGFloat = 3.0;
 const BAR_GAP: CGFloat = 2.5;
 const BAR_HEIGHT: CGFloat = 13.0;
+/// How far wing content slides out from under the camera as it appears.
+const SLIDE: f64 = 8.0;
 const PANEL_WIDTH: CGFloat = 580.0;
+const PANEL_RADIUS: CGFloat = 26.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
 const ARRIVAL_DEPTH: CGFloat = 52.0;
-pub const ARRIVAL_TIME: Duration = Duration::from_secs(4);
+const ARRIVAL_RADIUS: CGFloat = 22.0;
+/// The countdown along an arrival's bottom edge.
+const COUNTDOWN_HEIGHT: CGFloat = 2.0;
+/// Rows of a panel that has just opened land this far apart.
+const ROW_STAGGER: f64 = 0.03;
 /// Long enough to cross the gap between the wing and the opening panel.
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
-const CANVAS_HEIGHT: CGFloat = 680.0;
+const CANVAS_HEIGHT: CGFloat = 720.0;
 /// The most lines a row's command or question wraps to, room permitting.
 const DETAIL_LINES: isize = 6;
 /// Laid out at most; anything longer is cut, and can't be allowed.
@@ -87,16 +115,17 @@ const CONTENT_DELAY: f64 = 0.06;
 const CONTENT_IN: f64 = 0.26;
 const CONTENT_OUT: f64 = 0.14;
 
-const CLAY: u32 = 0xE08A66;
-const CLAY_TEXT: u32 = 0xF0A07E;
-const PRIMARY: u32 = 0xF5F5F7;
-const SECONDARY: u32 = 0xAEAEB2;
-const GREY_DOT: u32 = 0x8E8E93;
-const ROW: u32 = 0x1C1C1E;
-const ROW_INNER: u32 = 0x2C2C2E;
-const SELECTED_TAB: u32 = 0x3A3A3C;
 const ART_PLACEHOLDER: u32 = 0x23272F;
-const GREEN: u32 = 0x30D158;
+const QUESTION: u32 = 0xF2C14E;
+
+/// How long an arrival stays down. A finished session is news, not a
+/// question, so it goes quickly; anything that may need you stays longer.
+pub fn arrival_time(origin: Origin) -> Duration {
+    match origin {
+        Origin::Claude(Kind::Finished) => Duration::from_secs(2),
+        _ => Duration::from_secs(4),
+    }
+}
 
 const KEY_RETURN: u16 = 36;
 const KEY_ENTER: u16 = 76;
@@ -138,19 +167,19 @@ pub enum Action {
     Settings,
     Toggle(usize, bool),
     OpenOn(usize),
+    Theme(usize),
+    Accent(usize),
     NoNotch(usize),
     Sound(usize, usize),
     Preview(usize),
     Reveal,
+    Quit,
 }
 
 /// What the owner should do after an event, because it reaches outside the
 /// notch.
 pub enum Effect {
-    Activate {
-        bundle_id: String,
-        folder: Option<String>,
-    },
+    Activate(Activate),
     Spotify(&'static str),
     Answer {
         session: String,
@@ -159,6 +188,7 @@ pub enum Effect {
     },
     Configure(Change),
     RevealConfig,
+    Quit,
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -170,6 +200,7 @@ const SOUND_KINDS: [Kind; 4] = [
 ];
 const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
 const NO_NOTCH: [NoNotch; 2] = [NoNotch::Pill, NoNotch::Banners];
+const ACCENTS: [Accent; 2] = [Accent::Theme, Accent::System];
 
 fn sound_choices() -> impl Iterator<Item = &'static str> {
     std::iter::once(config::NO_SOUND).chain(config::SOUNDS.iter().copied())
@@ -298,6 +329,32 @@ define_class!(
 );
 
 define_class!(
+    /// A session row: a click anywhere outside its buttons opens the session.
+    /// Its identifier is the session's ID.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealRowView"]
+    struct PealRowView;
+
+    unsafe impl NSObjectProtocol for PealRowView {}
+
+    impl PealRowView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
+            if let Some(id) = id {
+                crate::notch_event(Event::Action(Action::OpenSession(id.to_string())));
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
+
+define_class!(
     /// The target of every button in the panel.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -382,6 +439,14 @@ define_class!(
         fn pick_open_on(&self, sender: &NSSegmentedControl) {
             crate::notch_event(Event::Action(Action::OpenOn(sender.selectedSegment().max(0) as usize)));
         }
+        #[unsafe(method(pickTheme:))]
+        fn pick_theme(&self, sender: &NSPopUpButton) {
+            crate::notch_event(Event::Action(Action::Theme(sender.indexOfSelectedItem().max(0) as usize)));
+        }
+        #[unsafe(method(pickAccent:))]
+        fn pick_accent(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::Accent(sender.selectedSegment().max(0) as usize)));
+        }
         #[unsafe(method(pickNoNotch:))]
         fn pick_no_notch(&self, sender: &NSSegmentedControl) {
             crate::notch_event(Event::Action(Action::NoNotch(sender.selectedSegment().max(0) as usize)));
@@ -398,6 +463,11 @@ define_class!(
         #[unsafe(method(revealConfig:))]
         fn reveal_config(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::Reveal));
+        }
+
+        #[unsafe(method(quit:))]
+        fn quit(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Quit));
         }
     }
 );
@@ -421,7 +491,39 @@ struct Body {
 #[derive(Clone, Copy)]
 enum Weight {
     Regular,
+    Semibold,
     Bold,
+}
+
+/// The right wing's status: a mark and a count per state, and the word
+/// when one state is live and it fits.
+struct StatusLayers {
+    dot: Retained<CALayer>,
+    /// Pulses out from the waiting dot.
+    halo: Retained<CALayer>,
+    /// The working mark: a faint track with an arc that turns.
+    ring: Retained<CALayer>,
+    arc: Retained<CAShapeLayer>,
+    check: Retained<CAShapeLayer>,
+    count: Retained<CATextLayer>,
+    /// The working count, beside a waiting one.
+    second: Retained<CATextLayer>,
+    word: Retained<CATextLayer>,
+}
+
+impl StatusLayers {
+    /// Everything but the arc, which turns inside the ring.
+    fn all(&self) -> [&CALayer; 7] {
+        [
+            &self.dot,
+            &self.halo,
+            &self.ring,
+            &self.check,
+            &self.count,
+            &self.second,
+            &self.word,
+        ]
+    }
 }
 
 pub struct Notch {
@@ -433,12 +535,20 @@ pub struct Notch {
     clip: Retained<NSView>,
     clip_mask: Retained<CAShapeLayer>,
     content: Option<(Retained<NSView>, Mode)>,
+    /// Liquid Glass behind an open panel, in the Glass theme.
+    backdrop: Option<Retained<NSView>>,
     actions: Retained<Actions>,
     shape: Retained<CAShapeLayer>,
     icon: Retained<CALayer>,
-    label: Retained<CATextLayer>,
-    dot: Retained<CALayer>,
+    status: StatusLayers,
     bars: Vec<Retained<CALayer>>,
+    /// The wings' outer edges and shared centre line, in canvas coordinates.
+    left_edge: CGFloat,
+    right_edge: CGFloat,
+    mid_y: CGFloat,
+    /// What the right wing showed last, so a count that changes can roll.
+    right: Option<Right>,
+    palette: Palette,
     claude_glyph: Option<Retained<NSImage>>,
     default_glyph: Option<Retained<NSImage>>,
     top_center: CGPoint,
@@ -452,6 +562,10 @@ pub struct Notch {
     inside: bool,
     hover: u64,
     arrival: u64,
+    /// When the arrival folds, and since when hovering has held it down.
+    arrival_due: Instant,
+    arrival_held: Option<Instant>,
+    countdown: Option<Retained<CALayer>>,
     /// Bumped on every transition, so a collapse that finishes after the
     /// notch has grown again doesn't shrink or hide it.
     generation: Rc<Cell<u64>>,
@@ -554,58 +668,25 @@ impl Notch {
         unsafe { clip.layer()?.setMask(Some(&clip_mask)) };
 
         let mid_y = CANVAS_HEIGHT - height / 2.0;
-        let left_x = CANVAS_WIDTH / 2.0 - notch_width / 2.0 - WING;
-        let right_x = CANVAS_WIDTH / 2.0 + notch_width / 2.0;
+        let left_edge = CANVAS_WIDTH / 2.0 - notch_width / 2.0 - WING;
+        let right_edge = CANVAS_WIDTH / 2.0 + notch_width / 2.0 + WING;
 
         let icon = CALayer::new();
-        icon.setFrame(rect(
-            left_x + (WING - ICON) / 2.0,
-            mid_y - ICON / 2.0,
-            ICON,
-            ICON,
-        ));
+        icon.setFrame(rect(left_edge + INSET, mid_y - ICON / 2.0, ICON, ICON));
         icon.setCornerRadius(5.0);
         icon.setMasksToBounds(true);
         icon.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
         icon.setContentsScale(scale);
-        icon.setBorderColor(Some(&rgb(CLAY)));
         root.addSublayer(&icon);
 
-        let dot = CALayer::new();
-        dot.setFrame(rect(right_x + 6.0, mid_y - DOT / 2.0, DOT, DOT));
-        dot.setCornerRadius(DOT / 2.0);
-        root.addSublayer(&dot);
+        let status = status_layers(&root, scale);
 
-        let label = CATextLayer::new();
-        let label_height = 14.0;
-        label.setFrame(rect(
-            right_x + 6.0 + DOT + 5.0,
-            mid_y - label_height / 2.0,
-            WING - 6.0 - DOT - 5.0 - 2.0,
-            label_height,
-        ));
-        let font = NSFont::systemFontOfSize_weight(LABEL_SIZE, unsafe { NSFontWeightSemibold });
-        // NSFont is toll-free bridged to CTFont, which CATextLayer takes.
-        unsafe { label.setFont(Some(&*(Retained::as_ptr(&font) as *const CFType))) };
-        label.setFontSize(LABEL_SIZE);
-        label.setContentsScale(scale);
-        label.setAlignmentMode(unsafe { kCAAlignmentLeft });
-        root.addSublayer(&label);
-
-        let bars_width = 4.0 * BAR_WIDTH + 3.0 * BAR_GAP;
         let bars = (0..4)
-            .map(|i| {
+            .map(|_| {
                 let bar = CALayer::new();
                 // Grow from the bottom edge.
                 bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
-                bar.setFrame(rect(
-                    right_x + (WING - bars_width) / 2.0 + i as CGFloat * (BAR_WIDTH + BAR_GAP),
-                    mid_y - BAR_HEIGHT / 2.0,
-                    BAR_WIDTH,
-                    BAR_HEIGHT,
-                ));
                 bar.setCornerRadius(BAR_WIDTH / 2.0);
-                bar.setBackgroundColor(Some(&rgb(PRIMARY)));
                 root.addSublayer(&bar);
                 bar
             })
@@ -625,12 +706,17 @@ impl Notch {
             clip,
             clip_mask,
             content: None,
+            backdrop: None,
             actions,
             shape,
             icon,
-            label,
-            dot,
+            status,
             bars,
+            left_edge,
+            right_edge,
+            mid_y,
+            right: None,
+            palette: theme::palette(Default::default(), has_glass()),
             claude_glyph: glyph("claude.png"),
             default_glyph: glyph("default.png"),
             top_center,
@@ -644,6 +730,9 @@ impl Notch {
             inside: false,
             hover: 0,
             arrival: 0,
+            arrival_due: Instant::now(),
+            arrival_held: None,
+            countdown: None,
             generation: Rc::default(),
             elapsed: None,
             tick: 0,
@@ -674,6 +763,7 @@ impl Notch {
             return;
         }
         self.config = config.clone();
+        self.restyle();
         if self.mode == Mode::Settings {
             self.show_settings();
         }
@@ -703,6 +793,8 @@ impl Notch {
             Event::Moved => {
                 if self.config.notch.open_on == OpenOn::Hover && self.can_open() {
                     self.open(None);
+                } else if self.mode == Mode::Arrival {
+                    self.hold_arrival();
                 }
             }
             Event::Exited => {
@@ -710,6 +802,7 @@ impl Notch {
                 self.hover = token();
                 let hover = self.hover;
                 self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
+                self.release_arrival();
             }
             Event::Clicked => {
                 if self.config.notch.open_on != OpenOn::Shortcut && self.can_open() {
@@ -742,7 +835,10 @@ impl Notch {
                 }
             }
             Event::ArrivalDone(arrival) => {
-                if arrival == self.arrival && self.mode == Mode::Arrival {
+                if arrival == self.arrival
+                    && self.mode == Mode::Arrival
+                    && self.arrival_held.is_none()
+                {
                     self.mode = Mode::Closed;
                     self.show_closed();
                 }
@@ -762,13 +858,22 @@ impl Notch {
         }
         self.arrival = token();
         self.mode = Mode::Arrival;
+        let hold = arrival_time(banner.origin);
+        self.arrival_due = Instant::now() + hold;
+        self.arrival_held = None;
         let picture = picture(banner, &self.claude_glyph, &self.default_glyph);
         let body = Body {
             width: ARRIVAL_WIDTH,
             height: self.height + ARRIVAL_DEPTH,
-            radius: 22.0,
+            radius: ARRIVAL_RADIUS,
         };
-        let content = self.arrival_view(body, &banner.title, &banner.line(), picture.as_deref());
+        let content = self.arrival_view(
+            body,
+            &banner.title,
+            &banner.line(),
+            picture.as_deref(),
+            hold,
+        );
         // A second arrival over the first is a new screen, not a redraw.
         if self
             .content
@@ -781,7 +886,44 @@ impl Notch {
         self.show_wings(false);
         self.transition(body);
         let arrival = self.arrival;
-        self.after(ARRIVAL_TIME, Event::ArrivalDone(arrival));
+        self.after(hold, Event::ArrivalDone(arrival));
+    }
+
+    /// The cursor moved over an arrival: it stays down, and its countdown
+    /// stops, until the cursor leaves.
+    fn hold_arrival(&mut self) {
+        if self.arrival_held.is_some() || !self.inside {
+            return;
+        }
+        self.arrival_held = Some(Instant::now());
+        if let Some(bar) = &self.countdown {
+            let now = bar.convertTime_fromLayer(CACurrentMediaTime(), None);
+            bar.setSpeed(0.0);
+            bar.setTimeOffset(now);
+        }
+    }
+
+    /// Picks the countdown up where it stopped.
+    fn release_arrival(&mut self) {
+        let Some(held) = self.arrival_held.take() else {
+            return;
+        };
+        if self.mode != Mode::Arrival {
+            return;
+        }
+        let left = self.arrival_due.saturating_duration_since(held);
+        self.arrival_due = Instant::now() + left;
+        if let Some(bar) = &self.countdown {
+            let paused = bar.timeOffset();
+            bar.setSpeed(1.0);
+            bar.setTimeOffset(0.0);
+            bar.setBeginTime(0.0);
+            let since = bar.convertTime_fromLayer(CACurrentMediaTime(), None) - paused;
+            bar.setBeginTime(since);
+        }
+        self.arrival = token();
+        let arrival = self.arrival;
+        self.after(left, Event::ArrivalDone(arrival));
     }
 
     /// Called once a transition's animation has finished.
@@ -917,10 +1059,11 @@ impl Notch {
                     .find(|s| s.id == id)?
                     .clone();
                 self.close();
-                return Some(Effect::Activate {
+                return Some(Effect::Activate(Activate {
                     bundle_id: row.host?,
                     folder: Some(row.folder),
-                });
+                    session: row.in_extension.then_some(row.id),
+                }));
             }
             Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
             Action::Deny(id, request) => return self.answer(&id, request, Decision::Deny),
@@ -929,10 +1072,11 @@ impl Notch {
             Action::Previous => return Some(Effect::Spotify("previous track")),
             Action::OpenSpotify => {
                 self.close();
-                return Some(Effect::Activate {
+                return Some(Effect::Activate(Activate {
                     bundle_id: crate::spotify::BUNDLE_ID.into(),
                     folder: None,
-                });
+                    session: None,
+                }));
             }
             Action::Settings => {
                 self.show_settings();
@@ -943,6 +1087,8 @@ impl Notch {
             }
             Action::OpenOn(index) => return self.change(Change::OpenOn(*OPEN_ON.get(index)?)),
             Action::NoNotch(index) => return self.change(Change::NoNotch(*NO_NOTCH.get(index)?)),
+            Action::Theme(index) => return self.change(Change::Theme(*Theme::ALL.get(index)?)),
+            Action::Accent(index) => return self.change(Change::Accent(*ACCENTS.get(index)?)),
             Action::Sound(kind, item) => {
                 let kind = *SOUND_KINDS.get(kind)?;
                 let name = sound_choices().nth(item)?;
@@ -952,6 +1098,7 @@ impl Notch {
             }
             Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
             Action::Reveal => return Some(Effect::RevealConfig),
+            Action::Quit => return Some(Effect::Quit),
         }
         None
     }
@@ -995,7 +1142,26 @@ impl Notch {
     /// rebuild the controls.
     fn change(&mut self, change: Change) -> Option<Effect> {
         self.config.apply(change.clone());
+        if self.restyle() && self.mode == Mode::Settings {
+            self.show_settings();
+        }
         Some(Effect::Configure(change))
+    }
+
+    /// Picks up a new theme or accent. True if anything looks different.
+    fn restyle(&mut self) -> bool {
+        let palette = theme::palette(self.config.look, has_glass());
+        if palette == self.palette {
+            return false;
+        }
+        self.palette = palette;
+        self.right = None;
+        match self.mode {
+            Mode::Closed => self.show_closed(),
+            Mode::Open(tab) => self.show_open(tab, true),
+            Mode::Arrival | Mode::Settings => {}
+        }
+        true
     }
 
     fn show_closed(&mut self) {
@@ -1016,20 +1182,36 @@ impl Notch {
                     height: self.height,
                     radius: 10.0,
                 };
-                self.show_left(&left);
-                self.show_right(right);
-                if self.body != wings {
+                let appearing = self.body != wings;
+                // Content that appears is laid out where it lands; content
+                // already showing moves and crossfades to its new place.
+                if appearing {
+                    self.right = None;
+                    without_actions(|| self.show_wing_content(&left, right));
+                } else {
+                    self.show_wing_content(&left, right);
+                }
+                if appearing {
                     // Coming down from a panel or an arrival, the shape needs
                     // longer to reach the wings than growing out of the notch.
                     let delay = if self.body.height > self.height {
                         0.2
                     } else {
-                        0.06
+                        CONTENT_DELAY
                     };
-                    for layer in [&self.icon, &self.dot].into_iter().chain(&self.bars) {
-                        appear(layer, delay);
+                    let center = CANVAS_WIDTH / 2.0;
+                    let layers = std::iter::once(&*self.icon)
+                        .chain(self.status.all())
+                        .chain(self.bars.iter().map(|bar| &**bar));
+                    for layer in layers {
+                        // Out from under the camera, toward the wing's edge.
+                        let toward = if layer.frame().origin.x < center {
+                            SLIDE
+                        } else {
+                            -SLIDE
+                        };
+                        appear(layer, delay, toward);
                     }
-                    appear(&self.label, delay);
                 }
                 self.transition(wings);
             }
@@ -1052,14 +1234,15 @@ impl Notch {
                 .collect(),
             _ => Vec::new(),
         };
-        let (content, height) = self.panel_view(&view, &arrived);
+        let opening = !matches!(self.content, Some((_, Mode::Open(_))));
+        let (content, height) = self.panel_view(&view, &arrived, opening);
         self.set_content(Some((content, Mode::Open(tab))));
         self.shown = Some(view);
         self.show_wings(false);
         self.transition(Body {
             width: PANEL_WIDTH,
             height,
-            radius: 32.0,
+            radius: PANEL_RADIUS,
         });
     }
 
@@ -1072,7 +1255,7 @@ impl Notch {
         self.transition(Body {
             width: PANEL_WIDTH,
             height,
-            radius: 32.0,
+            radius: PANEL_RADIUS,
         });
     }
 
@@ -1092,6 +1275,11 @@ impl Notch {
                 fade_away(old);
             }
         }
+        let open = matches!(
+            content.as_ref().map(|(_, mode)| *mode),
+            Some(Mode::Open(_) | Mode::Settings)
+        );
+        self.show_backdrop(open && self.palette.glass);
         let Some((new, mode)) = content else {
             return;
         };
@@ -1104,6 +1292,48 @@ impl Notch {
             fade_in(&new, scale);
         }
         self.content = Some((new, mode));
+    }
+
+    /// In the Glass theme the open panel is glass below the camera line. The
+    /// black shape is cut back to that line so the glass sees the desktop,
+    /// not the black; the camera's own row stays black.
+    fn show_backdrop(&mut self, on: bool) {
+        if on {
+            let backdrop = self.backdrop.get_or_insert_with(|| {
+                let frame = rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT - self.height);
+                let glass =
+                    NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(self.mtm), frame);
+                glass.setWantsLayer(true);
+                Retained::into_super(glass)
+            });
+            if unsafe { backdrop.superview() }.is_none() {
+                self.clip.addSubview_positioned_relativeTo(
+                    backdrop,
+                    NSWindowOrderingMode::Below,
+                    None,
+                );
+                if let Some(layer) = backdrop.layer() {
+                    layer.addAnimation_forKey(
+                        &fade(0.0, 1.0, CONTENT_DELAY, CONTENT_IN),
+                        Some(ns_string!("fade")),
+                    );
+                }
+            }
+            let band = CALayer::new();
+            band.setFrame(rect(
+                0.0,
+                CANVAS_HEIGHT - self.height,
+                CANVAS_WIDTH,
+                self.height,
+            ));
+            band.setBackgroundColor(Some(&rgb(0x000000)));
+            unsafe { self.shape.setMask(Some(&band)) };
+        } else {
+            unsafe { self.shape.setMask(None) };
+            if let Some(backdrop) = &self.backdrop {
+                backdrop.removeFromSuperview();
+            }
+        }
     }
 
     /// Grows the window to fit both shapes first, springs the path, then
@@ -1151,8 +1381,17 @@ impl Notch {
         let grow = to.width * to.height >= from.width * from.height;
         for layer in [&self.shape, &self.clip_mask] {
             if !reduce_motion {
+                // An explicit animation with no start value starts from the
+                // model value, which is set to the end just below: it would
+                // spring from the end to the end and the shape would jump.
+                // Start from what's on screen, so an interrupted spring also
+                // carries on from where it is.
+                let current = on_screen_path(layer);
                 let spring = spring(ns_string!("path"), grow);
-                unsafe { spring.setToValue(Some(cf_as_object(&path))) };
+                unsafe {
+                    spring.setFromValue(current.as_deref().map(cf_as_object));
+                    spring.setToValue(Some(cf_as_object(&path)));
+                }
                 layer.addAnimation_forKey(&spring, Some(ns_string!("path")));
             }
             layer.setPath(Some(&path));
@@ -1184,7 +1423,13 @@ impl Notch {
     fn path(&self, body: Body) -> CFRetained<CGMutablePath> {
         let top = CANVAS_HEIGHT;
         let bottom = top - body.height;
-        let r = body.radius.min(body.height / 2.0);
+        // Continuous corners, like the hardware notch's own: each curve
+        // starts further from the corner than a circle would and eases into
+        // it, so there's no visible seam where the straight edge ends.
+        let e = (body.radius * CORNER_EXTENT)
+            .min(body.height / 2.0)
+            .min(body.width / 2.0);
+        let c = e * CORNER_PULL;
         let x0 = (CANVAS_WIDTH - body.width) / 2.0;
         let x1 = x0 + body.width;
         let path = CGMutablePath::new();
@@ -1193,10 +1438,28 @@ impl Notch {
         unsafe {
             CGMutablePath::move_to_point(p, none, x0 - EAR, top);
             CGMutablePath::add_quad_curve_to_point(p, none, x0, top, x0, top - EAR);
-            CGMutablePath::add_line_to_point(p, none, x0, bottom + r);
-            CGMutablePath::add_quad_curve_to_point(p, none, x0, bottom, x0 + r, bottom);
-            CGMutablePath::add_line_to_point(p, none, x1 - r, bottom);
-            CGMutablePath::add_quad_curve_to_point(p, none, x1, bottom, x1, bottom + r);
+            CGMutablePath::add_line_to_point(p, none, x0, bottom + e);
+            CGMutablePath::add_curve_to_point(
+                p,
+                none,
+                x0,
+                bottom + c,
+                x0 + c,
+                bottom,
+                x0 + e,
+                bottom,
+            );
+            CGMutablePath::add_line_to_point(p, none, x1 - e, bottom);
+            CGMutablePath::add_curve_to_point(
+                p,
+                none,
+                x1 - c,
+                bottom,
+                x1,
+                bottom + c,
+                x1,
+                bottom + e,
+            );
             CGMutablePath::add_line_to_point(p, none, x1, top - EAR);
             CGMutablePath::add_quad_curve_to_point(p, none, x1, top, x1 + EAR, top);
         }
@@ -1223,20 +1486,55 @@ impl Notch {
         let opacity = if visible { 1.0 } else { 0.0 };
         // Out of the way quickly, before the growing shape reaches them.
         CATransaction::begin();
-        CATransaction::setAnimationDuration(0.1);
+        CATransaction::setAnimationDuration(CONTENT_OUT);
         self.icon.setOpacity(opacity);
-        self.label.setOpacity(opacity);
-        self.dot.setOpacity(opacity);
+        for layer in self.status.all() {
+            layer.setOpacity(opacity);
+        }
         if !visible {
             self.stop_meter();
+            self.stop_marks();
         }
         CATransaction::commit();
     }
 
+    fn show_wing_content(&mut self, left: &Left, right: Right) {
+        self.show_left(left);
+        let meter = match (left, right) {
+            (Left::ArtAndMeter { playing, .. }, _) => Some((Side::Left, *playing)),
+            (_, Right::Meter) => Some((Side::Right, true)),
+            (_, Right::Paused) => Some((Side::Right, false)),
+            _ => None,
+        };
+        match meter {
+            Some((side, playing)) => {
+                self.place_meter(side);
+                if playing {
+                    self.start_meter();
+                } else {
+                    self.show_paused_meter();
+                }
+            }
+            None => self.stop_meter(),
+        }
+        let before = match self.right {
+            Some(Right::Claude(status)) => Some(status),
+            _ => None,
+        };
+        match right {
+            Right::Claude(status) => self.show_status(status, before),
+            Right::Meter | Right::Paused => self.hide_status(),
+        }
+        self.right = Some(right);
+    }
+
     fn show_left(&self, left: &Left) {
         let contents = match left {
-            Left::Art(Some(path)) => image(path),
-            Left::Art(None) => None,
+            Left::Art(Some(path))
+            | Left::ArtAndMeter {
+                art: Some(path), ..
+            } => image(path),
+            Left::Art(None) | Left::ArtAndMeter { art: None, .. } => None,
             Left::Claude { .. } => self.claude_glyph.clone(),
         };
         unsafe {
@@ -1244,37 +1542,207 @@ impl Notch {
                 .setContents(contents.as_deref().map(|i| i.as_ref()))
         };
         self.icon.setBackgroundColor(Some(&rgb(ART_PLACEHOLDER)));
-        let ring = matches!(left, Left::Claude { needs_you: true });
-        self.icon.setBorderWidth(if ring { 1.5 } else { 0.0 });
+        // A clay ring while it needs you; otherwise a hairline, so dark art
+        // doesn't vanish into the black.
+        if matches!(left, Left::Claude { needs_you: true }) {
+            self.icon.setBorderWidth(1.5);
+            self.icon.setBorderColor(Some(&rgb(self.palette.waiting)));
+        } else {
+            self.icon.setBorderWidth(0.5);
+            self.icon.setBorderColor(Some(&cg(HAIRLINE)));
+        }
         self.icon.setOpacity(1.0);
     }
 
-    fn show_right(&self, right: Right) {
-        let (text, dot, color) = match right {
-            Right::Meter => {
-                self.label.setOpacity(0.0);
-                self.dot.setOpacity(0.0);
-                self.start_meter();
-                return;
+    /// Laid out from the right wing's outer edge inward: the word, its
+    /// count, then its mark. With some waiting and some working, the two
+    /// counts sit side by side, waiting first, and the words go.
+    fn show_status(&self, status: Status, before: Option<Status>) {
+        let s = &self.status;
+        let p = self.palette;
+        let reduce_motion = reduce_motion();
+        let font = self.wing_font();
+        let mut shown: Vec<&CALayer> = Vec::new();
+        let mut x = self.right_edge - INSET;
+        let pair = status.waiting > 0 && status.working > 0;
+        if pair {
+            x = self.place_text(
+                &s.second,
+                &status.working.to_string(),
+                &font,
+                p.working_text,
+                x,
+            );
+            shown.push(&s.second);
+            x = self.place_mark(&s.ring, DOT, x - MARK_GAP);
+            shown.push(&s.ring);
+            x -= PAIR_GAP;
+            x = self.place_text(
+                &s.count,
+                &status.waiting.to_string(),
+                &font,
+                p.waiting_text,
+                x,
+            );
+            shown.push(&s.count);
+            self.place_mark(&s.dot, DOT, x - MARK_GAP);
+            self.place_mark(&s.halo, DOT, x - MARK_GAP);
+            shown.push(&s.dot);
+        } else {
+            let (n, word, color, mark, size): (usize, &str, u32, &CALayer, CGFloat) =
+                if status.waiting > 0 {
+                    (status.waiting, " waiting", p.waiting_text, &s.dot, DOT)
+                } else if status.working > 0 {
+                    (status.working, " working", p.working_text, &s.ring, DOT)
+                } else {
+                    (status.done, " done", p.done, &s.check, CHECK)
+                };
+            let count = n.to_string();
+            let whole = text_width(&count, &font) + text_width(word, &font) + MARK_GAP + size;
+            // The words go when they'd run under the camera: "12 working".
+            if whole <= WING - INSET {
+                x = self.place_text(&s.word, word, &font, color, x);
+                shown.push(&s.word);
             }
-            Right::Paused => {
-                self.label.setOpacity(0.0);
-                self.dot.setOpacity(0.0);
-                self.show_paused_meter();
-                return;
+            x = self.place_text(&s.count, &count, &font, color, x);
+            shown.push(&s.count);
+            self.place_mark(mark, size, x - MARK_GAP);
+            if status.waiting > 0 {
+                self.place_mark(&s.halo, DOT, x - MARK_GAP);
             }
-            Right::Working(n) => (format!("{n} working"), GREEN, 0xC7C7CC),
-            Right::Waiting(n) => (format!("{n} waiting"), CLAY, CLAY_TEXT),
+            shown.push(mark);
+        }
+
+        for layer in s.all() {
+            let on = shown.iter().any(|l| std::ptr::eq(*l, layer));
+            if layer.opacity() != if on { 1.0 } else { 0.0 } && !std::ptr::eq(layer, &*s.halo) {
+                layer.setOpacity(if on { 1.0 } else { 0.0 });
+            }
+        }
+
+        let waiting = status.waiting > 0;
+        let working = status.working > 0;
+        let done = !waiting && !working && status.done > 0;
+        s.dot.setBackgroundColor(Some(&rgb(p.waiting)));
+        s.halo.setBackgroundColor(Some(&rgb(p.waiting)));
+        s.ring.setBorderColor(Some(&cg(Fill {
+            rgb: p.working,
+            alpha: 0.28,
+        })));
+        s.arc.setStrokeColor(Some(&rgb(p.working)));
+        s.check.setStrokeColor(Some(&rgb(p.done)));
+        if reduce_motion {
+            s.arc.setStrokeEnd(1.0);
+            self.stop_marks();
+            return;
+        }
+        s.arc.setStrokeEnd(0.25);
+        if waiting {
+            pulse(&s.halo);
+        } else {
+            s.halo.removeAllAnimations();
+        }
+        if working {
+            spin(&s.ring);
+        } else {
+            s.ring.removeAllAnimations();
+        }
+        let was_done = before.is_some_and(|b| b.waiting + b.working == 0 && b.done > 0);
+        if done && !was_done {
+            draw_on(&s.check);
+        }
+        // A count that changes in place rolls, the old number out and the
+        // new one in, like an odometer.
+        if let Some(before) = before {
+            let first = |st: Status| {
+                if st.waiting > 0 {
+                    st.waiting
+                } else if st.working > 0 {
+                    st.working
+                } else {
+                    st.done
+                }
+            };
+            let same_kind = (before.waiting > 0) == waiting
+                && (before.working > 0) == working
+                && (before.done > 0 && !waiting && !working) == done;
+            if same_kind {
+                roll(&s.count, first(before), first(status));
+                if pair {
+                    roll(&s.second, before.working, status.working);
+                }
+            }
+        }
+    }
+
+    fn hide_status(&self) {
+        for layer in self.status.all() {
+            layer.setOpacity(0.0);
+        }
+        self.stop_marks();
+    }
+
+    fn stop_marks(&self) {
+        self.status.halo.removeAllAnimations();
+        self.status.ring.removeAllAnimations();
+    }
+
+    /// Sets the text and puts its right end at `right`; returns its left end.
+    fn place_text(
+        &self,
+        layer: &CATextLayer,
+        text: &str,
+        font: &NSFont,
+        color: u32,
+        right: CGFloat,
+    ) -> CGFloat {
+        let width = text_width(text, font);
+        set_font(layer, font);
+        unsafe { layer.setString(Some(NSString::from_str(text).as_ref())) };
+        layer.setForegroundColor(Some(&rgb(color)));
+        let height = 14.0;
+        layer.setFrame(rect(
+            right - width,
+            self.mid_y - height / 2.0,
+            width,
+            height,
+        ));
+        right - width
+    }
+
+    /// Puts a square mark's right edge at `right`; returns its left edge.
+    fn place_mark(&self, layer: &CALayer, size: CGFloat, right: CGFloat) -> CGFloat {
+        layer.setFrame(rect(right - size, self.mid_y - size / 2.0, size, size));
+        right - size
+    }
+
+    /// Tabular figures, so a count changing from 1 to 2 nudges nothing.
+    fn wing_font(&self) -> Retained<NSFont> {
+        let weight = unsafe { NSFontWeightSemibold };
+        if self.palette.mono {
+            NSFont::monospacedSystemFontOfSize_weight(LABEL_SIZE, weight)
+        } else {
+            NSFont::monospacedDigitSystemFontOfSize_weight(LABEL_SIZE, weight)
+        }
+    }
+
+    /// Beside the art on the left while Claude has the right wing; against
+    /// the right wing's outer edge otherwise.
+    fn place_meter(&self, side: Side) {
+        let width = 4.0 * BAR_WIDTH + 3.0 * BAR_GAP;
+        let x = match side {
+            Side::Left => self.left_edge + INSET + ICON + ART_GAP,
+            Side::Right => self.right_edge - INSET - width,
         };
-        self.stop_meter();
-        unsafe {
-            self.label
-                .setString(Some(NSString::from_str(&text).as_ref()))
-        };
-        self.label.setForegroundColor(Some(&rgb(color)));
-        self.dot.setBackgroundColor(Some(&rgb(dot)));
-        self.label.setOpacity(1.0);
-        self.dot.setOpacity(1.0);
+        // Bounds and position, not frame: a bar's scale may be animating.
+        for (i, bar) in self.bars.iter().enumerate() {
+            bar.setBounds(rect(0.0, 0.0, BAR_WIDTH, BAR_HEIGHT));
+            bar.setPosition(CGPoint::new(
+                x + i as CGFloat * (BAR_WIDTH + BAR_GAP) + BAR_WIDTH / 2.0,
+                self.mid_y - BAR_HEIGHT / 2.0,
+            ));
+            bar.setBackgroundColor(Some(&rgb(self.palette.primary)));
+        }
     }
 
     /// Decorative: reading Spotify's real audio needs a Core Audio tap and
@@ -1287,6 +1755,9 @@ impl Notch {
             CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseInEaseOut });
         for (bar, duration) in self.bars.iter().zip([0.42, 0.55, 0.38, 0.5]) {
             bar.setOpacity(1.0);
+            if unsafe { bar.animationForKey(ns_string!("pulse")) }.is_some() {
+                continue;
+            }
             let pulse =
                 CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale.y")));
             unsafe {
@@ -1320,12 +1791,14 @@ impl Notch {
     }
 
     fn arrival_view(
-        &self,
+        &mut self,
         body: Body,
         title: &str,
         line: &str,
         picture: Option<&NSImage>,
+        hold: Duration,
     ) -> Retained<NSView> {
+        let p = self.palette;
         let view = self.blank_canvas();
         let x0 = (CANVAS_WIDTH - body.width) / 2.0;
         let top = CANVAS_HEIGHT - self.height - 6.0;
@@ -1335,57 +1808,111 @@ impl Notch {
             title,
             13.0,
             Weight::Bold,
-            PRIMARY,
+            p.primary,
             rect(x, top - 19.0, w, 17.0),
         ));
         view.addSubview(&self.label(
             line,
             12.0,
             Weight::Regular,
-            SECONDARY,
+            p.secondary,
             rect(x, top - 37.0, w, 16.0),
         ));
+        view.addSubview(&self.countdown_line(body, hold));
+        view
+    }
+
+    /// The toast's timer: a straight line on the bottom edge, from corner to
+    /// corner. It sits inside the shape's mask, so the rounded corners cut
+    /// its ends off rather than bending it. It runs out from the right.
+    fn countdown_line(&mut self, body: Body, hold: Duration) -> Retained<NSView> {
+        let x0 = (CANVAS_WIDTH - body.width) / 2.0;
+        let bottom = CANVAS_HEIGHT - body.height;
+        let view = NSView::initWithFrame(
+            NSView::alloc(self.mtm),
+            rect(x0, bottom, body.width, COUNTDOWN_HEIGHT),
+        );
+        let bar = CALayer::new();
+        bar.setBackgroundColor(Some(&cg(Fill {
+            rgb: self.palette.primary,
+            alpha: 0.45,
+        })));
+        bar.setAnchorPoint(CGPoint::new(0.0, 0.5));
+        bar.setFrame(rect(0.0, 0.0, body.width, COUNTDOWN_HEIGHT));
+        let run_down =
+            CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale.x")));
+        unsafe {
+            run_down.setFromValue(Some(NSNumber::new_f64(1.0).as_ref()));
+            run_down.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+            run_down.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+                kCAMediaTimingFunctionLinear,
+            )));
+        }
+        run_down.setDuration(hold.as_secs_f64());
+        bar.setTransform(CATransform3D::new_scale(0.0, 1.0, 1.0));
+        bar.addAnimation_forKey(&run_down, Some(ns_string!("countdown")));
+        // AppKit owns a view's own layer, so the bar is a sublayer it leaves
+        // alone.
+        let root = CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        root.addSublayer(&bar);
+        self.countdown = Some(bar);
         view
     }
 
     /// `arrived` names the rows that are new while the panel is open; they
     /// slide in, since an arrival can't drop down over an open panel.
-    fn panel_view(&mut self, view: &PanelView, arrived: &[&str]) -> (Retained<NSView>, CGFloat) {
+    /// `opening` lands every row in turn, a beat apart.
+    fn panel_view(
+        &mut self,
+        view: &PanelView,
+        arrived: &[&str],
+        opening: bool,
+    ) -> (Retained<NSView>, CGFloat) {
+        let p = self.palette;
         let content = self.blank_canvas();
         let left = EAR + 16.0;
         let width = PANEL_WIDTH - 32.0;
         let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
 
-        let (claude_bg, music_bg) = match view.tab {
-            Tab::Claude => (Some(SELECTED_TAB), None),
-            Tab::Music => (None, Some(SELECTED_TAB)),
-        };
-        content.addSubview(&self.pill_button(
+        let waiting = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.state == SessionState::Waiting)
+            .count();
+        let playing = view.music.as_ref().is_some_and(|m| m.playing);
+        let claude = self.tab(
             "Claude Code",
             sel!(showClaude:),
-            claude_bg,
-            PRIMARY,
-            rect(left, y, 108.0, 28.0),
-        ));
-        content.addSubview(&self.pill_button(
+            view.tab == Tab::Claude,
+            (waiting > 0).then_some(waiting),
+            false,
+            CGPoint::new(left, y),
+        );
+        let next = left + claude.frame().size.width + 4.0;
+        content.addSubview(&claude);
+        content.addSubview(&self.tab(
             "Music",
             sel!(showMusic:),
-            music_bg,
-            PRIMARY,
-            rect(left + 112.0, y, 70.0, 28.0),
+            view.tab == Tab::Music,
+            None,
+            playing,
+            CGPoint::new(next, y),
         ));
         content.addSubview(&self.symbol_button(
             "gearshape",
             "Settings",
             sel!(showSettings:),
-            SECONDARY,
+            p.secondary,
             rect(left + width - 64.0, y, 30.0, 28.0),
         ));
         content.addSubview(&self.symbol_button(
             "chevron.up",
             "Close Peal",
             sel!(close:),
-            SECONDARY,
+            p.secondary,
             rect(left + width - 30.0, y, 30.0, 28.0),
         ));
         y -= 10.0;
@@ -1394,7 +1921,8 @@ impl Notch {
         self.too_long.clear();
         y = match view.tab {
             Tab::Claude => {
-                let (y, too_long) = self.claude_tab(&content, view, arrived, left, width, y);
+                let (y, too_long) =
+                    self.claude_tab(&content, view, arrived, opening, left, width, y);
                 self.too_long = too_long;
                 y
             }
@@ -1403,15 +1931,124 @@ impl Notch {
         (content, CANVAS_HEIGHT - y + 16.0)
     }
 
+    /// A tab that reports: the Claude tab carries a badge while something
+    /// waits, the Music tab a small meter while a track plays. A transparent
+    /// button on top takes the click.
+    fn tab(
+        &self,
+        title: &str,
+        action: Sel,
+        selected: bool,
+        badge: Option<usize>,
+        meter: bool,
+        at: CGPoint,
+    ) -> Retained<NSView> {
+        let p = self.palette;
+        let font = self.font(13.0, Weight::Semibold);
+        let text = text_width(title, &font);
+        let badge_text = badge.map(|n| n.to_string());
+        let badge_font = self.font(11.0, Weight::Bold);
+        let badge_width = badge_text
+            .as_deref()
+            .map(|t| (text_width(t, &badge_font) + 10.0).max(18.0));
+        let meter_width = 3.0 * 2.0 + 2.0 * 1.5;
+        let mut width = 12.0 + text + 12.0;
+        if let Some(w) = badge_width {
+            width += 6.0 + w;
+        }
+        if meter {
+            width += 6.0 + meter_width;
+        }
+        let height = 28.0;
+        let view = if selected {
+            self.box_view(
+                rect(at.x, at.y, width, height),
+                p.raised,
+                p.button_radius.unwrap_or(height / 2.0),
+            )
+        } else {
+            let view =
+                NSView::initWithFrame(NSView::alloc(self.mtm), rect(at.x, at.y, width, height));
+            view.setWantsLayer(true);
+            view
+        };
+        let color = if selected { p.primary } else { p.secondary };
+        view.addSubview(&self.label(
+            title,
+            13.0,
+            Weight::Semibold,
+            color,
+            // A label pads its text by a few points each side.
+            rect(9.0, (height - 17.0) / 2.0, text + 8.0, 17.0),
+        ));
+        let mut x = 12.0 + text + 6.0;
+        if let (Some(layer), Some(label), Some(w)) = (view.layer(), badge_text, badge_width) {
+            let pill = CALayer::new();
+            pill.setFrame(rect(x, (height - 18.0) / 2.0, w, 18.0));
+            pill.setCornerRadius(9.0);
+            pill.setBackgroundColor(Some(&rgb(p.waiting)));
+            let count = CATextLayer::new();
+            set_font(&count, &badge_font);
+            unsafe {
+                count.setString(Some(NSString::from_str(&label).as_ref()));
+                count.setAlignmentMode(kCAAlignmentCenter);
+            }
+            count.setForegroundColor(Some(&rgb(0x1A0F0A)));
+            count.setContentsScale(self.scale());
+            count.setFrame(rect(0.0, 2.0, w, 14.0));
+            pill.addSublayer(&count);
+            layer.addSublayer(&pill);
+            x += w + 6.0;
+        }
+        if meter && let Some(layer) = view.layer() {
+            for (i, (scale, duration)) in [(0.45, 0.42), (1.0, 0.55), (0.7, 0.38)]
+                .into_iter()
+                .enumerate()
+            {
+                let bar = CALayer::new();
+                bar.setAnchorPoint(CGPoint::new(0.5, 0.0));
+                bar.setBounds(rect(0.0, 0.0, 2.0, 9.0));
+                bar.setPosition(CGPoint::new(
+                    x + i as CGFloat * 3.5 + 1.0,
+                    (height - 9.0) / 2.0,
+                ));
+                bar.setCornerRadius(1.0);
+                bar.setBackgroundColor(Some(&rgb(color)));
+                bar.setTransform(CATransform3D::new_scale(1.0, scale, 1.0));
+                if !reduce_motion() {
+                    let pulse = CABasicAnimation::animationWithKeyPath(Some(ns_string!(
+                        "transform.scale.y"
+                    )));
+                    unsafe {
+                        pulse.setFromValue(Some(NSNumber::new_f64(0.35).as_ref()));
+                        pulse.setToValue(Some(NSNumber::new_f64(1.0).as_ref()));
+                    }
+                    pulse.setDuration(duration);
+                    pulse.setAutoreverses(true);
+                    pulse.setRepeatCount(f32::INFINITY);
+                    bar.addAnimation_forKey(&pulse, Some(ns_string!("pulse")));
+                }
+                layer.addSublayer(&bar);
+            }
+        }
+        let button = self.new_button(title, action, rect(0.0, 0.0, width, height));
+        button.setTransparent(true);
+        view.addSubview(&button);
+        view
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn claude_tab(
         &self,
         content: &NSView,
         view: &PanelView,
         arrived: &[&str],
+        opening: bool,
         left: CGFloat,
         width: CGFloat,
         mut y: CGFloat,
     ) -> (CGFloat, Vec<String>) {
+        let p = self.palette;
         let mut too_long = Vec::new();
         if view.rows.is_empty() {
             y -= 30.0;
@@ -1419,7 +2056,7 @@ impl Notch {
                 "No Claude Code sessions right now",
                 13.0,
                 Weight::Regular,
-                SECONDARY,
+                p.secondary,
                 rect(left + 4.0, y + 6.0, width, 18.0),
             ));
             return (y, too_long);
@@ -1462,7 +2099,9 @@ impl Notch {
             y -= height;
             let selected = view.selected == Some(index);
             let row_view = self.session_row(row, detail, selected, rect(left, y, width, height));
-            if arrived.contains(&row.id.as_str()) {
+            if opening {
+                rise(&row_view, CONTENT_DELAY + ROW_STAGGER * (index + 1) as f64);
+            } else if arrived.contains(&row.id.as_str()) {
                 slide_in(&row_view);
             }
             content.addSubview(&row_view);
@@ -1474,7 +2113,7 @@ impl Notch {
                 &format!("+{} more", view.more),
                 12.0,
                 Weight::Regular,
-                SECONDARY,
+                p.secondary,
                 rect(left + 4.0, y, width, 16.0),
             ));
         }
@@ -1484,7 +2123,8 @@ impl Notch {
     /// The command or question a row waits on, wrapped rather than cut to
     /// one line: Allow approves all of it, so all of it should show. Past
     /// `lines` the last line ends in an ellipsis, and the third value says
-    /// it was cut.
+    /// it was cut. A shell command's program is bold, so the eye lands on
+    /// what will run.
     fn detail_text(
         &self,
         detail: &str,
@@ -1496,9 +2136,7 @@ impl Notch {
         let shown: String = detail.chars().take(DETAIL_CHARS).collect();
         let mut cut = shown.len() < detail.len();
         let text = NSTextField::wrappingLabelWithString(&NSString::from_str(&shown), self.mtm);
-        let mono = NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
-        text.setFont(Some(&mono));
-        text.setTextColor(Some(&ns_color(0xE5E5EA)));
+        text.setAttributedStringValue(&self.command(&shown));
         text.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
         text.setPreferredMaxLayoutWidth(width);
         let most = 17.0 + (lines - 1) as CGFloat * DETAIL_LINE;
@@ -1514,6 +2152,32 @@ impl Notch {
         (text, height, cut)
     }
 
+    fn command(&self, detail: &str) -> Retained<NSAttributedString> {
+        let p = self.palette;
+        let regular =
+            NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightRegular });
+        let bold = NSFont::monospacedSystemFontOfSize_weight(12.0, unsafe { NSFontWeightBold });
+        let string = NSMutableAttributedString::initWithString(
+            NSMutableAttributedString::alloc(),
+            &NSString::from_str(detail),
+        );
+        let all = NSRange::new(0, detail.encode_utf16().count());
+        let program = program(detail);
+        unsafe {
+            string.addAttribute_value_range(NSFontAttributeName, &regular, all);
+            string.addAttribute_value_range(NSForegroundColorAttributeName, &ns_color(p.code), all);
+            if let Some(program) = program {
+                string.addAttribute_value_range(NSFontAttributeName, &bold, program);
+                string.addAttribute_value_range(
+                    NSForegroundColorAttributeName,
+                    &ns_color(p.primary),
+                    program,
+                );
+            }
+        }
+        Retained::into_super(string)
+    }
+
     fn session_row(
         &self,
         row: &RowView,
@@ -1521,10 +2185,16 @@ impl Notch {
         selected: bool,
         frame: CGRect,
     ) -> Retained<NSView> {
-        let view = self.box_view(frame, ROW, 18.0);
-        if selected && let Some(layer) = view.layer() {
-            layer.setBorderWidth(1.5);
-            layer.setBorderColor(Some(&rgb(SECONDARY)));
+        let p = self.palette;
+        let view = self.row_box(frame, row.open_label.map(|_| row.id.as_str()));
+        if let Some(layer) = view.layer() {
+            if selected {
+                layer.setBorderWidth(1.5);
+                layer.setBorderColor(Some(&rgb(p.secondary)));
+            } else if let Some(border) = p.row_border {
+                layer.setBorderWidth(1.0);
+                layer.setBorderColor(Some(&cg(border)));
+            }
         }
         let (w, h) = (frame.size.width, frame.size.height);
         let glyph = self.image_view(
@@ -1536,25 +2206,24 @@ impl Notch {
             && let Some(layer) = glyph.layer()
         {
             layer.setBorderWidth(1.5);
-            layer.setBorderColor(Some(&rgb(CLAY)));
+            layer.setBorderColor(Some(&rgb(p.waiting)));
         }
         view.addSubview(&glyph);
 
-        let button_width = if row.open_label.is_some() { 132.0 } else { 0.0 };
+        let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
         let text_w = w - 56.0 - 14.0 - button_width;
         view.addSubview(&self.label(
             &row.title,
             13.0,
             Weight::Bold,
-            PRIMARY,
+            p.primary,
             rect(56.0, h - 31.0, text_w, 17.0),
         ));
-        let (dot, color) = match row.tone {
-            Tone::Clay => (CLAY, CLAY_TEXT),
-            Tone::Grey => (GREY_DOT, SECONDARY),
-            Tone::Green => (GREEN, SECONDARY),
+        let color = match row.tone {
+            Tone::Clay => p.waiting_text,
+            Tone::Grey | Tone::Green => p.secondary,
         };
-        view.addSubview(&self.box_view(rect(56.0, h - 45.0, 7.0, 7.0), dot, 3.5));
+        view.addSubview(&self.mark_view(row.tone, rect(56.0, h - 45.0, DOT, DOT)));
         view.addSubview(&self.label(
             &row.status,
             12.0,
@@ -1567,34 +2236,34 @@ impl Notch {
         let cut = detail.as_ref().is_some_and(|(_, _, cut)| *cut);
         if let Some(approval) = &row.approval {
             // Deny is safe whatever the command says; Allow only for what
-            // you can read.
+            // you can read. Allow is the one filled thing in the row.
             let deny_x = if cut {
                 view.addSubview(&self.label(
                     "Too long to show · allow in the editor",
                     12.0,
                     Weight::Regular,
-                    SECONDARY,
-                    rect(134.0, bottom + 8.0, 240.0, 16.0),
+                    p.secondary,
+                    rect(122.0, bottom + 8.0, 240.0, 16.0),
                 ));
-                56.0
+                50.0
             } else {
                 let allow = self.pill_button(
                     "Allow  ↩",
                     sel!(allow:),
-                    PRIMARY,
-                    0x000000,
+                    Some(p.allow),
+                    p.allow_text,
                     rect(56.0, bottom, 86.0, 32.0),
                 );
                 mark(&allow, &row.id, row.request);
                 view.addSubview(&allow);
-                150.0
+                146.0
             };
             let deny = self.pill_button(
                 "Deny",
                 sel!(deny:),
-                SELECTED_TAB,
-                PRIMARY,
-                rect(deny_x, bottom, 70.0, 32.0),
+                None,
+                p.secondary,
+                rect(deny_x, bottom, 64.0, 32.0),
             );
             mark(&deny, &row.id, row.request);
             view.addSubview(&deny);
@@ -1602,15 +2271,15 @@ impl Notch {
                 &approval.left,
                 12.0,
                 Weight::Regular,
-                SECONDARY,
-                rect(w - 14.0 - 24.0 - 150.0, bottom + 8.0, 150.0, 16.0),
+                p.secondary,
+                rect(w - 14.0 - 22.0 - 150.0, bottom + 8.0, 150.0, 16.0),
             );
             left.setAlignment(NSTextAlignment::Right);
             view.addSubview(&left);
             view.addSubview(&self.countdown_ring(
                 approval.fraction,
                 approval.seconds,
-                rect(w - 14.0 - 18.0, bottom + 7.0, 18.0, 18.0),
+                rect(w - 14.0 - 14.0, bottom + 9.0, 14.0, 14.0),
             ));
             bottom += 44.0;
         }
@@ -1618,23 +2287,65 @@ impl Notch {
             let code_w = w - 56.0 - 14.0;
             let code = self.box_view(
                 rect(56.0, bottom, code_w, text_height + 9.0),
-                ROW_INNER,
-                8.0,
+                p.inset,
+                8.0_f64.min(p.row_radius),
             );
             code.addSubview(&text);
             view.addSubview(&code);
         }
+        // The whole row opens the session; this is the visible way in.
         if let Some(open) = row.open_label {
-            let button = self.pill_button(
+            let button = self.symbol_button(
+                "arrow.up.forward",
                 open,
                 sel!(openSession:),
-                SELECTED_TAB,
-                PRIMARY,
-                rect(w - 14.0 - 124.0, h - 46.0, 124.0, 32.0),
+                p.primary,
+                rect(w - 14.0 - 26.0, h - 14.0 - 26.0, 26.0, 26.0),
             );
+            button.setWantsLayer(true);
+            if let Some(layer) = button.layer() {
+                layer.setBackgroundColor(Some(&cg(p.raised)));
+                layer.setCornerRadius(13.0);
+            }
+            button.setToolTip(Some(&NSString::from_str(open)));
             mark(&button, &row.id, None);
             view.addSubview(&button);
         }
+        view
+    }
+
+    /// A row's status mark: the clay dot waits, the turning ring works, a
+    /// grey dot is done.
+    fn mark_view(&self, tone: Tone, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        let root = CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        let layer = CALayer::new();
+        layer.setFrame(rect(0.0, 0.0, DOT, DOT));
+        layer.setCornerRadius(DOT / 2.0);
+        match tone {
+            Tone::Clay => layer.setBackgroundColor(Some(&rgb(p.waiting))),
+            Tone::Grey => layer.setBackgroundColor(Some(&rgb(p.done))),
+            Tone::Green => {
+                layer.setBorderWidth(1.5);
+                layer.setBorderColor(Some(&cg(Fill {
+                    rgb: p.working,
+                    alpha: 0.28,
+                })));
+                let arc = arc_layer();
+                arc.setStrokeColor(Some(&rgb(p.working)));
+                if reduce_motion() {
+                    arc.setStrokeEnd(1.0);
+                } else {
+                    arc.setStrokeEnd(0.25);
+                    spin(&layer);
+                }
+                layer.addSublayer(&arc);
+            }
+        }
+        root.addSublayer(&layer);
         view
     }
 
@@ -1651,7 +2362,7 @@ impl Notch {
                 "Nothing playing in Spotify",
                 13.0,
                 Weight::Regular,
-                SECONDARY,
+                self.palette.secondary,
                 rect(left + 4.0, y - 26.0, width - 120.0, 18.0),
             ));
             content.addSubview(&self.push_button(
@@ -1674,25 +2385,25 @@ impl Notch {
             &music.name,
             16.0,
             Weight::Bold,
-            PRIMARY,
+            self.palette.primary,
             rect(x, top - 22.0, w, 20.0),
         ));
         content.addSubview(&self.label(
             &music.byline,
             13.0,
             Weight::Regular,
-            SECONDARY,
+            self.palette.secondary,
             rect(x, top - 41.0, w, 17.0),
         ));
 
         let track = NSView::initWithFrame(NSView::alloc(self.mtm), rect(x, top - 56.0, w, 4.0));
         let base = CALayer::new();
-        base.setBackgroundColor(Some(&rgb(SELECTED_TAB)));
+        base.setBackgroundColor(Some(&cg(self.palette.raised)));
         base.setCornerRadius(2.0);
         track.setLayer(Some(&base));
         track.setWantsLayer(true);
         let fill = CALayer::new();
-        fill.setBackgroundColor(Some(&rgb(PRIMARY)));
+        fill.setBackgroundColor(Some(&rgb(self.palette.primary)));
         fill.setCornerRadius(2.0);
         fill.setAnchorPoint(CGPoint::new(0.0, 0.5));
         fill.setFrame(rect(0.0, 0.0, w * music.fraction, 4.0));
@@ -1715,7 +2426,7 @@ impl Notch {
             &music.elapsed,
             11.0,
             Weight::Regular,
-            SECONDARY,
+            self.palette.secondary,
             rect(x, top - 74.0, 60.0, 14.0),
         );
         content.addSubview(&elapsed);
@@ -1723,7 +2434,7 @@ impl Notch {
             &music.total,
             11.0,
             Weight::Regular,
-            SECONDARY,
+            self.palette.secondary,
             rect(x + w - 60.0, top - 74.0, 60.0, 14.0),
         );
         total.setAlignment(NSTextAlignment::Right);
@@ -1750,21 +2461,21 @@ impl Notch {
             "backward.fill",
             "Previous track",
             sel!(previousTrack:),
-            PRIMARY,
+            self.palette.primary,
             rect(x - 6.0, controls_y, 36.0, 32.0),
         ));
         content.addSubview(&self.symbol_button(
             play,
             play_label,
             sel!(playPause:),
-            PRIMARY,
+            self.palette.primary,
             rect(x + 32.0, controls_y, 36.0, 32.0),
         ));
         content.addSubview(&self.symbol_button(
             "forward.fill",
             "Next track",
             sel!(nextTrack:),
-            PRIMARY,
+            self.palette.primary,
             rect(x + 70.0, controls_y, 36.0, 32.0),
         ));
         content.addSubview(&self.push_button(
@@ -1808,14 +2519,14 @@ impl Notch {
             "Settings",
             13.0,
             Weight::Bold,
-            PRIMARY,
+            self.palette.primary,
             rect(left + 4.0, y + 5.0, 200.0, 18.0),
         ));
         content.addSubview(&self.pill_button(
             "Done",
             sel!(doneSettings:),
-            SELECTED_TAB,
-            PRIMARY,
+            Some(self.palette.raised.into()),
+            self.palette.primary,
             rect(left + width - 64.0, y, 64.0, 28.0),
         ));
 
@@ -1845,13 +2556,13 @@ impl Notch {
         ];
         for (i, (switch, name, detail, glyph)) in tiles.into_iter().enumerate() {
             let x = left + i as CGFloat * (tile_width + 10.0);
-            let tile = self.box_view(rect(x, y, tile_width, tile_height), ROW, 16.0);
+            let tile = self.box_view(rect(x, y, tile_width, tile_height), self.palette.row, 16.0);
             let icon = self.image_view(
                 glyph.as_deref(),
                 rect(12.0, tile_height - 12.0 - 32.0, 32.0, 32.0),
                 8.0,
             );
-            icon.setContentTintColor(Some(&ns_color(PRIMARY)));
+            icon.setContentTintColor(Some(&ns_color(self.palette.primary)));
             tile.addSubview(&icon);
             tile.addSubview(&self.switch(
                 switch,
@@ -1866,14 +2577,14 @@ impl Notch {
                 name,
                 13.0,
                 Weight::Bold,
-                PRIMARY,
+                self.palette.primary,
                 rect(12.0, 28.0, tile_width - 24.0, 17.0),
             ));
             tile.addSubview(&self.label(
                 detail,
                 11.0,
                 Weight::Regular,
-                SECONDARY,
+                self.palette.secondary,
                 rect(12.0, 12.0, tile_width - 24.0, 14.0),
             ));
             if !switch.get(config) {
@@ -1881,6 +2592,20 @@ impl Notch {
             }
             content.addSubview(&tile);
         }
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Look", rect(left + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section("Allow button", rect(right + 4.0, y, column, 14.0)));
+        y -= 8.0;
+        content.addSubview(&self.theme_popup(rect(left, y - 24.0, column, 24.0)));
+        let accent = ACCENTS.iter().position(|a| *a == config.look.accent);
+        content.addSubview(&self.segmented(
+            &["Theme colour", "System accent"],
+            accent.unwrap_or(0),
+            sel!(pickAccent:),
+            rect(right, y - 26.0, column, 26.0),
+        ));
+        y -= 26.0;
 
         y -= 18.0 + 14.0;
         content.addSubview(&self.section("Opens when you", rect(left + 4.0, y, column, 14.0)));
@@ -1897,7 +2622,7 @@ impl Notch {
             "⌃⌥Space opens it from anywhere",
             11.0,
             Weight::Regular,
-            SECONDARY,
+            self.palette.secondary,
             rect(left + 4.0, y - 26.0 - 22.0, column - 8.0, 14.0),
         ));
         let claude_rows = [
@@ -1934,23 +2659,23 @@ impl Notch {
         let sounds_height = row_height * SOUND_KINDS.len() as CGFloat;
         let sounds = self.box_view(
             rect(left, y - sounds_height, column, sounds_height),
-            ROW,
+            self.palette.row,
             16.0,
         );
         for (i, kind) in SOUND_KINDS.into_iter().enumerate() {
             let row_y = sounds_height - (i + 1) as CGFloat * row_height;
             let dot = match kind {
-                Kind::Approval => CLAY,
-                Kind::Question => 0xF2C14E,
-                Kind::Waiting => CLAY_TEXT,
-                Kind::Finished => GREEN,
+                Kind::Approval => self.palette.waiting,
+                Kind::Question => QUESTION,
+                Kind::Waiting => self.palette.waiting_text,
+                Kind::Finished => self.palette.working,
             };
             sounds.addSubview(&self.box_view(rect(14.0, row_y + 14.0, 8.0, 8.0), dot, 4.0));
             sounds.addSubview(&self.label(
                 kind_name(kind),
                 13.0,
                 Weight::Regular,
-                PRIMARY,
+                self.palette.primary,
                 rect(30.0, row_y + 9.0, 80.0, 17.0),
             ));
             sounds.addSubview(&self.sound_popup(
@@ -1962,7 +2687,7 @@ impl Notch {
                 "play.fill",
                 "Preview",
                 sel!(previewSound:),
-                SECONDARY,
+                self.palette.secondary,
                 rect(column - 14.0 - 28.0, row_y + 4.0, 28.0, 28.0),
             );
             preview.setTag(i as isize);
@@ -1997,35 +2722,48 @@ impl Notch {
             "Saved as you go to ~/.config/peal/config.json",
             11.0,
             Weight::Regular,
-            SECONDARY,
-            rect(left + 4.0, y + 4.0, width - 140.0, 14.0),
+            self.palette.secondary,
+            rect(left + 4.0, y + 4.0, width - 220.0, 14.0),
         ));
         content.addSubview(&self.pill_button(
             "Reveal in Finder",
             sel!(revealConfig:),
             None,
-            SECONDARY,
-            rect(left + width - 128.0, y, 128.0, 22.0),
+            self.palette.secondary,
+            rect(left + width - 208.0, y, 128.0, 22.0),
+        ));
+        content.addSubview(&self.pill_button(
+            "Quit Peal",
+            sel!(quit:),
+            Some(self.palette.raised.into()),
+            self.palette.primary,
+            rect(left + width - 76.0, y, 76.0, 22.0),
         ));
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
     fn section(&self, title: &str, frame: CGRect) -> Retained<NSTextField> {
-        self.label(&title.to_uppercase(), 11.0, Weight::Bold, GREY_DOT, frame)
+        self.label(
+            &title.to_uppercase(),
+            11.0,
+            Weight::Bold,
+            self.palette.done,
+            frame,
+        )
     }
 
     /// Rows of title, detail and a switch in one rounded box.
     fn switch_group(&self, rows: &[(Switch, &str, &str)], width: CGFloat) -> Retained<NSView> {
         let row_height = 46.0;
         let height = row_height * rows.len() as CGFloat;
-        let group = self.box_view(rect(0.0, 0.0, width, height), ROW, 16.0);
+        let group = self.box_view(rect(0.0, 0.0, width, height), self.palette.row, 16.0);
         let text_width = width - 14.0 - 38.0 - 22.0;
         for (i, (switch, title, detail)) in rows.iter().enumerate() {
             let row_y = height - (i + 1) as CGFloat * row_height;
             if i > 0 {
                 group.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height, width - 14.0, 1.0),
-                    ROW_INNER,
+                    self.palette.inset,
                     0.0,
                 ));
             }
@@ -2033,14 +2771,14 @@ impl Notch {
                 title,
                 13.0,
                 Weight::Regular,
-                PRIMARY,
+                self.palette.primary,
                 rect(14.0, row_y + 23.0, text_width, 17.0),
             ));
             group.addSubview(&self.label(
                 detail,
                 11.0,
                 Weight::Regular,
-                SECONDARY,
+                self.palette.secondary,
                 rect(14.0, row_y + 8.0, text_width, 14.0),
             ));
             group.addSubview(
@@ -2105,6 +2843,30 @@ impl Notch {
         popup
     }
 
+    /// Glass needs macOS 26; before that it says so, and draws as Hardware.
+    fn theme_popup(&self, frame: CGRect) -> Retained<NSPopUpButton> {
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
+        let titles: Vec<_> = Theme::ALL
+            .iter()
+            .map(|t| match t {
+                Theme::Glass if !has_glass() => format!("{} (macOS 26)", theme::name(*t)),
+                _ => theme::name(*t).to_string(),
+            })
+            .map(|t| NSString::from_str(&t))
+            .collect();
+        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+        let current = Theme::ALL
+            .iter()
+            .position(|t| *t == self.config.look.theme)
+            .unwrap_or(0);
+        popup.selectItemAtIndex(current as isize);
+        popup.setControlSize(NSControlSize::Small);
+        popup.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        self.target(&popup, sel!(pickTheme:));
+        popup
+    }
+
     fn target(&self, control: &NSControl, action: Sel) {
         let target: &AnyObject = &self.actions;
         unsafe {
@@ -2120,16 +2882,35 @@ impl Notch {
         )
     }
 
-    fn box_view(&self, frame: CGRect, color: u32, radius: CGFloat) -> Retained<NSView> {
+    fn box_view(&self, frame: CGRect, color: impl Into<Fill>, radius: CGFloat) -> Retained<NSView> {
         let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
-        let layer = CALayer::new();
-        layer.setBackgroundColor(Some(&rgb(color)));
-        layer.setCornerRadius(radius);
-        view.setLayer(Some(&layer));
-        view.setWantsLayer(true);
+        self.fill_view(&view, color.into(), radius);
         view
     }
 
+    /// A row's box. With a session, clicking it opens that session.
+    fn row_box(&self, frame: CGRect, session: Option<&str>) -> Retained<NSView> {
+        let Some(session) = session else {
+            return self.box_view(frame, self.palette.row, self.palette.row_radius);
+        };
+        let view: Retained<PealRowView> =
+            unsafe { msg_send![PealRowView::alloc(self.mtm), initWithFrame: frame] };
+        let _: () = unsafe { msg_send![&*view, setIdentifier: &*NSString::from_str(session)] };
+        self.fill_view(&view, self.palette.row, self.palette.row_radius);
+        Retained::into_super(view)
+    }
+
+    fn fill_view(&self, view: &NSView, fill: Fill, radius: CGFloat) {
+        let layer = CALayer::new();
+        layer.setBackgroundColor(Some(&cg(fill)));
+        layer.setCornerRadius(radius);
+        layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
+        view.setLayer(Some(&layer));
+        view.setWantsLayer(true);
+    }
+
+    /// Art and glyphs keep a hairline edge, so a dark one doesn't vanish
+    /// into the black.
     fn image_view(
         &self,
         image: Option<&NSImage>,
@@ -2142,10 +2923,29 @@ impl Notch {
         view.setWantsLayer(true);
         if let Some(layer) = view.layer() {
             layer.setCornerRadius(radius);
+            layer.setCornerCurve(unsafe { kCACornerCurveContinuous });
             layer.setMasksToBounds(true);
             layer.setBackgroundColor(Some(&rgb(ART_PLACEHOLDER)));
+            layer.setBorderWidth(0.5);
+            layer.setBorderColor(Some(&cg(HAIRLINE)));
         }
         view
+    }
+
+    /// The system font, or its monospaced cut in a theme that asks for it.
+    fn font(&self, size: CGFloat, weight: Weight) -> Retained<NSFont> {
+        let weight = unsafe {
+            match weight {
+                Weight::Regular => NSFontWeightRegular,
+                Weight::Semibold => NSFontWeightSemibold,
+                Weight::Bold => NSFontWeightBold,
+            }
+        };
+        if self.palette.mono {
+            NSFont::monospacedSystemFontOfSize_weight(size, weight)
+        } else {
+            NSFont::systemFontOfSize_weight(size, weight)
+        }
     }
 
     fn label(
@@ -2157,17 +2957,15 @@ impl Notch {
         frame: CGRect,
     ) -> Retained<NSTextField> {
         let label = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
-        let weight = unsafe {
-            match weight {
-                Weight::Regular => NSFontWeightRegular,
-                Weight::Bold => NSFontWeightBold,
-            }
-        };
-        label.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
+        label.setFont(Some(&self.font(size, weight)));
         label.setTextColor(Some(&ns_color(color)));
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
         label.setFrame(frame);
         label
+    }
+
+    fn scale(&self) -> CGFloat {
+        self.panel.backingScaleFactor()
     }
 
     fn new_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
@@ -2191,25 +2989,32 @@ impl Notch {
         button
     }
 
-    /// A borderless, fully rounded button: the tabs, Allow and Deny.
+    /// A borderless button, filled or bare: Allow, Deny, Done. Fully
+    /// rounded unless the theme squares its buttons off.
     fn pill_button(
         &self,
         title: &str,
         action: Sel,
-        background: impl Into<Option<u32>>,
+        background: Option<Paint>,
         tint: u32,
         frame: CGRect,
     ) -> Retained<PealButton> {
         let button = self.new_button(title, action, frame);
         button.setBordered(false);
-        button.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe {
-            NSFontWeightSemibold
-        })));
+        button.setFont(Some(&self.font(13.0, Weight::Semibold)));
         button.setContentTintColor(Some(&ns_color(tint)));
         button.setWantsLayer(true);
-        if let (Some(layer), Some(color)) = (button.layer(), background.into()) {
-            layer.setBackgroundColor(Some(&rgb(color)));
-            layer.setCornerRadius(frame.size.height / 2.0);
+        if let (Some(layer), Some(paint)) = (button.layer(), background) {
+            let color = match paint {
+                Paint::Fill(fill) => cg(fill),
+                Paint::SystemAccent => accent_color(),
+            };
+            layer.setBackgroundColor(Some(&color));
+            layer.setCornerRadius(
+                self.palette
+                    .button_radius
+                    .unwrap_or(frame.size.height / 2.0),
+            );
         }
         button
     }
@@ -2231,22 +3036,27 @@ impl Notch {
                 std::ptr::null(),
                 half,
                 half,
-                half - 1.5,
+                half - 0.75,
                 std::f64::consts::FRAC_PI_2,
                 std::f64::consts::FRAC_PI_2 - std::f64::consts::TAU,
                 true,
             )
         };
-        for (color, end) in [(SELECTED_TAB, 1.0), (CLAY, fraction)] {
+        let p = self.palette;
+        let track = Fill {
+            rgb: p.waiting,
+            alpha: 0.25,
+        };
+        for (color, end, runs) in [(track, 1.0, false), (Fill::from(p.waiting), fraction, true)] {
             let arc = CAShapeLayer::new();
             arc.setFrame(rect(0.0, 0.0, size, size));
             arc.setPath(Some(&path));
             arc.setFillColor(None);
-            arc.setStrokeColor(Some(&rgb(color)));
-            arc.setLineWidth(2.5);
+            arc.setStrokeColor(Some(&cg(color)));
+            arc.setLineWidth(1.5);
             arc.setLineCap(unsafe { kCALineCapRound });
             arc.setStrokeEnd(end);
-            if color == CLAY && seconds > 0.0 {
+            if runs && seconds > 0.0 {
                 let run_down =
                     CABasicAnimation::animationWithKeyPath(Some(ns_string!("strokeEnd")));
                 unsafe {
@@ -2318,6 +3128,32 @@ fn slide_in(view: &NSView) {
         drop.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
     }
     layer.addAnimation_forKey(&drop, Some(ns_string!("arrive-drop")));
+}
+
+/// A row of a panel that has just opened: it fades in and settles down
+/// into place, `delay` after the panel starts to grow.
+fn rise(view: &NSView, delay: f64) {
+    let Some(layer) = view.layer() else {
+        return;
+    };
+    layer.addAnimation_forKey(&fade(0.0, 1.0, delay, 0.24), Some(ns_string!("rise-fade")));
+    if reduce_motion() {
+        return;
+    }
+    let settle =
+        CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.translation.y")));
+    unsafe {
+        // Bottom-up coordinates: it starts a little above its place.
+        settle.setFromValue(Some(NSNumber::new_f64(6.0).as_ref()));
+        settle.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+        settle.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseOut,
+        )));
+        settle.setBeginTime(CACurrentMediaTime() + delay);
+        settle.setFillMode(kCAFillModeBackwards);
+    }
+    settle.setDuration(0.32);
+    layer.addAnimation_forKey(&settle, Some(ns_string!("rise")));
 }
 
 /// The parts of the panel that need new views when they change; the progress
@@ -2478,11 +3314,256 @@ fn fade_away(view: Retained<NSView>) {
 }
 
 /// Holds a wing back until the shape has nearly reached it, then fades it up
-/// to whatever opacity it was given.
-fn appear(layer: &CALayer, delay: f64) {
+/// to whatever opacity it was given, sliding `from` points sideways into
+/// place.
+fn appear(layer: &CALayer, delay: f64, from: f64) {
     let to = layer.opacity();
-    if to > 0.0 {
-        layer.addAnimation_forKey(&fade(0.0, to, delay, 0.22), Some(ns_string!("appear")));
+    if to <= 0.0 {
+        return;
+    }
+    layer.addAnimation_forKey(
+        &fade(0.0, to, delay, CONTENT_IN),
+        Some(ns_string!("appear")),
+    );
+    if reduce_motion() {
+        return;
+    }
+    let slide = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.translation.x")));
+    unsafe {
+        slide.setFromValue(Some(NSNumber::new_f64(from).as_ref()));
+        slide.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+        slide.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseOut,
+        )));
+        slide.setBeginTime(CACurrentMediaTime() + delay);
+        slide.setFillMode(kCAFillModeBackwards);
+    }
+    slide.setDuration(0.36);
+    layer.addAnimation_forKey(&slide, Some(ns_string!("slide")));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// A hairline around art and glyphs, so a dark cover keeps its edge on the
+/// black notch.
+const HAIRLINE: Fill = Fill {
+    rgb: 0xFFFFFF,
+    alpha: 0.18,
+};
+
+fn status_layers(root: &CALayer, scale: CGFloat) -> StatusLayers {
+    let round = |size: CGFloat| {
+        let layer = CALayer::new();
+        layer.setBounds(rect(0.0, 0.0, size, size));
+        layer.setCornerRadius(size / 2.0);
+        layer.setOpacity(0.0);
+        layer
+    };
+    let halo = round(DOT);
+    root.addSublayer(&halo);
+    let dot = round(DOT);
+    root.addSublayer(&dot);
+
+    let ring = round(DOT);
+    ring.setBorderWidth(1.5);
+    let arc = arc_layer();
+    ring.addSublayer(&arc);
+    root.addSublayer(&ring);
+
+    let check = CAShapeLayer::new();
+    check.setBounds(rect(0.0, 0.0, CHECK, CHECK));
+    let tick = CGMutablePath::new();
+    unsafe {
+        let none = std::ptr::null();
+        CGMutablePath::move_to_point(Some(&tick), none, 1.35, 4.3);
+        CGMutablePath::add_line_to_point(Some(&tick), none, 3.4, 2.2);
+        CGMutablePath::add_line_to_point(Some(&tick), none, 7.65, 6.75);
+    }
+    check.setPath(Some(&tick));
+    check.setFillColor(None);
+    check.setLineWidth(1.4);
+    check.setLineCap(unsafe { kCALineCapRound });
+    check.setLineJoin(unsafe { kCALineJoinRound });
+    check.setOpacity(0.0);
+    root.addSublayer(&check);
+
+    let text = || {
+        let layer = CATextLayer::new();
+        layer.setFontSize(LABEL_SIZE);
+        layer.setContentsScale(scale);
+        layer.setAlignmentMode(unsafe { kCAAlignmentLeft });
+        layer.setOpacity(0.0);
+        root.addSublayer(&layer);
+        layer
+    };
+    StatusLayers {
+        dot,
+        halo,
+        ring,
+        arc,
+        check,
+        count: text(),
+        second: text(),
+        word: text(),
+    }
+}
+
+/// The working ring's arc: a quarter of the circle, turned by `spin`.
+fn arc_layer() -> Retained<CAShapeLayer> {
+    let arc = CAShapeLayer::new();
+    arc.setFrame(rect(0.0, 0.0, DOT, DOT));
+    let path = CGMutablePath::new();
+    let half = DOT / 2.0;
+    // Clockwise from the top, in bottom-up coordinates.
+    unsafe {
+        CGMutablePath::add_arc(
+            Some(&path),
+            std::ptr::null(),
+            half,
+            half,
+            half - 0.75,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::FRAC_PI_2 - std::f64::consts::TAU,
+            true,
+        )
+    };
+    arc.setPath(Some(&path));
+    arc.setFillColor(None);
+    arc.setLineWidth(1.5);
+    arc.setLineCap(unsafe { kCALineCapRound });
+    arc.setStrokeEnd(0.25);
+    arc
+}
+
+/// The program a shell command runs, as a UTF-16 range of the detail
+/// ("Bash: npm run build" → "npm").
+fn program(detail: &str) -> Option<NSRange> {
+    let command = detail.strip_prefix("Bash: ")?;
+    let start = "Bash: ".encode_utf16().count();
+    let name = command.split_whitespace().next()?;
+    let skipped = command.len() - command.trim_start().len();
+    let offset = command[..skipped].encode_utf16().count();
+    Some(NSRange::new(start + offset, name.encode_utf16().count()))
+}
+
+/// Waiting: a soft ring pulses out from the dot every couple of seconds.
+fn pulse(halo: &CALayer) {
+    if unsafe { halo.animationForKey(ns_string!("pulse")) }.is_some() {
+        return;
+    }
+    let ease = CAMediaTimingFunction::functionWithName(unsafe { kCAMediaTimingFunctionEaseOut });
+    let grow = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale")));
+    let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    unsafe {
+        grow.setFromValue(Some(NSNumber::new_f64(1.0).as_ref()));
+        grow.setToValue(Some(NSNumber::new_f64(2.4).as_ref()));
+        fade.setFromValue(Some(NSNumber::new_f64(0.55).as_ref()));
+        fade.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+    }
+    for (key, animation) in [("pulse", grow), ("pulse-fade", fade)] {
+        animation.setDuration(1.8);
+        animation.setRepeatCount(f32::INFINITY);
+        animation.setTimingFunction(Some(&ease));
+        halo.addAnimation_forKey(&animation, Some(&NSString::from_str(key)));
+    }
+}
+
+/// Working: the arc turns once a second.
+fn spin(ring: &CALayer) {
+    if unsafe { ring.animationForKey(ns_string!("spin")) }.is_some() {
+        return;
+    }
+    let turn = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.rotation.z")));
+    unsafe {
+        turn.setFromValue(Some(NSNumber::new_f64(0.0).as_ref()));
+        // Negative is clockwise in bottom-up coordinates.
+        turn.setToValue(Some(NSNumber::new_f64(-std::f64::consts::TAU).as_ref()));
+    }
+    turn.setDuration(1.0);
+    turn.setRepeatCount(f32::INFINITY);
+    ring.addAnimation_forKey(&turn, Some(ns_string!("spin")));
+}
+
+/// Done: the check draws itself once, then sits still.
+fn draw_on(check: &CAShapeLayer) {
+    let draw = CABasicAnimation::animationWithKeyPath(Some(ns_string!("strokeEnd")));
+    unsafe {
+        draw.setFromValue(Some(NSNumber::new_f64(0.0).as_ref()));
+        draw.setToValue(Some(NSNumber::new_f64(1.0).as_ref()));
+        draw.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseOut,
+        )));
+        draw.setBeginTime(CACurrentMediaTime() + 0.15);
+        draw.setFillMode(kCAFillModeBackwards);
+    }
+    draw.setDuration(0.35);
+    check.addAnimation_forKey(&draw, Some(ns_string!("draw")));
+}
+
+/// The new number comes up from below when it grows, down from above when
+/// it shrinks.
+fn roll(layer: &CATextLayer, from: usize, to: usize) {
+    if from == to {
+        return;
+    }
+    let push = CATransition::animation();
+    unsafe {
+        push.setType(kCATransitionPush);
+        push.setSubtype(Some(if to > from {
+            kCATransitionFromBottom
+        } else {
+            kCATransitionFromTop
+        }));
+        push.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+            kCAMediaTimingFunctionEaseOut,
+        )));
+    }
+    push.setDuration(0.3);
+    layer.setMasksToBounds(true);
+    layer.addAnimation_forKey(&push, Some(ns_string!("roll")));
+}
+
+fn reduce_motion() -> bool {
+    NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+/// Liquid Glass, from macOS 26.
+pub fn has_glass() -> bool {
+    objc2::runtime::AnyClass::get(c"NSGlassEffectView").is_some()
+}
+
+fn text_width(text: &str, font: &NSFont) -> CGFloat {
+    let key: &NSString = unsafe { NSFontAttributeName };
+    let value: &AnyObject = font.as_ref();
+    let attributes = NSDictionary::from_slices(&[key], &[value]);
+    let size = unsafe { NSString::from_str(text).sizeWithAttributes(Some(&attributes)) };
+    size.width.ceil()
+}
+
+fn set_font(layer: &CATextLayer, font: &NSFont) {
+    // NSFont is toll-free bridged to CTFont, which CATextLayer takes.
+    unsafe { layer.setFont(Some(&*(font as *const NSFont as *const CFType))) };
+    layer.setFontSize(font.pointSize());
+}
+
+pub fn cg(fill: Fill) -> CFRetained<CGColor> {
+    let (r, g, b) = channels(fill.rgb);
+    CGColor::new_srgb(r, g, b, fill.alpha)
+}
+
+/// The accent colour from System Settings, read at draw time.
+fn accent_color() -> CFRetained<CGColor> {
+    let accent = NSColor::controlAccentColor();
+    let color: *mut CGColor = unsafe { msg_send![&*accent, CGColor] };
+    match std::ptr::NonNull::new(color) {
+        // SAFETY: NSColor returns a valid CGColor it owns; retaining it
+        // keeps it alive past the NSColor.
+        Some(color) => unsafe { CFRetained::retain(color) },
+        None => rgb(0x0A84FF),
     }
 }
 
@@ -2512,6 +3593,14 @@ fn ns_color(hex: u32) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, 1.0)
 }
 
+/// The path as drawn right now, mid-animation or not.
+fn on_screen_path(layer: &CAShapeLayer) -> Option<Retained<CGPath>> {
+    let shown = unsafe { layer.presentationLayer() }
+        // The presentation copy of a shape layer is a shape layer.
+        .and_then(|shown| unsafe { (*(&*shown as *const CALayer as *const CAShapeLayer)).path() });
+    shown.or_else(|| layer.path())
+}
+
 /// Core Foundation objects are Objective-C objects, which is what animation
 /// values take.
 fn cf_as_object(path: &CGPath) -> &AnyObject {
@@ -2521,4 +3610,32 @@ fn cf_as_object(path: &CGPath) -> &AnyObject {
 pub fn resources_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(exe.parent()?.parent()?.join("Resources"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_session_drops_down_briefly_and_anything_else_stays_longer() {
+        assert_eq!(
+            arrival_time(Origin::Claude(Kind::Finished)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            arrival_time(Origin::Claude(Kind::Approval)),
+            Duration::from_secs(4)
+        );
+        assert_eq!(arrival_time(Origin::Spotify), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_program_of_a_shell_command_is_found_in_utf16() {
+        let range = program("Bash: npm run build").unwrap();
+        assert_eq!((range.location, range.length), (6, 3));
+        let range = program("Bash:   é-tool --x").unwrap();
+        assert_eq!((range.location, range.length), (8, 6));
+        assert!(program("Edit: ~/src/main.rs").is_none());
+        assert!(program("Bash: ").is_none());
+    }
 }

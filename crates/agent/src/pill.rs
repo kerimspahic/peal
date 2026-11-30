@@ -10,7 +10,6 @@ use std::rc::Rc;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::runtime::AnyClass;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSFont, NSFontWeightBold, NSFontWeightRegular, NSGlassEffectView,
@@ -26,7 +25,7 @@ use objc2_quartz_core::{
 };
 
 use crate::banner::Banner;
-use crate::notch::{self, ARRIVAL_TIME, ARRIVAL_WIDTH, rect};
+use crate::notch::{self, ARRIVAL_WIDTH, rect};
 
 const HEIGHT: CGFloat = 52.0;
 const GAP: CGFloat = 8.0;
@@ -127,7 +126,8 @@ impl Pill {
         crate::space::pin(&self.panel);
         self.drop_in();
         let (index, arrival) = (self.index, self.arrival);
-        let when = DispatchTime::try_from(ARRIVAL_TIME).unwrap_or(DispatchTime::NOW);
+        let hold = notch::arrival_time(banner.origin);
+        let when = DispatchTime::try_from(hold).unwrap_or(DispatchTime::NOW);
         let _ = DispatchQueue::main().after(when, move || crate::pill_done(index, arrival));
     }
 
@@ -268,7 +268,7 @@ fn effect_view(
     frame: objc2_core_foundation::CGRect,
 ) -> (Retained<NSView>, Option<Retained<NSGlassEffectView>>) {
     let radius = frame.size.height / 2.0;
-    if AnyClass::get(c"NSGlassEffectView").is_some() {
+    if notch::has_glass() {
         let glass = NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(mtm), frame);
         glass.setCornerRadius(radius);
         glass.setWantsLayer(true);

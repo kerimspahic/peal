@@ -85,6 +85,7 @@ fn read_hook() -> io::Result<Message> {
         project_dir: std::env::var("CLAUDE_PROJECT_DIR")
             .ok()
             .filter(|dir| !dir.is_empty()),
+        entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
     })
 }
 

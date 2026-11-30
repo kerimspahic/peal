@@ -18,10 +18,7 @@ use crate::banner::{Activate, Banner, Image, Sound};
 
 const BUNDLE_KEY: &str = "activateBundle";
 const FOLDER_KEY: &str = "activateFolder";
-
-/// Editors that focus the window already showing a folder when asked to open
-/// it. Terminals would open a new window instead, so they're only activated.
-const FOLDER_EDITORS: &[&str] = &["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"];
+const SESSION_KEY: &str = "activateSession";
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -43,6 +40,7 @@ define_class!(
                 activate(&Activate {
                     bundle_id,
                     folder: string_for(&info, FOLDER_KEY),
+                    session: string_for(&info, SESSION_KEY),
                 });
             }
             completion.call(());
@@ -111,6 +109,10 @@ pub fn post(banner: &Banner) {
             keys.push(NSString::from_str(FOLDER_KEY));
             values.push(NSString::from_str(folder));
         }
+        if let Some(session) = &target.session {
+            keys.push(NSString::from_str(SESSION_KEY));
+            values.push(NSString::from_str(session));
+        }
         let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
         let info = NSDictionary::from_retained_objects(&keys, &values);
         // Strings for keys and values are valid plist types, which is all
@@ -170,15 +172,45 @@ pub fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
     Some(value.downcast::<NSString>().ok()?.to_string())
 }
 
+/// Brings the session's app forward. In VS Code that's the session's own
+/// window, which takes macOS to its Space, then, for a session in the
+/// extension's panel, its tab. Off the main thread: it reads VS Code's state
+/// and waits for the window before asking for the tab.
 pub fn activate(target: &Activate) {
-    let mut open = Command::new("/usr/bin/open");
-    open.args(["-b", &target.bundle_id]);
-    if let Some(folder) = &target.folder
-        && FOLDER_EDITORS.contains(&target.bundle_id.as_str())
-    {
-        open.arg(folder);
-    }
-    if let Err(err) = open.status() {
-        eprintln!("peal-agent: could not open {}: {err}", target.bundle_id);
-    }
+    let target = target.clone();
+    std::thread::spawn(move || {
+        let open = |what: Option<&str>| {
+            let status = Command::new("/usr/bin/open")
+                .args(["-b", &target.bundle_id])
+                .args(what)
+                .status();
+            if let Err(err) = status {
+                eprintln!("peal-agent: could not open {}: {err}", target.bundle_id);
+            }
+        };
+        // Terminals would open a new window for a folder, so they're only
+        // brought forward.
+        let editor = crate::vscode::Editor::for_bundle(&target.bundle_id);
+        let (Some(editor), Some(folder)) = (editor, &target.folder) else {
+            open(None);
+            return;
+        };
+        open(Some(
+            &editor.window_for(Path::new(folder)).to_string_lossy(),
+        ));
+        // VS Code hands the link to whichever window is in front, so the
+        // session's window has to get there first.
+        if let Some(link) = target
+            .session
+            .as_deref()
+            .and_then(|s| editor.session_link(s))
+        {
+            std::thread::sleep(TAB_DELAY);
+            open(Some(&link));
+        }
+    });
 }
+
+/// Long enough for VS Code to bring the window forward, Space switch
+/// included, before the link arrives.
+const TAB_DELAY: std::time::Duration = std::time::Duration::from_millis(450);

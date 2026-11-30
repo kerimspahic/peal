@@ -17,9 +17,10 @@ design work is choosing what text goes in which slot.
   five minutes (at once if Spotify quits).
 - **Quiet by default.** Green means working, grey means done. Clay means you're needed.
   Only one state uses colour.
-- **Native, not themed.** System font, SF Symbols, real AppKit controls in the
+- **Native by default.** System font, SF Symbols, real AppKit controls in the
   dark appearance, and system colours wherever one exists. It should look like
-  something Apple forgot to ship, not like a skin.
+  something Apple forgot to ship, not like a skin. Themes (below) change what's
+  inside the notch, never the closed shape, which stays black in all of them.
 
 ### States
 
@@ -27,32 +28,43 @@ design work is choosing what text goes in which slot.
 |---|---|---|
 | Idle | nothing (it's just the notch) | nothing |
 | Playing | album art, 20 pt | level meter |
-| Paused | album art | the meter, still and dimmed; a working count takes it over |
-| Claude working | Claude glyph | green dot, `2 working` |
-| Needs you | Claude glyph, clay ring | clay dot, `2 waiting` |
-| Both | album art | Claude takes the right wing while it needs you, then hands it back to the meter |
-| Arrival | drops down for 4 s with the banner's text, then folds back into its wing | |
+| Paused | album art | the meter, still and dimmed |
+| Claude working | Claude glyph | turning green ring, `2 working` |
+| Needs you | Claude glyph, clay ring | pulsing clay dot, `2 waiting` |
+| Waiting and working | Claude glyph, clay ring | `● 1 ◌ 2`: both counts, no words |
+| Just finished | Claude glyph | grey check, `1 done`, for 2 min or until the panel opens |
+| Music and Claude | album art with the meter beside it | Claude's status, whatever it is |
+| Arrival | drops down with the banner's text, then folds back into its wing: 2 s for a finished session, 4 s for anything else | |
+
+Both wings lay out from their outer edge, 8 pt in, on one centre line, so the
+two sides mirror each other. Counts use tabular figures. When the words don't
+fit beside the camera (`12 working`), the count stands alone.
 
 **Opened** (on hover or click, set in settings): a panel about 580 pt wide with
 `Claude Code` and `Music` tabs, a gear and a close chevron.
 
 - **Claude tab:** one row per session, with glyph, `project · session title`, and
-  status with elapsed time. The waiting row expands to show the tool and command,
-  with **Open in VS Code**. While the notch can answer it, it also shows
-  **Allow ↩** (a white pill), **Deny** (a grey pill), and a clay ring that runs
-  down to the hold's deadline beside `3 min left`. Waiting rows sort oldest
-  first, and the shortcut lands on the oldest one it can answer, marked with a
-  grey outline.
+  status with elapsed time. A small round arrow opens the session's app, and
+  so does a click anywhere else on the row. The waiting row expands to show the
+  tool and command, with a shell command's program in bold. While the notch can
+  answer it, it also shows **Allow ↩** (the one filled button), **Deny** (text
+  only), and a thin clay ring that runs down to the hold's deadline beside
+  `3 min left`. Waiting rows sort oldest first, and the shortcut lands on the
+  oldest one it can answer, marked with a grey outline. The tab carries a clay
+  count while anything waits; the Music tab shows a small meter while a track
+  plays.
 - **Music tab:** 112 pt art, track, `artist · album`, a progress bar with times,
   previous / play-pause / next, and **Open Spotify**.
 - **Settings** (behind the gear, in the panel's place, with **Done**): three
   source tiles with a switch each (Spotify, Claude Code, other scripts; a tile
   dims while off); "Opens when you" as a segmented control (Hover, Click,
-  Shortcut); Claude Code's switches (Allow and Deny here, stay quiet when its
+  Shortcut); the look (a theme popup, and whether Allow takes the system
+  accent); Claude Code's switches (Allow and Deny here, stay quiet when its
   app is in front, only when it needs me); a sound popup and a preview button
   for each event; "Screens without a notch" (pill or banners only) and Follow
   Focus. The footer names `~/.config/peal/config.json` with **Reveal in
-  Finder**. Native `NSSwitch`, `NSSegmentedControl` and `NSPopUpButton` in the
+  Finder**, and **Quit Peal**, the only way to stop it short of `pkill`; it
+  comes back at the next login. Native `NSSwitch`, `NSSegmentedControl` and `NSPopUpButton` in the
   dark appearance, so the switches take the system accent colour.
 
 ### Colour
@@ -68,14 +80,38 @@ design work is choosing what text goes in which slot.
 | Needs you: dot, ring, text | clay `#E08A66`, text `#F0A07E` |
 
 Clay is the one custom colour. It is Claude's source accent and means "waiting on
-you". Spotify gets no accent: the album art is its colour.
+you". Spotify gets no accent: the album art is its colour. Art and glyphs get a
+0.5 pt hairline at 18% white, so a dark cover keeps its edge on the black.
+
+These are the **Hardware** theme, the default. The others:
+
+| Theme | What changes |
+|---|---|
+| System | Allow takes the system accent; needs-you is system orange; buttons square off to 7 pt |
+| Mono | No colour: status reads from shape alone (filled dot, ring, check); rows are outlined |
+| Terminal | Monospaced type, amber for needs-you, phosphor green for working, 4 pt corners |
+| Glass | Liquid Glass under the open panel, below the camera line; Hardware before macOS 26 |
+
+"Allow button: System accent" gives any theme's Allow the system accent.
 
 ### Motion
 
 - Spring between every state, close to SwiftUI's default spring (response about
   0.4 s, damping about 0.8). Growth starts from the notch's own outline, so it
   reads as the notch opening rather than as a window appearing.
-- With **Reduce Motion** on, crossfade at the final size.
+- Every change runs the same three beats: what's showing fades out (140 ms),
+  the shape springs to its new size, and the new content comes in once there's
+  room (260 ms, after 60 ms growing or 200 ms shrinking). Wing content slides
+  8 pt outward from under the camera; rows of a panel that has just opened land
+  30 ms apart.
+- Corners are continuous curves, like the notch's own, not circular arcs.
+- An arrival's countdown is a straight 2 pt line on its bottom edge, corner to
+  corner, cut off by the corners rather than bent around them. It runs out from
+  the right and stops while the cursor is over the arrival.
+- Working turns, waiting pulses, done draws its check once. A count that
+  changes rolls like an odometer.
+- With **Reduce Motion** on, crossfade at the final size, and status marks
+  hold still.
 - Nothing moves while idle. The level meter animates only while music is playing
   and stops when the panel is hidden.
 
@@ -93,7 +129,8 @@ you". Spotify gets no accent: the album art is its colour.
   content there, so it's glass on macOS 26 (a HUD material before that) rather
   than black: 360 × 52 pt, fully rounded, art or glyph in a 34 pt circle, the
   title in bold 13 pt and the line under it in 12 pt, in the system label
-  colours. It stays 4 s, then rises away. It carries no live state.
+  colours. It stays as long as the notch's arrival would, then rises away. It
+  carries no live state.
   Alternatively, those displays show banners only.
 - **Touch targets:** at least 44 pt for playback controls, 32 pt for the pill
   buttons in rows.
@@ -138,12 +175,14 @@ so the sound says what happened and the bold line says where.
 
 ## 3. App icon
 
-**Ring:** a struck point and the sound leaving it, gold `#F2C14E` on navy
-`#1E2A4A`, as a rounded square. It says "ringing" without drawing the generic bell,
-and it still reads as a dot and an arc at 16 px.
+**Ring:** the notch, struck: a black notch hangs from the top edge, and under
+it a gold `#F2C14E` point with the sound dropping out of it in three ripples
+that fade as they spread, on a navy `#1E2A4A` squircle. It says "ringing"
+without drawing the generic bell, says where it rings, and still reads as a dot
+and an arc at 16 px.
 
-- Delivered as one 1024×1024 PNG at `Design/icon.png`. `build.sh` makes the
-  `.icns`.
+- Drawn by `Design/icon.swift` (`swift Design/icon.swift`) into one 1024×1024
+  PNG at `Design/icon.png`. `build.sh` makes the `.icns`.
 - Judge it at 38 px (banner) and 16 px, on light and dark, next to Spotify's and
   Claude's own icons.
 
