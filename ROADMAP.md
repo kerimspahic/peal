@@ -165,8 +165,11 @@ prompt.
 - **Performance pass in Instruments:** no main-thread work per frame, memory under
   30 MB, hook round trip under 10 ms.
 - README hero image and real screenshots.
-- ~~Make the repo public.~~ Done on 2026-11-30. Developer ID signing only if
-  binaries get shipped.
+- ~~Make the repo public.~~ Done on 2026-11-30.
+- ~~Releases and a one-line install.~~ A `v*` tag builds a universal, ad-hoc
+  signed `Peal.zip` into a GitHub release; `install.sh` installs it and the
+  hooks, and `--uninstall` takes both away. Developer ID signing and
+  notarization are what a Homebrew cask would need; not planned.
 
-**Done when** someone else can clone it, run `./build.sh install`, and have it
-working without asking you anything.
+**Done when** someone else can run the install line and have it working
+without asking you anything.

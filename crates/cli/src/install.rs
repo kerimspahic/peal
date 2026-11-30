@@ -47,30 +47,53 @@ pub fn run() -> io::Result<()> {
         .iter()
         .any(|(_, change)| *change != Change::Unchanged)
     {
-        if path.exists() {
-            // One per run that changes something, so a later run never
-            // overwrites the copy of the file from before Peal touched it.
-            let stamp = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs());
-            let backup = (0..)
-                .map(|n| match n {
-                    0 => path.with_extension(format!("json.peal-backup-{stamp}")),
-                    n => path.with_extension(format!("json.peal-backup-{stamp}-{n}")),
-                })
-                .find(|backup| !backup.exists())
-                .expect("some backup name is free");
-            fs::copy(&path, &backup)?;
-            println!("Backed up {} to {}", path.display(), backup.display());
-        }
-        fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
-        fs::write(&path, serde_json::to_string_pretty(&settings)? + "\n")?;
+        save(&path, &settings)?;
     }
     for (event, change) in &changes {
         println!("{event:<18} {change:?}");
     }
     println!("Hooks run: {command}");
     Ok(())
+}
+
+pub fn uninstall() -> io::Result<()> {
+    let path = settings_path()?;
+    let mut settings: Value = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
+        Err(err) => return Err(err),
+    };
+    let removed = remove(&mut settings);
+    if removed.is_empty() {
+        println!("No Peal hooks in {}", path.display());
+        return Ok(());
+    }
+    save(&path, &settings)?;
+    for event in &removed {
+        println!("{event:<18} Removed");
+    }
+    Ok(())
+}
+
+/// Writes the settings back, first copying the file it replaces: one copy per
+/// run, so a later run never overwrites the copy from before Peal touched it.
+fn save(path: &Path, settings: &Value) -> io::Result<()> {
+    if path.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let backup = (0..)
+            .map(|n| match n {
+                0 => path.with_extension(format!("json.peal-backup-{stamp}")),
+                n => path.with_extension(format!("json.peal-backup-{stamp}-{n}")),
+            })
+            .find(|backup| !backup.exists())
+            .expect("some backup name is free");
+        fs::copy(path, &backup)?;
+        println!("Backed up {} to {}", path.display(), backup.display());
+    }
+    fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+    fs::write(path, serde_json::to_string_pretty(settings)? + "\n")
 }
 
 /// The command Claude Code runs through `sh -c`, quoted so any path works,
@@ -167,6 +190,46 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
         changes.push((event, change));
     }
     Ok(changes)
+}
+
+/// Takes Peal's handler out of every event, and with it any group or event it
+/// leaves empty. Returns the events it was taken from.
+pub fn remove(settings: &mut Value) -> Vec<String> {
+    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    hooks.retain(|event, groups| {
+        let Some(groups) = groups.as_array_mut() else {
+            return true;
+        };
+        let mut found = false;
+        for handlers in groups
+            .iter_mut()
+            .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
+        {
+            let before = handlers.len();
+            handlers.retain(|h| !is_peal_handler(h));
+            found |= handlers.len() != before;
+        }
+        if !found {
+            return true;
+        }
+        removed.push(event.clone());
+        groups.retain(|group| {
+            group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_none_or(|handlers| !handlers.is_empty())
+        });
+        !groups.is_empty()
+    });
+    if !removed.is_empty() && hooks.is_empty() {
+        settings
+            .as_object_mut()
+            .map(|fields| fields.remove("hooks"));
+    }
+    removed
 }
 
 /// Every event runs async, so the notch never holds up a session, except
@@ -330,5 +393,40 @@ mod tests {
         merge(&mut settings, CMD).unwrap();
         let keys: Vec<_> = settings.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["zeta", "alpha", "hooks"]);
+    }
+
+    #[test]
+    fn removing_undoes_an_install_and_nothing_else() {
+        let original = json!({
+            "model": "opus",
+            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "other.sh" }] }] }
+        });
+        let mut settings = original.clone();
+        merge(&mut settings, CMD).unwrap();
+        let removed = remove(&mut settings);
+        assert_eq!(removed.len(), HOOKS.len());
+        assert_eq!(settings, original);
+        assert!(remove(&mut settings).is_empty());
+    }
+
+    #[test]
+    fn removing_from_settings_peal_filled_leaves_no_hooks_key() {
+        let mut settings = json!({ "model": "opus" });
+        merge(&mut settings, CMD).unwrap();
+        remove(&mut settings);
+        assert_eq!(settings, json!({ "model": "opus" }));
+    }
+
+    #[test]
+    fn removing_keeps_a_group_s_other_handlers() {
+        let mut settings = json!({ "hooks": { "Stop": [{ "hooks": [
+            { "type": "command", "command": "other.sh" },
+            { "type": "command", "command": CMD }
+        ] }] } });
+        assert_eq!(remove(&mut settings), ["Stop"]);
+        assert_eq!(
+            settings["hooks"]["Stop"][0]["hooks"],
+            json!([{ "type": "command", "command": "other.sh" }])
+        );
     }
 }

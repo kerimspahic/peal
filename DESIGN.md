@@ -300,7 +300,8 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 
 - `crates/proto`: the message types shared by both sides, as `serde` structs with
   a version field. No other dependencies.
-- `crates/cli`: the `peal` binary. Parses `notify`, `hook` and `install-hooks`,
+- `crates/cli`: the `peal` binary. Parses `notify`, `hook`, `install-hooks` and
+  `uninstall-hooks`,
   talks to the socket, and starts the agent if it isn't running.
 - `crates/agent`: the `peal-agent` binary. Everything else.
 
@@ -367,7 +368,10 @@ change it copies the file to `settings.json.peal-backup-<unix time>` (with a
 `-1`, `-2`… if that name is taken), one per run, and it prints which events it added, updated or left alone. A second
 Peal handler for one event is removed. The file is rewritten by `serde_json`,
 which keeps key order and two-space indents (as Claude Code writes it) but
-not number spelling: `1e3` comes back as `1000.0`.
+not number spelling: `1e3` comes back as `1000.0`. `peal uninstall-hooks` takes
+Peal's handler out of every event, with the same backup, and drops any group or
+event that leaves empty, so installing then uninstalling returns the file to
+what it was.
 
 If the agent isn't running, the CLI starts it (`open -g` on the bundle) and
 retries for up to a second. If that fails, it exits 0 with no output, so Claude
@@ -387,6 +391,16 @@ bundle build on every push.
 Measured on the first build (a skeleton that only receives messages): the CLI is
 about 380 KB and links no frameworks; a notify round trip takes about 4 ms; the
 idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
+`./build.sh release` builds for `aarch64-apple-darwin` and `x86_64-apple-darwin`,
+joins each binary with `lipo`, and zips the app as `build/Peal.zip` with its
+SHA-256 beside it; the version in `Info.plist` comes from `Cargo.toml`. Pushing a
+`v*` tag runs that in `.github/workflows/release.yml` and attaches both files to
+a GitHub release. `install.sh` fetches `releases/latest/download/Peal.zip`,
+checks the hash and the signature, installs as `./build.sh install` does, and
+runs `peal install-hooks`. There is no Developer ID: a file `curl` downloads has
+no quarantine flag, so Gatekeeper never checks the ad-hoc signature. A browser
+download does get the flag and is blocked.
+
 
 ### Performance budget
 

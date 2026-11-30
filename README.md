@@ -24,9 +24,9 @@ No dock icon, no menu bar item, no preferences window. Settings sit behind a
 gear in the open notch and are saved to one JSON file; **Quit Peal** is at the
 bottom of them.
 
-> **Status: early, and built from source.** Peal works and is in daily use, but
-> there are no signed releases yet, and the accessibility pass is still to
-> come. See [ROADMAP.md](ROADMAP.md).
+> **Status: early.** Peal works and is in daily use, but releases are ad-hoc
+> signed rather than signed with an Apple Developer ID, and the accessibility
+> pass is still to come. See [ROADMAP.md](ROADMAP.md).
 
 ## What it looks like
 
@@ -57,29 +57,35 @@ The Music tab is a small player: art, track, a progress bar, and play/pause,
 next and previous. On screens without a notch, arrivals drop in as a pill under
 the menu bar instead.
 
-## Requirements
-
-- macOS 13 or later. A notched MacBook gets the full notch; other screens get
-  the pill.
-- Xcode Command Line Tools (`xcode-select --install`).
-- A Rust toolchain via [rustup](https://rustup.rs). `rust-toolchain.toml` pins
-  the version, and rustup fetches it on the first build.
-- Optional: [Claude Code](https://claude.com/claude-code) and the Spotify
-  desktop app. Each half works without the other.
-
 ## Install
 
+macOS 13 or later. A notched MacBook gets the full notch; other screens get
+the pill. Claude Code and the Spotify desktop app are optional: each half works
+without the other.
+
 ```sh
-git clone https://github.com/kerimspahic/peal
-cd peal && ./build.sh install
+curl -fsSL https://raw.githubusercontent.com/kerimspahic/peal/main/install.sh | sh
 ```
 
-`build.sh` builds both binaries and assembles and ad-hoc signs
-`build/Peal.app`. With `install` it also copies the app to `~/Applications`,
-links `peal` into `~/.local/bin`, and starts it. On first launch Peal registers
-itself as a login item and asks for notification permission.
+The script downloads the latest release (one app for Apple silicon and Intel),
+checks it against its SHA-256, installs it to `~/Applications`, links `peal`
+into `~/.local/bin`, adds the Claude Code hooks and starts Peal. On first
+launch Peal registers itself as a login item and asks for notification
+permission. Start a new Claude Code session to see it in the notch: sessions
+already open don't have the hooks.
 
-Make sure `~/.local/bin` is on your `PATH`, then add the Claude Code hooks:
+Run the same line again to update. To have Claude Code set it up, give it this
+README's link and ask it to install Peal.
+
+The release isn't signed with an Apple Developer ID. Downloaded with `curl`
+it opens normally, but if you download `Peal.zip` from the releases page in a
+browser, macOS blocks it; clear the flag with
+`xattr -dr com.apple.quarantine ~/Applications/Peal.app`.
+
+### Adding the hooks
+
+The installer runs this for you when Claude Code is installed. If you install
+Claude Code later, run it then:
 
 ```sh
 peal install-hooks
@@ -87,7 +93,23 @@ peal install-hooks
 
 This backs up `~/.claude/settings.json`, adds Peal's handler to the eight hook
 events it uses, leaves every other hook alone, and prints what changed. Running
-it again changes nothing. Start a new Claude Code session to pick them up.
+it again changes nothing.
+
+### From source
+
+Needs the Xcode Command Line Tools (`xcode-select --install`) and
+[rustup](https://rustup.rs); `rust-toolchain.toml` pins the Rust version and
+rustup fetches it on the first build.
+
+```sh
+git clone https://github.com/kerimspahic/peal
+cd peal && ./build.sh install
+peal install-hooks
+```
+
+`build.sh` builds both binaries and assembles and ad-hoc signs
+`build/Peal.app`. With `install` it also copies the app to `~/Applications`,
+links `peal` into `~/.local/bin`, and starts it.
 
 ## Usage
 
@@ -198,14 +220,13 @@ it had.
 ## Uninstall
 
 ```sh
-pkill -x peal-agent
-rm -rf ~/Applications/Peal.app ~/.local/bin/peal
-rm -rf ~/.config/peal ~/Library/Caches/Peal ~/Library/Application\ Support/Peal
+curl -fsSL https://raw.githubusercontent.com/kerimspahic/peal/main/install.sh | sh -s -- --uninstall
 ```
 
-Then remove the `peal hook` entries from `~/.claude/settings.json` (or restore
-the `settings.json.peal-backup-*` file next to it), and remove Peal from
-System Settings › General › Login Items if it's still listed.
+This takes Peal's hooks out of `~/.claude/settings.json` (backing it up first),
+quits Peal, and deletes the app, the `peal` link, and Peal's config, cache and
+state. Remove Peal from System Settings › General › Login Items if it's still
+listed there.
 
 ## Development
 

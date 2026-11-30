@@ -1,0 +1,30 @@
+name: Release
+
+# Push a tag that matches the version in Cargo.toml, e.g. `git tag v0.1.0 &&
+# git push origin v0.1.0`, and this attaches Peal.zip and its checksum to a
+# GitHub release, which install.sh downloads.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || {
+            echo "tag $GITHUB_REF_NAME doesn't match Cargo.toml's $version"
+            exit 1
+          }
+      - run: cargo test --locked
+      - run: ./build.sh release
+      - run: codesign --verify --deep --strict build/Peal.app
+      - run: gh release create "$GITHUB_REF_NAME" build/Peal.zip build/Peal.zip.sha256 --title "Peal $GITHUB_REF_NAME" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -15,7 +15,8 @@ use peal_proto::{
 const USAGE: &str = "usage:
   peal notify --title <text> [--source <name>] [--subtitle <text>] [--body <text>]
   peal hook < hook.json
-  peal install-hooks";
+  peal install-hooks
+  peal uninstall-hooks";
 
 fn main() -> ExitCode {
     // Lossy, not `args()`: that panics on an argument that isn't UTF-8.
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("install-hooks") => report(install::run()),
+        Some("uninstall-hooks") => report(install::uninstall()),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
