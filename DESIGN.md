@@ -74,8 +74,11 @@ with no banner and no sound. If history is ever wanted, that is the switch.
 whose `safeAreaInsets.top` is 0 gets its own pill panel: 360 × 52 pt, centred
 just under that screen's menu bar (the top of `visibleFrame`). An arrival drops
 in from under the menu bar on a spring, stays as long as the notch's arrival, then rises and fades away,
-and the panel is ordered out. With Reduce Motion it only fades. It ignores the
-mouse. The notch and every pill show the same arrival at once, and the sound
+and the panel is ordered out. With Reduce Motion it only fades. A click on it
+does what a click on the banner would: it brings the session's window (and, in
+the extension, its tab) or Spotify forward, and every pill rises away. An
+arrival with nowhere to go (`peal notify`) ignores the mouse. A click on the
+notch's own arrival does the same. The notch and every pill show the same arrival at once, and the sound
 plays once, from the caller, not per surface. The pill shows no live state: a
 permanent wing over another screen's content would cost more than it tells.
 "Banners only" turns the pills off. While the notch is showing an arrival, no
@@ -215,7 +218,11 @@ themed" for what's inside the notch only. A black closed notch reads as the
 hardware; a tinted one reads as a sticker. `theme.rs` holds each palette as
 plain values, and Hardware, the default, is the old look. Glass cuts the black
 shape back to the camera's row with a mask, so the glass under the panel sees
-the desktop rather than the black.
+the desktop rather than the black. The glass overhangs the window on every side, with a
+black band over it across the camera's row, so its own rim and rounded corners
+never show: the shape is the only edge. The black below the camera line
+crossfades with the glass, so an opening panel is never empty and a closing
+one never snaps to black.
 
 **Wing contents use layers, not views.** The label is a `CATextLayer` with the
 system font at 11 pt semibold. At 12 pt, "2 waiting" needs a wing of about
@@ -388,9 +395,6 @@ bundle second. `./build.sh install` also copies the app to `~/Applications` and
 symlinks `peal` into `~/.local/bin`. CI runs fmt, clippy, the tests and the
 bundle build on every push.
 
-Measured on the first build (a skeleton that only receives messages): the CLI is
-about 380 KB and links no frameworks; a notify round trip takes about 4 ms; the
-idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 `./build.sh release` builds for `aarch64-apple-darwin` and `x86_64-apple-darwin`,
 joins each binary with `lipo`, and zips the app as `build/Peal.zip` with its
 SHA-256 beside it; the version in `Info.plist` comes from `Cargo.toml`. Pushing a
@@ -401,6 +405,9 @@ runs `peal install-hooks`. There is no Developer ID: a file `curl` downloads has
 no quarantine flag, so Gatekeeper never checks the ad-hoc signature. A browser
 download does get the flag and is blocked.
 
+Measured on the first build (a skeleton that only receives messages): the CLI is
+about 380 KB and links no frameworks; a notify round trip takes about 4 ms; the
+idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 
 ### Performance budget
 

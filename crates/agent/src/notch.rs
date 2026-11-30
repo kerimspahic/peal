@@ -92,6 +92,8 @@ const ROW_STAGGER: f64 = 0.03;
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
 const CANVAS_HEIGHT: CGFloat = 720.0;
+/// Comfortably wider than the rim Liquid Glass draws at its own edge.
+const GLASS_OVERHANG: CGFloat = 40.0;
 /// The most lines a row's command or question wraps to, room permitting.
 const DETAIL_LINES: isize = 6;
 /// Laid out at most; anything longer is cut, and can't be allowed.
@@ -526,6 +528,19 @@ impl StatusLayers {
     }
 }
 
+/// The glass behind an open panel, and the mask that cuts the black shape
+/// back to the camera's row while it shows.
+struct Backdrop {
+    view: Retained<NSView>,
+    mask: Retained<CALayer>,
+    /// The black below the camera line, in the mask: faded out under the glass.
+    below: Retained<CALayer>,
+    on: bool,
+    /// Bumped on every change, so a fade-out that finishes after the panel
+    /// has opened again leaves the glass in place.
+    generation: Rc<Cell<u64>>,
+}
+
 pub struct Notch {
     mtm: MainThreadMarker,
     panel: Retained<PealPanel>,
@@ -536,7 +551,7 @@ pub struct Notch {
     clip_mask: Retained<CAShapeLayer>,
     content: Option<(Retained<NSView>, Mode)>,
     /// Liquid Glass behind an open panel, in the Glass theme.
-    backdrop: Option<Retained<NSView>>,
+    backdrop: Option<Backdrop>,
     actions: Retained<Actions>,
     shape: Retained<CAShapeLayer>,
     icon: Retained<CALayer>,
@@ -565,6 +580,8 @@ pub struct Notch {
     /// When the arrival folds, and since when hovering has held it down.
     arrival_due: Instant,
     arrival_held: Option<Instant>,
+    /// Where a click on the arrival takes you.
+    arrival_target: Option<Activate>,
     countdown: Option<Retained<CALayer>>,
     /// Bumped on every transition, so a collapse that finishes after the
     /// notch has grown again doesn't shrink or hide it.
@@ -732,6 +749,7 @@ impl Notch {
             arrival: 0,
             arrival_due: Instant::now(),
             arrival_held: None,
+            arrival_target: None,
             countdown: None,
             generation: Rc::default(),
             elapsed: None,
@@ -746,7 +764,7 @@ impl Notch {
         notch.clip_mask.setPath(Some(&path));
         notch.show_wings(false);
         notch.place_window(body);
-        notch.panel.setIgnoresMouseEvents(true);
+        notch.panel.setIgnoresMouseEvents(notch.ignores_mouse(true));
         notch.panel.orderFrontRegardless();
         crate::space::pin(&notch.panel);
         Some(notch)
@@ -763,6 +781,9 @@ impl Notch {
             return;
         }
         self.config = config.clone();
+        if self.mode == Mode::Closed && self.is_idle(self.body) {
+            self.panel.setIgnoresMouseEvents(self.ignores_mouse(true));
+        }
         self.restyle();
         if self.mode == Mode::Settings {
             self.show_settings();
@@ -805,7 +826,17 @@ impl Notch {
                 self.release_arrival();
             }
             Event::Clicked => {
-                if self.config.notch.open_on != OpenOn::Shortcut && self.can_open() {
+                if self.mode == Mode::Arrival
+                    && let Some(target) = self.arrival_target.take()
+                {
+                    self.mode = Mode::Closed;
+                    self.show_closed();
+                    return Some(Effect::Activate(target));
+                }
+                if self.config.notch.open_on != OpenOn::Shortcut
+                    && !self.is_open()
+                    && self.over_wings()
+                {
                     self.open(None);
                 }
             }
@@ -861,6 +892,7 @@ impl Notch {
         let hold = arrival_time(banner.origin);
         self.arrival_due = Instant::now() + hold;
         self.arrival_held = None;
+        self.arrival_target = banner.activate.clone();
         let picture = picture(banner, &self.claude_glyph, &self.default_glyph);
         let body = Body {
             width: ARRIVAL_WIDTH,
@@ -930,13 +962,25 @@ impl Notch {
     pub fn settled(&mut self, generation: u64) {
         if generation == self.generation.get() {
             self.place_window(self.body);
-            let idle = self.body.width <= self.notch_width && self.body.height <= self.height;
-            self.panel.setIgnoresMouseEvents(idle);
+            self.panel
+                .setIgnoresMouseEvents(self.ignores_mouse(self.is_idle(self.body)));
         }
     }
 
     fn can_open(&self) -> bool {
         !self.is_open() && self.model != NotchModel::Idle && self.over_wings()
+    }
+
+    fn is_idle(&self, body: Body) -> bool {
+        body.width <= self.notch_width && body.height <= self.height
+    }
+
+    /// The bare notch takes a click, to open with nothing going on, unless
+    /// only the shortcut opens it. It sits over the camera housing, so
+    /// there's nothing underneath to click. Hovering it never opens: the
+    /// cursor crosses it on the way to the menu bar.
+    fn ignores_mouse(&self, idle: bool) -> bool {
+        idle && self.config.notch.open_on == OpenOn::Shortcut
     }
 
     fn open(&mut self, tab: Option<Tab>) {
@@ -1296,43 +1340,99 @@ impl Notch {
 
     /// In the Glass theme the open panel is glass below the camera line. The
     /// black shape is cut back to that line so the glass sees the desktop,
-    /// not the black; the camera's own row stays black.
+    /// not the black; the camera's own row stays black. The black below the
+    /// line crossfades with the glass, so the panel is never empty on the
+    /// way open nor snaps to black on the way closed.
     fn show_backdrop(&mut self, on: bool) {
+        if self
+            .backdrop
+            .as_ref()
+            .map_or(!on, |backdrop| backdrop.on == on)
+        {
+            return;
+        }
+        let backdrop = match self.backdrop.take() {
+            Some(backdrop) => backdrop,
+            None => self.backdrop(),
+        };
+        let backdrop = self.backdrop.insert(Backdrop { on, ..backdrop });
+        backdrop.generation.set(token());
+        let generation = backdrop.generation.get();
+        let (view, mask, below) = (&backdrop.view, &backdrop.mask, &backdrop.below);
+
+        CATransaction::begin();
         if on {
-            let backdrop = self.backdrop.get_or_insert_with(|| {
-                let frame = rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT - self.height);
-                let glass =
-                    NSGlassEffectView::initWithFrame(NSGlassEffectView::alloc(self.mtm), frame);
-                glass.setWantsLayer(true);
-                Retained::into_super(glass)
-            });
-            if unsafe { backdrop.superview() }.is_none() {
-                self.clip.addSubview_positioned_relativeTo(
-                    backdrop,
-                    NSWindowOrderingMode::Below,
-                    None,
-                );
-                if let Some(layer) = backdrop.layer() {
-                    layer.addAnimation_forKey(
-                        &fade(0.0, 1.0, CONTENT_DELAY, CONTENT_IN),
-                        Some(ns_string!("fade")),
-                    );
-                }
+            if unsafe { view.superview() }.is_none() {
+                self.clip
+                    .addSubview_positioned_relativeTo(view, NSWindowOrderingMode::Below, None);
             }
-            let band = CALayer::new();
-            band.setFrame(rect(
-                0.0,
-                CANVAS_HEIGHT - self.height,
-                CANVAS_WIDTH,
-                self.height,
-            ));
-            band.setBackgroundColor(Some(&rgb(0x000000)));
-            unsafe { self.shape.setMask(Some(&band)) };
+            unsafe { self.shape.setMask(Some(mask)) };
+            crossfade(view, 1.0, CONTENT_DELAY, CONTENT_IN);
+            crossfade_layer(below, 0.0, CONTENT_DELAY, CONTENT_IN);
         } else {
-            unsafe { self.shape.setMask(None) };
-            if let Some(backdrop) = &self.backdrop {
-                backdrop.removeFromSuperview();
-            }
+            let done = {
+                let (view, shape) = (view.clone(), self.shape.clone());
+                let counter = backdrop.generation.clone();
+                RcBlock::new(move || {
+                    if counter.get() == generation {
+                        view.removeFromSuperview();
+                        unsafe { shape.setMask(None) };
+                    }
+                })
+            };
+            unsafe { CATransaction::setCompletionBlock(Some(&done)) };
+            crossfade(view, 0.0, 0.0, CONTENT_OUT);
+            crossfade_layer(below, 1.0, 0.0, CONTENT_OUT);
+        }
+        CATransaction::commit();
+    }
+
+    /// The glass overhangs the window on every side, so its own rim and
+    /// rounded corners are never on screen: the shape's mask is the only edge.
+    /// A black band covers it across the camera's row.
+    fn backdrop(&self) -> Backdrop {
+        let view = NSView::initWithFrame(
+            NSView::alloc(self.mtm),
+            rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT),
+        );
+        view.setWantsLayer(true);
+        view.setClipsToBounds(false);
+        view.setAlphaValue(0.0);
+        let glass = NSGlassEffectView::initWithFrame(
+            NSGlassEffectView::alloc(self.mtm),
+            rect(
+                -GLASS_OVERHANG,
+                -GLASS_OVERHANG,
+                CANVAS_WIDTH + 2.0 * GLASS_OVERHANG,
+                CANVAS_HEIGHT + 2.0 * GLASS_OVERHANG,
+            ),
+        );
+        glass.setWantsLayer(true);
+        view.addSubview(&glass);
+        let camera_row = rect(0.0, CANVAS_HEIGHT - self.height, CANVAS_WIDTH, self.height);
+        let band = NSView::initWithFrame(NSView::alloc(self.mtm), camera_row);
+        band.setWantsLayer(true);
+        if let Some(layer) = band.layer() {
+            layer.setBackgroundColor(Some(&rgb(0x000000)));
+        }
+        view.addSubview(&band);
+
+        let mask = CALayer::new();
+        mask.setFrame(rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT));
+        let row = CALayer::new();
+        row.setFrame(camera_row);
+        row.setBackgroundColor(Some(&rgb(0x000000)));
+        mask.addSublayer(&row);
+        let below = CALayer::new();
+        below.setFrame(rect(0.0, 0.0, CANVAS_WIDTH, CANVAS_HEIGHT - self.height));
+        below.setBackgroundColor(Some(&rgb(0x000000)));
+        mask.addSublayer(&below);
+        Backdrop {
+            view,
+            mask,
+            below,
+            on: false,
+            generation: Rc::default(),
         }
     }
 
@@ -1343,7 +1443,7 @@ impl Notch {
         self.body = to;
         self.generation.set(token());
         let generation = self.generation.get();
-        let idle = to.width <= self.notch_width && to.height <= self.height;
+        let idle = self.is_idle(to);
 
         self.place_window(Body {
             width: from.width.max(to.width),
@@ -1353,7 +1453,8 @@ impl Notch {
         // While a shape shrinks, the window is still the larger size; clicks
         // there belong to the app underneath, not to a panel that is closing.
         let shrinking = to.width < from.width || to.height < from.height;
-        self.panel.setIgnoresMouseEvents(idle || shrinking);
+        self.panel
+            .setIgnoresMouseEvents(shrinking || self.ignores_mouse(idle));
         if !idle {
             without_actions(|| self.shape.setOpacity(1.0));
         }
@@ -3299,6 +3400,24 @@ fn fade_in(view: &NSView, scale: CGFloat) {
 
 /// Fades the old screen out, then removes it. It is already behind the new
 /// one, which takes the clicks.
+/// Fades from wherever it is on screen, so an interrupted fade turns back
+/// rather than jumping.
+fn crossfade(view: &NSView, to: f32, delay: f64, duration: f64) {
+    let Some(layer) = view.layer() else {
+        view.setAlphaValue(to.into());
+        return;
+    };
+    let from = on_screen_opacity(&layer);
+    view.setAlphaValue(to.into());
+    layer.addAnimation_forKey(&fade(from, to, delay, duration), Some(ns_string!("fade")));
+}
+
+fn crossfade_layer(layer: &CALayer, to: f32, delay: f64, duration: f64) {
+    let from = on_screen_opacity(layer);
+    without_actions(|| layer.setOpacity(to));
+    layer.addAnimation_forKey(&fade(from, to, delay, duration), Some(ns_string!("fade")));
+}
+
 fn fade_away(view: Retained<NSView>) {
     let Some(layer) = view.layer() else {
         view.removeFromSuperview();
@@ -3594,6 +3713,10 @@ fn ns_color(hex: u32) -> Retained<NSColor> {
 }
 
 /// The path as drawn right now, mid-animation or not.
+fn on_screen_opacity(layer: &CALayer) -> f32 {
+    unsafe { layer.presentationLayer() }.map_or(layer.opacity(), |shown| shown.opacity())
+}
+
 fn on_screen_path(layer: &CAShapeLayer) -> Option<Retained<CGPath>> {
     let shown = unsafe { layer.presentationLayer() }
         // The presentation copy of a shape layer is a shape layer.

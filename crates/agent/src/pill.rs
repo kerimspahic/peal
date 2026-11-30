@@ -10,12 +10,13 @@ use std::rc::Rc;
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2::runtime::NSObjectProtocol;
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSFont, NSFontWeightBold, NSFontWeightRegular, NSGlassEffectView,
-    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSScreen, NSTextField, NSView,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowStyleMask, NSWorkspace,
+    NSBackingStoreType, NSColor, NSEvent, NSFont, NSFontWeightBold, NSFontWeightRegular,
+    NSGlassEffectView, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSPanel, NSScreen,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::CGFloat;
 use objc2_foundation::{NSNumber, NSString, ns_string};
@@ -24,7 +25,7 @@ use objc2_quartz_core::{
     kCAMediaTimingFunctionEaseIn,
 };
 
-use crate::banner::Banner;
+use crate::banner::{Activate, Banner};
 use crate::notch::{self, ARRIVAL_WIDTH, rect};
 
 const HEIGHT: CGFloat = 52.0;
@@ -32,6 +33,34 @@ const GAP: CGFloat = 8.0;
 /// How far above its resting place the pill starts, hidden by the window's
 /// top edge, so it drops out from under the menu bar.
 const RISE: CGFloat = HEIGHT + GAP;
+
+define_class!(
+    /// The pill's content: a click takes you to what it announced. Its
+    /// identifier is the pill's index.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealPillView"]
+    struct PillView;
+
+    unsafe impl NSObjectProtocol for PillView {}
+
+    impl PillView {
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
+            if let Some(index) = id.and_then(|id| id.to_string().parse().ok()) {
+                crate::pill_clicked(index);
+            }
+        }
+
+        // Peal is never the active app, so without this the first click
+        // would only bring the window forward.
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+    }
+);
 
 pub struct Pill {
     mtm: MainThreadMarker,
@@ -43,6 +72,8 @@ pub struct Pill {
     default_glyph: Option<Retained<NSImage>>,
     index: usize,
     arrival: u64,
+    /// Where a click on the arrival takes you.
+    target: Option<Activate>,
     /// Bumped per arrival, so a pill rising away from an old one doesn't hide
     /// the next.
     generation: Rc<Cell<u64>>,
@@ -103,6 +134,7 @@ impl Pill {
             default_glyph: glyph("default.png"),
             index,
             arrival: 0,
+            target: None,
             generation: Rc::default(),
         }
     }
@@ -122,6 +154,8 @@ impl Pill {
             }
         }
         self.content = Some(content);
+        self.target = banner.activate.clone();
+        self.panel.setIgnoresMouseEvents(self.target.is_none());
         self.panel.orderFrontRegardless();
         crate::space::pin(&self.panel);
         self.drop_in();
@@ -133,6 +167,20 @@ impl Pill {
 
     pub fn done(&mut self, arrival: u64) {
         if arrival == self.arrival {
+            self.rise_away();
+        }
+    }
+
+    /// The pill was clicked: it rises away, and hands back where to go.
+    pub fn take_target(&mut self) -> Option<Activate> {
+        let target = self.target.take()?;
+        self.rise_away();
+        Some(target)
+    }
+
+    /// Another surface answered the click: this one goes too.
+    pub fn dismiss(&mut self) {
+        if self.target.take().is_some() {
             self.rise_away();
         }
     }
@@ -166,6 +214,7 @@ impl Pill {
     }
 
     fn rise_away(&self) {
+        self.panel.setIgnoresMouseEvents(true);
         let Some(layer) = self.effect.layer() else {
             return;
         };
@@ -206,10 +255,11 @@ impl Pill {
     }
 
     fn content_view(&self, title: &str, line: &str, picture: Option<&NSImage>) -> Retained<NSView> {
-        let view = NSView::initWithFrame(
-            NSView::alloc(self.mtm),
-            rect(0.0, 0.0, ARRIVAL_WIDTH, HEIGHT),
-        );
+        let frame = rect(0.0, 0.0, ARRIVAL_WIDTH, HEIGHT);
+        let view: Retained<PillView> =
+            unsafe { msg_send![PillView::alloc(self.mtm), initWithFrame: frame] };
+        let index = NSString::from_str(&self.index.to_string());
+        let _: () = unsafe { msg_send![&*view, setIdentifier: &*index] };
         let art =
             NSImageView::initWithFrame(NSImageView::alloc(self.mtm), rect(9.0, 9.0, 34.0, 34.0));
         art.setImage(picture);
@@ -227,7 +277,7 @@ impl Pill {
         let secondary = self.label(line, 12.0, false, &NSColor::secondaryLabelColor());
         secondary.setFrame(rect(52.0, 9.0, text_width, 16.0));
         view.addSubview(&secondary);
-        view
+        Retained::into_super(view)
     }
 
     /// System label colours, not the notch's fixed ones: glass takes on what

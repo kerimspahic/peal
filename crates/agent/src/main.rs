@@ -413,6 +413,20 @@ fn announce_in(app: &mut App, mut banner: Banner) {
     }
 }
 
+/// A click on a pill takes you to what it announced. Every other pill goes
+/// with it, since they all showed the same news.
+pub fn pill_clicked(index: usize) {
+    with_app(|app| {
+        let Some(target) = app.pills.get_mut(index).and_then(|pill| pill.take_target()) else {
+            return;
+        };
+        for pill in &mut app.pills {
+            pill.dismiss();
+        }
+        notifier::activate(&target);
+    });
+}
+
 pub fn pill_done(index: usize, arrival: u64) {
     with_app(|app| {
         if let Some(pill) = app.pills.get_mut(index) {

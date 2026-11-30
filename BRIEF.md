@@ -40,7 +40,7 @@ Both wings lay out from their outer edge, 8 pt in, on one centre line, so the
 two sides mirror each other. Counts use tabular figures. When the words don't
 fit beside the camera (`12 working`), the count stands alone.
 
-**Opened** (on hover or click, set in settings): a panel about 580 pt wide with
+**Opened** (on hover or click, set in settings; a click on the bare notch opens it too, with nothing going on): a panel about 580 pt wide with
 `Claude Code` and `Music` tabs, a gear and a close chevron.
 
 - **Claude tab:** one row per session, with glyph, `project · session title`, and
@@ -130,7 +130,8 @@ These are the **Hardware** theme, the default. The others:
   than black: 360 × 52 pt, fully rounded, art or glyph in a 34 pt circle, the
   title in bold 13 pt and the line under it in 12 pt, in the system label
   colours. It stays as long as the notch's arrival would, then rises away. It
-  carries no live state.
+  carries no live state. Clicking it, or the notch's own arrival, goes to the
+  session, as clicking its row does.
   Alternatively, those displays show banners only.
 - **Touch targets:** at least 44 pt for playback controls, 32 pt for the pill
   buttons in rows.
