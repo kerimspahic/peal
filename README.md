@@ -40,7 +40,7 @@ working, clay means one needs you, a grey check means one just finished. The
 right wing is Claude's whenever a session is live; with music playing, the album
 art and a level meter share the left one.
 
-![The notch at rest, with one session waiting](docs/screenshots/wings-waiting.png)
+![The notch at rest: one session waiting, one working](docs/screenshots/wings-waiting.png)
 
 Hover over the wings and it opens. The Claude Code tab lists every session:
 waiting first, oldest at the top, then working, then finished. A permission
