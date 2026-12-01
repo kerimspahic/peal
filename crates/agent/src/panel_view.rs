@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use peal_proto::APPROVAL_WAIT;
 
+use crate::config::Rule;
+use crate::guard::Lane;
 use crate::store::{MusicRow, PanelModel, SessionRow, SessionState};
 
 /// Full rows, for sessions waiting or working. Finished ones are compact,
@@ -51,6 +53,10 @@ pub struct RowView {
     pub request: Option<u64>,
     /// Finished: one line, name, title and status.
     pub compact: bool,
+    /// Guard's lane for the request, and whether Allow needs Touch ID.
+    pub guard: Option<String>,
+    /// What a request that can't be undone would lose.
+    pub loses: Option<String>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -195,6 +201,14 @@ fn row(session: &SessionRow) -> RowView {
         open_label: session.host.as_deref().map(open_label),
         request: session.request,
         compact: session.state == SessionState::Finished,
+        guard: session.guard.as_ref().map(|note| {
+            let lane = note.lane.map_or("Unsorted", Lane::label);
+            match note.rule {
+                Rule::TouchId => format!("{lane} · Touch ID"),
+                _ => lane.to_string(),
+            }
+        }),
+        loses: session.guard.as_ref().and_then(|note| note.loses.clone()),
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
                 "under a minute left".into()
@@ -317,6 +331,7 @@ mod tests {
             approval: None,
             request: None,
             waits: 1,
+            guard: None,
         }
     }
 

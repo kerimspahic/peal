@@ -59,10 +59,18 @@ working counts on the left and a gear and a close chevron on the right; the
   `3 min left`. Waiting rows sort oldest first, and the shortcut lands on the
   oldest one it can answer, marked with a grey outline. The tab carries a clay
   count while anything waits; the Music tab shows a small meter while a track
-  plays.
+  plays. Several requests in one session (a subagent beside the main agent)
+  queue: the row shows the oldest and says `2 requests`. A request's
+  approval bar names its Guard lane beside Deny (`Looks`, `Can't undo · Touch
+  ID`, `Unsorted`), and a request that can't be undone says what it would
+  lose, in clay, above the bar. Waiting and working sessions get full rows (up
+  to four); finished ones fold into one-line rows (up to six, while the
+  canvas has room), and the rest are counted.
 - **Music tab:** 112 pt art, track, `artist · album`, a progress bar with times,
   previous / play-pause / next, and **Open Spotify**.
-- **Settings** (behind the gear, in the panel's place, with **Done**): three
+- **Settings** (behind the gear, in the panel's place, with **Done**, and a
+  General / Guard switch in the header; Guard has one row per lane with
+  Allow / Ask / Touch ID, Can't undo offering only the last two): three
   source tiles with a switch each (Spotify, Claude Code, other scripts; a tile
   dims while off); "Opens when you" as a segmented control (Hover, Click,
   Shortcut); the look (a theme popup, and whether Allow takes the system

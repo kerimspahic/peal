@@ -46,7 +46,8 @@ use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
 use crate::claude::Kind;
-use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Switch, Theme};
+use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
+use crate::guard::Lane;
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
 use crate::store::{Left, NotchModel, PanelModel, Right, SessionRow, SessionState, Status};
 use crate::theme::{self, Fill, Paint, Palette};
@@ -86,6 +87,8 @@ const PANEL_RADIUS: CGFloat = 26.0;
 const ROW_HEAD: CGFloat = 58.0;
 const COMPACT_ROW: CGFloat = 38.0;
 const COMPACT_GAP: CGFloat = 6.0;
+/// Under a request that can't be undone: what it would lose.
+const LOSES_LINE: CGFloat = 20.0;
 /// The model and subagent chips beside a row's name.
 const CHIP_HEIGHT: CGFloat = 18.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
@@ -181,6 +184,10 @@ pub enum Action {
     NoNotch(usize),
     Sound(usize, usize),
     Preview(usize),
+    /// General, or Guard.
+    SettingsPage(usize),
+    /// A lane, and the rule picked for it.
+    Guard(usize, usize),
     Reveal,
     Quit,
 }
@@ -211,6 +218,15 @@ const SOUND_KINDS: [Kind; 5] = [
 const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
 const NO_NOTCH: [NoNotch; 2] = [NoNotch::Pill, NoNotch::Banners];
 const ACCENTS: [Accent; 2] = [Accent::Theme, Accent::System];
+
+/// The choices a lane offers, in segment order. What can't be undone is
+/// never allowed unasked, so it doesn't offer Allow.
+fn guard_rules(lane: Lane) -> &'static [Rule] {
+    match lane {
+        Lane::CantUndo => &[Rule::Ask, Rule::TouchId],
+        _ => &[Rule::Allow, Rule::Ask, Rule::TouchId],
+    }
+}
 
 fn sound_choices() -> impl Iterator<Item = &'static str> {
     std::iter::once(config::NO_SOUND).chain(config::SOUNDS.iter().copied())
@@ -457,6 +473,17 @@ define_class!(
         fn pick_accent(&self, sender: &NSSegmentedControl) {
             crate::notch_event(Event::Action(Action::Accent(sender.selectedSegment().max(0) as usize)));
         }
+        #[unsafe(method(pickSettingsPage:))]
+        fn pick_settings_page(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::SettingsPage(sender.selectedSegment().max(0) as usize)));
+        }
+        #[unsafe(method(pickGuard:))]
+        fn pick_guard(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::Guard(
+                sender.tag().max(0) as usize,
+                sender.selectedSegment().max(0) as usize,
+            )));
+        }
         #[unsafe(method(pickNoNotch:))]
         fn pick_no_notch(&self, sender: &NSSegmentedControl) {
             crate::notch_event(Event::Action(Action::NoNotch(sender.selectedSegment().max(0) as usize)));
@@ -609,6 +636,8 @@ pub struct Notch {
     /// settings, whose popups and switches want a key window.
     keyboard: bool,
     config: Config,
+    /// Which settings page shows: 0 is General, 1 is Guard.
+    settings_page: usize,
 }
 
 impl Notch {
@@ -784,6 +813,7 @@ impl Notch {
             too_long: Vec::new(),
             keyboard: false,
             config: Config::default(),
+            settings_page: 0,
         };
         let path = notch.path(body);
         notch.shape.setPath(Some(&path));
@@ -1176,6 +1206,15 @@ impl Notch {
                 return effect;
             }
             Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
+            Action::SettingsPage(page) => {
+                self.settings_page = page.min(1);
+                self.show_settings();
+            }
+            Action::Guard(lane, choice) => {
+                let lane = *Lane::ALL.get(lane)?;
+                let rule = *guard_rules(lane).get(choice)?;
+                return self.change(Change::Guard(lane, rule));
+            }
             Action::Reveal => return Some(Effect::RevealConfig),
             Action::Quit => return Some(Effect::Quit),
         }
@@ -1328,7 +1367,11 @@ impl Notch {
     fn show_settings(&mut self) {
         self.mode = Mode::Settings;
         self.selected = None;
-        let (content, height) = self.settings_view();
+        let (content, height) = if self.settings_page == 1 {
+            self.guard_view()
+        } else {
+            self.settings_view()
+        };
         self.set_content(Some((content, Mode::Settings)));
         self.show_wings(false);
         self.transition(Body {
@@ -2262,6 +2305,7 @@ impl Notch {
                     + 8.0
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
                     + if row.approval.is_some() { 44.0 } else { 0.0 }
+                    + if row.loses.is_some() { LOSES_LINE } else { 0.0 }
             })
             .sum::<CGFloat>()
             + if view.more > 0 { 16.0 } else { 0.0 };
@@ -2294,6 +2338,9 @@ impl Notch {
             }
             if row.approval.is_some() {
                 height += 44.0;
+            }
+            if row.loses.is_some() {
+                height += LOSES_LINE;
             }
             y -= height;
             let selected = view.selected == Some(index);
@@ -2478,21 +2525,49 @@ impl Notch {
             );
             mark(&deny, &row.id, row.request);
             view.addSubview(&deny);
+            let left_w = text_width(&approval.left, &self.font(12.0, Weight::Regular)) + 6.0;
+            let left_x = w - 14.0 - 22.0 - left_w;
             let left = self.label(
                 &approval.left,
                 12.0,
                 Weight::Regular,
                 p.secondary,
-                rect(w - 14.0 - 22.0 - 150.0, bottom + 8.0, 150.0, 16.0),
+                rect(left_x, bottom + 8.0, left_w, 16.0),
             );
             left.setAlignment(NSTextAlignment::Right);
             view.addSubview(&left);
+            // A cut command already says to answer it in the editor.
+            if let Some(guard) = row.guard.as_ref().filter(|_| !cut) {
+                let guard_x = deny_x + 64.0 + 12.0;
+                let label = self.label(
+                    guard,
+                    12.0,
+                    Weight::Semibold,
+                    if row.loses.is_some() {
+                        p.waiting_text
+                    } else {
+                        p.secondary
+                    },
+                    rect(guard_x, bottom + 8.0, left_x - 12.0 - guard_x, 16.0),
+                );
+                view.addSubview(&label);
+            }
             view.addSubview(&self.countdown_ring(
                 approval.fraction,
                 approval.seconds,
                 rect(w - 14.0 - 14.0, bottom + 9.0, 14.0, 14.0),
             ));
             bottom += 44.0;
+        }
+        if let Some(loses) = &row.loses {
+            view.addSubview(&self.label(
+                loses,
+                12.0,
+                Weight::Regular,
+                p.waiting_text,
+                rect(60.0, bottom, w - 60.0 - 14.0, 16.0),
+            ));
+            bottom += LOSES_LINE;
         }
         if let Some((text, text_height, _)) = detail {
             let code_w = w - 56.0 - 14.0;
@@ -2817,21 +2892,20 @@ impl Notch {
     /// The board from the settings mock-up, in native controls: sources,
     /// how it opens, Claude Code's switches, sounds, and screens without a
     /// notch. Every control writes through [`Notch::change`].
-    fn settings_view(&self) -> (Retained<NSView>, CGFloat) {
-        let config = &self.config;
-        let content = self.blank_canvas();
-        let left = EAR + 16.0;
-        let width = PANEL_WIDTH - 32.0;
-        let column = (width - 10.0) / 2.0;
-        let right = left + column + 10.0;
-        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
-
+    /// The title, General / Guard, and Done: the same on both pages.
+    fn settings_header(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) {
         content.addSubview(&self.label(
             "Settings",
             13.0,
             Weight::Bold,
             self.palette.primary,
-            rect(left + 4.0, y + 5.0, 200.0, 18.0),
+            rect(left + 4.0, y + 5.0, 100.0, 18.0),
+        ));
+        content.addSubview(&self.segmented(
+            &["General", "Guard"],
+            self.settings_page,
+            sel!(pickSettingsPage:),
+            rect(left + (width - 180.0) / 2.0, y + 1.0, 180.0, 26.0),
         ));
         content.addSubview(&self.pill_button(
             "Done",
@@ -2840,6 +2914,104 @@ impl Notch {
             self.palette.primary,
             rect(left + width - 64.0, y, 64.0, 28.0),
         ));
+    }
+
+    /// One row per lane: what falls in it, and what Allow does there.
+    fn guard_view(&self) -> (Retained<NSView>, CGFloat) {
+        let p = self.palette;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
+
+        y -= 28.0;
+        content.addSubview(&self.section(
+            "When a request reaches the notch",
+            rect(left + 4.0, y, width, 14.0),
+        ));
+        let row_height = 56.0;
+        let lanes_height = row_height * Lane::ALL.len() as CGFloat;
+        y -= 8.0 + lanes_height;
+        let lanes = self.box_view(rect(left, y, width, lanes_height), p.row, 16.0);
+        for (i, lane) in Lane::ALL.into_iter().enumerate() {
+            let row_y = lanes_height - (i + 1) as CGFloat * row_height;
+            let examples = match lane {
+                Lane::Looks => "Reading: ls, cat, grep, git status, Read",
+                Lane::Builds => "In the project: cargo test, npm run, Edit",
+                Lane::ReachesOut => "Network: curl, git push, npm install",
+                Lane::CantUndo => "rm, git reset --hard, force push",
+            };
+            lanes.addSubview(&self.label(
+                lane.label(),
+                13.0,
+                Weight::Bold,
+                p.primary,
+                rect(14.0, row_y + 28.0, 220.0, 17.0),
+            ));
+            lanes.addSubview(&self.label(
+                examples,
+                11.0,
+                Weight::Regular,
+                p.secondary,
+                rect(14.0, row_y + 11.0, 300.0, 14.0),
+            ));
+            let rules = guard_rules(lane);
+            let labels: Vec<&str> = rules
+                .iter()
+                .map(|rule| match rule {
+                    Rule::Allow => "Allow",
+                    Rule::Ask => "Ask",
+                    Rule::TouchId => "Touch ID",
+                })
+                .collect();
+            let current = self.config.guard.rule(Some(lane));
+            let control_w = 64.0 * labels.len() as CGFloat;
+            let control = self.segmented(
+                &labels,
+                rules.iter().position(|r| *r == current).unwrap_or(0),
+                sel!(pickGuard:),
+                rect(width - 14.0 - control_w, row_y + 15.0, control_w, 26.0),
+            );
+            control.setTag(i as isize);
+            lanes.addSubview(&control);
+            if i > 0 {
+                lanes.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_height - 0.5, width - 28.0, 1.0),
+                    p.inset,
+                    0.0,
+                ));
+            }
+        }
+        content.addSubview(&lanes);
+
+        for line in [
+            "Allow answers at once, with no drop-down. Touch ID is asked for Allow, not Deny.",
+            "Anything Guard can't read, such as $(…), sh -c or an MCP tool, always asks.",
+            "Claude Code's own allow and deny rules come first: only what it asks reaches here.",
+        ] {
+            y -= 22.0;
+            content.addSubview(&self.label(
+                line,
+                11.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left + 4.0, y, width - 8.0, 14.0),
+            ));
+        }
+        y -= 12.0;
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    fn settings_view(&self) -> (Retained<NSView>, CGFloat) {
+        let config = &self.config;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let column = (width - 10.0) / 2.0;
+        let right = left + column + 10.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
 
         y -= 28.0;
         content.addSubview(&self.section("Show in the notch", rect(left + 4.0, y, width, 14.0)));

@@ -45,7 +45,10 @@ art and a level meter share the left one.
 Hover over the wings and it opens. The Claude Code tab lists every session:
 waiting first, oldest at the top, then working, then finished. A permission
 request shows the whole command, and Allow or Deny answers it from here while
-the editor's own prompt stays open; whichever you answer first wins.
+the editor's own prompt stays open; whichever you answer first wins. Subagents
+can wait at the same time as the main agent: the row shows the oldest request
+and counts the rest, and answering one brings up the next. Finished sessions
+fold into one-line rows, so a busy day still fits.
 
 ![The open notch: an approval with Allow and Deny, a working session and a finished one](docs/screenshots/panel.png)
 
@@ -140,11 +143,34 @@ for Allow or Deny.
 - **Peal never denies on its own.** If the agent isn't running, can't be
   reached, or you answer in the editor instead, the hook exits quietly and
   Claude Code carries on as if Peal weren't installed.
-- **Nothing is allowed unseen.** A command too long to show in full can only be
-  denied from the notch.
+- **Nothing is allowed unseen unless you choose it.** A command too long to
+  show in full can only be denied from the notch. Guard (below) allows a lane
+  unasked only if you set that lane to Allow; out of the box, every lane asks.
 - **Held requests let go on their own.** A held request is released as soon as
   its tool call runs (you allowed it in the editor), its agent moves on (you
   denied it), or the session stops or ends.
+
+## Guard
+
+Guard sorts each permission request into a lane by reading the command:
+
+| Lane | For example | Out of the box |
+|---|---|---|
+| Looks | `ls`, `cat`, `grep`, `git status`, Read | Ask |
+| Builds | `cargo test`, `npm run build`, an Edit inside the project | Ask |
+| Reaches out | `curl`, `git push`, `npm install`, WebFetch | Ask |
+| Can't undo | `rm`, `git reset --hard`, `git push --force` | Touch ID |
+
+Per lane, Allow answers at once with no drop-down, Ask is the usual Allow and
+Deny, and Touch ID asks for your fingerprint (or password) before an Allow from
+the notch. Can't undo is never allowed unasked, and its row says what running
+it would lose, such as "Deletes build and everything in it".
+
+It's rules, not a model, and every doubt goes to Ask: `$(…)`, `sh -c`, pipes
+into a shell, unknown programs, paths outside the project, writes into `.git`,
+and MCP tools are never sorted. Claude Code's own allow and deny rules come
+first, so only what it would ask you about reaches Guard. A build can run any
+code its scripts contain, so think before setting Builds to Allow.
 
 ## How it works
 
@@ -201,7 +227,8 @@ dotfiles. Every key is optional; these are the defaults.
     "finished": "Glass",
     "subagent": "Tink"
   },
-  "look":    { "theme": "hardware", "accent": "theme" }
+  "look":    { "theme": "hardware", "accent": "theme" },
+  "guard":   { "looks": "ask", "builds": "ask", "reachesOut": "ask", "cantUndo": "touchId" }
 }
 ```
 
@@ -211,6 +238,8 @@ dotfiles. Every key is optional; these are the defaults.
 - `subagents`: a subagent finishing plays its own soft sound and sends one
   ripple out from the Claude glyph. It never drops down or posts a banner.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
+- `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
+  `touchId` (an `allow` there is read as `ask`).
 - `theme`: `hardware`, `system`, `mono`, `terminal` or `glass` (macOS 26 and
   later; `hardware` before). The closed notch is black in every theme.
 - `accent`: `theme`, or `system` to give Allow the accent colour from System

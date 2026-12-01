@@ -1,6 +1,7 @@
 mod banner;
 mod claude;
 mod config;
+mod guard;
 mod hotkey;
 mod login;
 mod notch;
@@ -13,6 +14,7 @@ mod spotify;
 mod spotify_bridge;
 mod store;
 mod theme;
+mod touch_id;
 mod transcript;
 mod vscode;
 mod watch;
@@ -308,7 +310,24 @@ pub fn notch_event(event: notch::Event) {
                 request,
                 decision,
             }) => {
-                with_app(|app| answer(app, &session, request, decision));
+                // macOS words it "Peal is trying to …".
+                let mut touch = false;
+                with_app(|app| {
+                    touch = decision == Decision::Allow
+                        && app
+                            .store
+                            .guard(&session, request)
+                            .is_some_and(|note| note.rule == config::Rule::TouchId);
+                });
+                if touch {
+                    touch_id::confirm("allow what Claude Code asked for", move |ok| {
+                        if ok {
+                            with_app(|app| answer(app, &session, request, decision));
+                        }
+                    });
+                } else {
+                    with_app(|app| answer(app, &session, request, decision));
+                }
             }
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
@@ -528,9 +547,21 @@ fn on_message(message: Message, connection: socket::Connection) {
                 {
                     *answerable = false;
                 }
+                if let Some(note) = &mut event.guard {
+                    note.rule = app.config.guard.rule(note.lane);
+                }
+                let allow_now = event
+                    .guard
+                    .as_ref()
+                    .is_some_and(|note| note.rule == config::Rule::Allow);
                 let id = event.id.clone();
                 if let Some(held) = app.store.apply(event, activity, now) {
-                    app.held.insert((id, held), (request, answer));
+                    app.held.insert((id.clone(), held), (request, answer));
+                    // Guard allows this lane unasked: no drop-down, no sound.
+                    if allow_now {
+                        announce.store(false, Ordering::Relaxed);
+                        self::answer(app, &id, held, Decision::Allow);
+                    }
                 }
                 refresh(app);
             });
@@ -682,6 +713,23 @@ fn prepare(message: Message) -> Prepared {
                 .and_then(transcript::model)
                 .or_else(|| field("model").map(String::from)),
             subagent: claude::subagent(&payload),
+            idle_prompt: field("notification_type") == Some("idle_prompt"),
+            guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let tool = field("tool_name").unwrap_or_default();
+                // The shell keeps its directory between calls: once it has
+                // left the project, relative paths aren't the project's.
+                let cwd = field("cwd").unwrap_or_default().trim_end_matches('/');
+                let inside = cwd == folder || cwd.starts_with(&format!("{folder}/"));
+                let project = if inside { folder.as_str() } else { "" };
+                let verdict = guard::classify(tool, &payload["tool_input"], project, &home);
+                store::GuardNote {
+                    lane: verdict.lane,
+                    loses: verdict.loses,
+                    // Set from the config on the main thread.
+                    rule: config::Rule::Ask,
+                }
+            }),
         };
         (event, activity)
     });

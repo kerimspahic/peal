@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::banner::{Origin, Sound};
 use crate::claude::Kind;
+use crate::guard::Lane;
 
 /// The system's alert sounds, in `/System/Library/Sounds`.
 pub const SOUNDS: &[&str] = &[
@@ -39,6 +40,64 @@ pub struct Config {
     pub scripts: SourceConfig,
     pub sounds: Sounds,
     pub look: Look,
+    pub guard: Guard,
+}
+
+/// What Allow does for each of Guard's lanes. A request Guard can't place
+/// always asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Guard {
+    pub looks: Rule,
+    pub builds: Rule,
+    pub reaches_out: Rule,
+    pub cant_undo: Rule,
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self {
+            looks: Rule::Ask,
+            builds: Rule::Ask,
+            reaches_out: Rule::Ask,
+            cant_undo: Rule::TouchId,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Rule {
+    /// Answered from the notch at once, without asking.
+    Allow,
+    Ask,
+    /// Asks, and Allow from the notch needs Touch ID.
+    TouchId,
+}
+
+impl Guard {
+    /// What can't be undone is never allowed unasked, whatever the file says.
+    pub fn rule(&self, lane: Option<Lane>) -> Rule {
+        match lane {
+            None => Rule::Ask,
+            Some(Lane::Looks) => self.looks,
+            Some(Lane::Builds) => self.builds,
+            Some(Lane::ReachesOut) => self.reaches_out,
+            Some(Lane::CantUndo) => match self.cant_undo {
+                Rule::Allow => Rule::Ask,
+                rule => rule,
+            },
+        }
+    }
+
+    fn rule_mut(&mut self, lane: Lane) -> &mut Rule {
+        match lane {
+            Lane::Looks => &mut self.looks,
+            Lane::Builds => &mut self.builds,
+            Lane::ReachesOut => &mut self.reaches_out,
+            Lane::CantUndo => &mut self.cant_undo,
+        }
+    }
 }
 
 /// How the notch looks inside. The closed shape is black in every theme: it
@@ -264,6 +323,7 @@ pub enum Change {
     Sound(Kind, String),
     Theme(Theme),
     Accent(Accent),
+    Guard(Lane, Rule),
 }
 
 /// Which of Peal's own surfaces show an arrival.
@@ -299,6 +359,7 @@ impl Config {
             Change::Sound(kind, name) => *self.sounds.name_mut(kind) = name,
             Change::Theme(theme) => self.look.theme = theme,
             Change::Accent(accent) => self.look.accent = accent,
+            Change::Guard(lane, rule) => *self.guard.rule_mut(lane) = rule,
         }
     }
 
@@ -612,6 +673,19 @@ mod tests {
             off.route(Origin::Script, Sound::Default, true, false),
             Route::Nothing
         );
+    }
+
+    #[test]
+    fn guard_asks_by_default_and_never_allows_what_cannot_be_undone() {
+        let config = parse(r#"{ "guard": { "looks": "allow", "cantUndo": "allow" } }"#).unwrap();
+        assert_eq!(config.guard.rule(Some(Lane::Looks)), Rule::Allow);
+        assert_eq!(config.guard.rule(Some(Lane::Builds)), Rule::Ask);
+        assert_eq!(config.guard.rule(Some(Lane::CantUndo)), Rule::Ask);
+        assert_eq!(config.guard.rule(None), Rule::Ask);
+        let defaults = Guard::default();
+        assert_eq!(defaults.rule(Some(Lane::CantUndo)), Rule::TouchId);
+        assert_eq!(defaults.rule(Some(Lane::Looks)), Rule::Ask);
+        assert!(parse(r#"{ "guard": { "looks": "sometimes" } }"#).is_err());
     }
 
     #[test]

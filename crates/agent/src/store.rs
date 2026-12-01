@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use peal_proto::APPROVAL_WAIT;
 
 use crate::claude::{Activity, Call, Hold, Subagent};
+use crate::config::Rule;
+use crate::guard::Lane;
 
 /// A working session that has gone quiet this long is assumed dead (a crash
 /// skips `SessionEnd`), so it stops counting as working.
@@ -53,6 +55,20 @@ pub struct SessionEvent {
     /// `None` keeps the last one.
     pub model: Option<String>,
     pub subagent: Option<Subagent>,
+    /// For a permission request: what Guard made of it.
+    pub guard: Option<GuardNote>,
+    /// The idle prompt, sent a minute after a turn ends, and after an
+    /// interrupt, which skips `Stop`.
+    pub idle_prompt: bool,
+}
+
+/// Guard's lane for a request (`None` when it can't tell), what running it
+/// would lose, and what Allow does for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuardNote {
+    pub lane: Option<Lane>,
+    pub loses: Option<String>,
+    pub rule: Rule,
 }
 
 impl SessionEvent {
@@ -110,6 +126,14 @@ impl Session {
         }
     }
 
+    /// A finished turn with a background subagent still running is working.
+    fn shown_state(&self, now: Instant) -> SessionState {
+        match self.state {
+            SessionState::Finished if self.subagents(now) > 0 => SessionState::Working,
+            state => state,
+        }
+    }
+
     /// A subagent that crashed never sends SubagentStop; one quiet this long
     /// is assumed gone, as a working session is.
     fn subagents(&self, now: Instant) -> usize {
@@ -137,6 +161,7 @@ impl Session {
 struct Wait {
     call: Option<Call>,
     detail: Option<String>,
+    guard: Option<GuardNote>,
     /// Until when the notch can answer it.
     approval: Option<Instant>,
     /// A new request is a new decision: an answer meant for an old one
@@ -173,6 +198,7 @@ pub struct SessionRow {
     pub request: Option<u64>,
     /// Calls waiting, this one included.
     pub waits: usize,
+    pub guard: Option<GuardNote>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -303,6 +329,19 @@ impl Store {
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
         };
+        // A background subagent working after its turn ended: the session
+        // shows as working while it runs, and finished again once it stops.
+        if state == SessionState::Working
+            && event.call.as_ref().is_some_and(|call| call.agent.is_some())
+            && let Some(finished) = self
+                .sessions
+                .get_mut(&event.id)
+                .filter(|s| s.state == SessionState::Finished)
+        {
+            finished.last_event = now;
+            finished.hear(event.model, event.subagent, now);
+            return None;
+        }
         let approval = match event.hold {
             Hold::Request { answerable: true } => Some(now + APPROVAL_WAIT),
             _ => None,
@@ -321,6 +360,7 @@ impl Store {
                     waiting.waits.push(Wait {
                         call: event.call,
                         detail: event.detail,
+                        guard: event.guard,
                         approval,
                         request: self.requests,
                     });
@@ -333,6 +373,18 @@ impl Store {
             }
         }
         let mut previous = self.sessions.remove(&event.id);
+        // A turn ends with Stop once its foreground subagents are done, so
+        // any still running are background ones, and carry on. Only an
+        // interrupt, which ends the turn with the idle prompt alone, takes
+        // them with it.
+        let interrupted = state == SessionState::Finished
+            && event.idle_prompt
+            && previous
+                .as_ref()
+                .is_some_and(|p| p.state != SessionState::Finished);
+        if interrupted && let Some(previous) = previous.as_mut() {
+            previous.subagents.clear();
+        }
         let subagents = previous
             .as_mut()
             .map(|p| std::mem::take(&mut p.subagents))
@@ -347,6 +399,7 @@ impl Store {
             vec![Wait {
                 call: event.call,
                 detail: event.detail.clone(),
+                guard: event.guard,
                 approval,
                 request: self.requests,
             }]
@@ -375,11 +428,6 @@ impl Store {
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
         session.hear(event.model, event.subagent, now);
-        // The turn is over, so are its subagents. A background one that
-        // isn't comes back with its next tool call.
-        if state == SessionState::Finished {
-            session.subagents.clear();
-        }
         approval.map(|_| self.requests)
     }
 
@@ -412,6 +460,11 @@ impl Store {
         for wait in self.sessions.values_mut().flat_map(|s| s.waits.iter_mut()) {
             wait.approval = None;
         }
+    }
+
+    /// What Guard said about a request the notch still holds.
+    pub fn guard(&self, id: &str, request: u64) -> Option<&GuardNote> {
+        self.sessions.get(id)?.wait(request)?.guard.as_ref()
     }
 
     /// Whether the notch can still answer this request.
@@ -507,7 +560,7 @@ impl Store {
     fn status(&self, now: Instant) -> Status {
         let count = |state| {
             self.live(now)
-                .filter(|(_, session)| session.state == state)
+                .filter(|(_, session)| session.shown_state(now) == state)
                 .count()
         };
         let (waiting, working) = (count(SessionState::Waiting), count(SessionState::Working));
@@ -526,7 +579,7 @@ impl Store {
     /// Finished sessions the wing still announces.
     fn just_done(&self, now: Instant) -> impl Iterator<Item = &Session> {
         self.live(now).map(|(_, s)| s).filter(move |s| {
-            s.state == SessionState::Finished
+            s.shown_state(now) == SessionState::Finished
                 && now.duration_since(s.since) < DONE_SHOWN
                 && self.seen.is_none_or(|seen| s.since > seen)
         })
@@ -550,7 +603,7 @@ impl Store {
                     Some(wait) => wait.detail.clone(),
                     None => s.detail.clone(),
                 },
-                state: s.state,
+                state: s.shown_state(now),
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
                 in_extension: s.in_extension,
@@ -563,6 +616,7 @@ impl Store {
                     .filter(|wait| wait.approval_left(now).is_some())
                     .map(|wait| wait.request),
                 waits: s.waits.len(),
+                guard: s.front(now).and_then(|wait| wait.guard.clone()),
             })
             .collect();
         let rank = |state| match state {
@@ -807,7 +861,7 @@ mod tests {
     }
 
     #[test]
-    fn subagents_count_while_running_and_go_with_the_turn() {
+    fn subagents_count_while_running_and_go_once_stopped_or_quiet() {
         let mut store = Store::default();
         let now = Instant::now();
         let count = |store: &Store| store.panel(now).sessions[0].subagents;
@@ -818,8 +872,9 @@ mod tests {
         assert_eq!(count(&store), 2);
         store.apply(subagent("x", Subagent::Stopped), Activity::Subagent, now);
         assert_eq!(count(&store), 1);
+        // Still running when the turn ended: a background one.
         store.apply(event("a", "/p/peal"), Activity::Finished, now);
-        assert_eq!(count(&store), 0);
+        assert_eq!(count(&store), 1);
         let later = now + WORKING_STALE;
         store.apply(subagent("z", Subagent::Running), Activity::Working, now);
         store.apply(event("a", "/p/peal"), Activity::Working, later);
@@ -1213,6 +1268,46 @@ mod tests {
         store.apply(event("a", "/p/peal"), Activity::Working, t0);
         assert!(!store.holds("a", main, t0) && !store.holds("a", again, t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+    }
+
+    #[test]
+    fn a_background_subagent_keeps_a_finished_turn_working_until_it_stops() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(subagent("bg", Subagent::Running), Activity::Subagent, t0);
+        store.apply(event("a", "/p/peal"), Activity::Finished, t0);
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+        assert_eq!(store.status(t0).working, 1);
+
+        // Its tool calls count it, without reviving the main agent's turn.
+        let call = tool("a", Hold::ToolStart, bash("cargo test", Some("bg")));
+        store.apply(call, Activity::Working, t0);
+        let idle = SessionEvent {
+            idle_prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(idle, Activity::Finished, t0);
+        assert_eq!(store.panel(t0).sessions[0].subagents, 1);
+
+        store.apply(subagent("bg", Subagent::Stopped), Activity::Subagent, t0);
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Finished);
+    }
+
+    #[test]
+    fn an_interrupt_takes_the_turns_subagents_with_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(subagent("bg", Subagent::Running), Activity::Subagent, t0);
+        let idle = SessionEvent {
+            idle_prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(idle, Activity::Finished, t0);
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!(row.state, SessionState::Finished);
+        assert_eq!(row.subagents, 0);
     }
 
     #[test]
