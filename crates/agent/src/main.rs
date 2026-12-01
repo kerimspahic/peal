@@ -53,7 +53,9 @@ struct App {
     /// reaches the connection thread holding that hook open, numbered so a
     /// late word about a replaced request can't touch its successor.
     /// Dropping one releases its hook with no decision.
-    held: HashMap<String, (u64, mpsc::Sender<Decision>)>,
+    /// Hooks waiting on an answer, by session and store request, with the
+    /// connection each came in on.
+    held: HashMap<(String, u64), (u64, mpsc::Sender<Decision>)>,
     config: Config,
     watch: Option<watch::Watch>,
     /// Re-armed on every refresh rather than queueing a new wake-up each
@@ -232,7 +234,8 @@ fn refresh(app: &mut App) {
     app.store.prune(now);
     // The store decides what is still held; a hook it let go of, answered
     // elsewhere, timed out or ended, is released here and nowhere else.
-    app.held.retain(|id, _| app.store.holds(id, now));
+    app.held
+        .retain(|(id, request), _| app.store.holds(id, *request, now));
     let open = match &mut app.notch {
         Some(notch) => {
             notch.render(&app.store.model(now), &app.store.panel(now));
@@ -322,7 +325,7 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
     if !app.store.answer(session, request, Instant::now()) {
         return;
     }
-    if let Some((_, sender)) = app.held.remove(session) {
+    if let Some((_, sender)) = app.held.remove(&(session.to_string(), request)) {
         let _ = sender.send(decision);
     }
     refresh(app);
@@ -331,12 +334,13 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
 /// The hook holding a request open went away before an answer.
 fn hook_gone(session: String, request: u64) {
     with_app(|app| {
-        if app
+        let gone = app
             .held
-            .get(&session)
-            .is_some_and(|(held, _)| *held == request)
-        {
-            app.store.let_go(&session);
+            .iter()
+            .find(|((id, _), (connection, _))| *id == session && *connection == request)
+            .map(|((_, held), _)| *held);
+        if let Some(held) = gone {
+            app.store.let_go(&session, held);
             refresh(app);
         }
     });
@@ -525,10 +529,8 @@ fn on_message(message: Message, connection: socket::Connection) {
                     *answerable = false;
                 }
                 let id = event.id.clone();
-                let holds = event.hold == Hold::Request { answerable: true };
-                app.store.apply(event, activity, now);
-                if holds && app.store.holds(&id, now) {
-                    app.held.insert(id, (request, answer));
+                if let Some(held) = app.store.apply(event, activity, now) {
+                    app.held.insert((id, held), (request, answer));
                 }
                 refresh(app);
             });

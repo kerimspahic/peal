@@ -133,7 +133,11 @@ fn row(session: &SessionRow) -> RowView {
     let age = age(session.age);
     let (status, tone, detail) = match session.state {
         SessionState::Waiting => (
-            format!("Needs you · waiting {age}"),
+            // Allow answers the first; the next shows once it's answered.
+            match session.waits {
+                0 | 1 => format!("Needs you · waiting {age}"),
+                n => format!("Needs you · {n} requests · waiting {age}"),
+            },
             Tone::Clay,
             session.detail.clone(),
         ),
@@ -293,6 +297,7 @@ mod tests {
             subagents: 0,
             approval: None,
             request: None,
+            waits: 1,
         }
     }
 
@@ -307,6 +312,13 @@ mod tests {
         assert_eq!(row.tone, Tone::Clay);
         assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
         assert_eq!(row.open_label, Some("Open in VS Code"));
+    }
+
+    #[test]
+    fn several_requests_in_one_session_are_counted() {
+        let mut s = session(SessionState::Waiting, 130);
+        s.waits = 2;
+        assert_eq!(row(&s).status, "Needs you · 2 requests · waiting 2 min");
     }
 
     #[test]

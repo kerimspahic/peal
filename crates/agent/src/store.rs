@@ -59,7 +59,13 @@ impl SessionEvent {
     /// Whether this event means the call the session waits on was answered.
     fn releases(&self, waiting_on: &Call) -> bool {
         match self.hold {
-            Hold::Request { .. } | Hold::Release => true,
+            // An agent waits on one call at a time, so its new request
+            // replaces its old one; another agent's waits beside it.
+            Hold::Request { .. } => self
+                .call
+                .as_ref()
+                .is_none_or(|call| call.agent == waiting_on.agent),
+            Hold::Release => true,
             Hold::Reminder => false,
             Hold::ToolStart => self
                 .call
@@ -81,13 +87,9 @@ struct Session {
     /// When it entered its current state, for "waiting 2 min".
     since: Instant,
     last_event: Instant,
-    /// The tool call a waiting session waits on.
-    call: Option<Call>,
-    /// Until when the notch can answer its permission request.
-    approval: Option<Instant>,
-    /// Which request that is: a new one in the same session is a new
-    /// decision, and an answer meant for the old one mustn't reach it.
-    request: u64,
+    /// What a waiting session waits on, oldest first. Subagents run in
+    /// parallel, so several agents can each wait on a call at once.
+    waits: Vec<Wait>,
     model: Option<String>,
     /// Running subagents, by ID, and when each was last heard from.
     subagents: HashMap<String, Instant>,
@@ -117,6 +119,32 @@ impl Session {
             .count()
     }
 
+    /// The wait the row shows and Allow answers: the oldest the notch can
+    /// still answer, else the oldest.
+    fn front(&self, now: Instant) -> Option<&Wait> {
+        self.waits
+            .iter()
+            .find(|wait| wait.approval_left(now).is_some())
+            .or(self.waits.first())
+    }
+
+    fn wait(&self, request: u64) -> Option<&Wait> {
+        self.waits.iter().find(|wait| wait.request == request)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Wait {
+    call: Option<Call>,
+    detail: Option<String>,
+    /// Until when the notch can answer it.
+    approval: Option<Instant>,
+    /// A new request is a new decision: an answer meant for an old one
+    /// mustn't reach it.
+    request: u64,
+}
+
+impl Wait {
     fn approval_left(&self, now: Instant) -> Option<Duration> {
         self.approval
             .filter(|deadline| *deadline > now)
@@ -143,6 +171,8 @@ pub struct SessionRow {
     pub approval: Option<Duration>,
     /// The request Allow and Deny would answer.
     pub request: Option<u64>,
+    /// Calls waiting, this one included.
+    pub waits: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -239,15 +269,16 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) {
+    /// The new request the notch can answer, if the event made one.
+    pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) -> Option<u64> {
         if event.id.is_empty() {
-            return;
+            return None;
         }
         let state = match activity {
             Activity::Ended => {
                 self.sessions.remove(&event.id);
                 self.ended.insert(event.id, now);
-                return;
+                return None;
             }
             // A session that has just started (or resumed, or compacted)
             // isn't doing anything yet: it keeps whatever state it had.
@@ -258,29 +289,48 @@ impl Store {
                     session.title = event.title.or(session.title.take());
                     session.hear(event.model, event.subagent, now);
                 }
-                return;
+                return None;
             }
-            _ if self.ended.contains_key(&event.id) => return,
+            _ if self.ended.contains_key(&event.id) => return None,
             Activity::Subagent => {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
                     session.hear(event.model, event.subagent, now);
                 }
-                return;
+                return None;
             }
             Activity::Working => SessionState::Working,
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
         };
+        let approval = match event.hold {
+            Hold::Request { answerable: true } => Some(now + APPROVAL_WAIT),
+            _ => None,
+        };
         if let Some(waiting) = self.sessions.get_mut(&event.id)
             && waiting.state == SessionState::Waiting
-            && let Some(call) = &waiting.call
-            && !event.releases(call)
+            && waiting.waits.iter().any(|wait| wait.call.is_some())
         {
-            waiting.last_event = now;
-            waiting.title = event.title.or(waiting.title.take());
-            waiting.hear(event.model, event.subagent, now);
-            return;
+            waiting
+                .waits
+                .retain(|wait| wait.call.as_ref().is_some_and(|call| !event.releases(call)));
+            if !waiting.waits.is_empty() {
+                let mut held = None;
+                if state == SessionState::Waiting && event.call.is_some() {
+                    self.requests += 1;
+                    waiting.waits.push(Wait {
+                        call: event.call,
+                        detail: event.detail,
+                        approval,
+                        request: self.requests,
+                    });
+                    held = approval.map(|_| self.requests);
+                }
+                waiting.last_event = now;
+                waiting.title = event.title.or(waiting.title.take());
+                waiting.hear(event.model, event.subagent, now);
+                return held;
+            }
         }
         let mut previous = self.sessions.remove(&event.id);
         let subagents = previous
@@ -292,11 +342,17 @@ impl Store {
             Some(p) if p.state == state => p.since,
             _ => now,
         };
-        let approval = match event.hold {
-            Hold::Request { answerable: true } => Some(now + APPROVAL_WAIT),
-            _ => None,
-        };
         self.requests += 1;
+        let waits = if state == SessionState::Waiting {
+            vec![Wait {
+                call: event.call,
+                detail: event.detail.clone(),
+                approval,
+                request: self.requests,
+            }]
+        } else {
+            Vec::new()
+        };
         let id = event.id.clone();
         self.sessions.insert(
             event.id,
@@ -312,9 +368,7 @@ impl Store {
                 state,
                 since,
                 last_event: now,
-                call: event.call.filter(|_| state == SessionState::Waiting),
-                approval,
-                request: self.requests,
+                waits,
                 model,
                 subagents,
             },
@@ -326,6 +380,7 @@ impl Store {
         if state == SessionState::Finished {
             session.subagents.clear();
         }
+        approval.map(|_| self.requests)
     }
 
     /// A title worked out after the event that asked for it.
@@ -343,38 +398,45 @@ impl Store {
 
     /// The hook holding this request went away, or answering from the notch
     /// was switched off: the editor's prompt is the only way to answer now.
-    pub fn let_go(&mut self, id: &str) {
-        if let Some(session) = self.sessions.get_mut(id) {
-            session.approval = None;
+    pub fn let_go(&mut self, id: &str, request: u64) {
+        if let Some(wait) = self
+            .sessions
+            .get_mut(id)
+            .and_then(|s| s.waits.iter_mut().find(|wait| wait.request == request))
+        {
+            wait.approval = None;
         }
     }
 
     pub fn let_go_all(&mut self) {
-        for session in self.sessions.values_mut() {
-            session.approval = None;
+        for wait in self.sessions.values_mut().flat_map(|s| s.waits.iter_mut()) {
+            wait.approval = None;
         }
     }
 
-    /// Whether the notch can still answer this session's permission request.
-    pub fn holds(&self, id: &str, now: Instant) -> bool {
+    /// Whether the notch can still answer this request.
+    pub fn holds(&self, id: &str, request: u64, now: Instant) -> bool {
         self.sessions
             .get(id)
-            .is_some_and(|s| s.approval_left(now).is_some())
+            .and_then(|s| s.wait(request))
+            .is_some_and(|wait| wait.approval_left(now).is_some())
     }
 
-    /// Allow or Deny was pressed: the session carries on, as it will once
-    /// Claude Code reads the answer. False if that request has already gone,
-    /// even if another has taken its place.
+    /// Allow or Deny was pressed. The session carries on, as it will once
+    /// Claude Code reads the answer, unless another agent is still waiting.
+    /// False if that request has already gone, even if another has taken its
+    /// place.
     pub fn answer(&mut self, id: &str, request: u64, now: Instant) -> bool {
-        if !self.holds(id, now) || self.sessions[id].request != request {
+        if !self.holds(id, request, now) {
             return false;
         }
         let session = self.sessions.get_mut(id).expect("held sessions exist");
-        session.approval = None;
-        session.call = None;
-        session.state = SessionState::Working;
-        session.since = now;
+        session.waits.retain(|wait| wait.request != request);
         session.last_event = now;
+        if session.waits.is_empty() {
+            session.state = SessionState::Working;
+            session.since = now;
+        }
         true
     }
 
@@ -484,7 +546,10 @@ impl Store {
                 id: id.clone(),
                 project: project_name(&s.folder),
                 title: s.title.clone(),
-                detail: s.detail.clone(),
+                detail: match s.front(now) {
+                    Some(wait) => wait.detail.clone(),
+                    None => s.detail.clone(),
+                },
                 state: s.state,
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
@@ -492,8 +557,12 @@ impl Store {
                 folder: s.folder.clone(),
                 model: s.model.clone(),
                 subagents: s.subagents(now),
-                approval: s.approval_left(now),
-                request: s.approval_left(now).map(|_| s.request),
+                approval: s.front(now).and_then(|wait| wait.approval_left(now)),
+                request: s
+                    .front(now)
+                    .filter(|wait| wait.approval_left(now).is_some())
+                    .map(|wait| wait.request),
+                waits: s.waits.len(),
             })
             .collect();
         let rank = |state| match state {
@@ -533,7 +602,10 @@ impl Store {
             .as_ref()
             .filter(|m| !m.track.playing && m.visible(now))
             .map(|m| (m.reported_at + PAUSED_STALE).duration_since(now));
-        let approvals = self.live(now).filter_map(|(_, s)| s.approval_left(now));
+        let approvals = self
+            .live(now)
+            .flat_map(|(_, s)| s.waits.iter())
+            .filter_map(|wait| wait.approval_left(now));
         let done = self
             .just_done(now)
             .map(|s| (s.since + DONE_SHOWN).duration_since(now));
@@ -949,7 +1021,16 @@ mod tests {
     }
 
     fn request(id: &str, store: &Store) -> u64 {
-        store.sessions[id].request
+        store.sessions[id].waits[0].request
+    }
+
+    /// Whether the notch can answer the request the row shows.
+    fn holds(store: &Store, id: &str, now: Instant) -> bool {
+        store
+            .panel(now)
+            .sessions
+            .iter()
+            .any(|row| row.id == id && row.request.is_some())
     }
 
     fn held(id: &str) -> SessionEvent {
@@ -968,11 +1049,11 @@ mod tests {
         let mut store = Store::default();
         let t0 = Instant::now();
         store.apply(held("a"), Activity::Waiting, t0);
-        assert!(store.holds("a", t0));
+        assert!(holds(&store, "a", t0));
         assert_eq!(store.panel(t0).sessions[0].approval, Some(APPROVAL_WAIT));
         assert_eq!(store.next_expiry(t0), Some(APPROVAL_WAIT));
         let late = t0 + APPROVAL_WAIT;
-        assert!(!store.holds("a", late));
+        assert!(!holds(&store, "a", late));
         assert_eq!(store.panel(late).sessions[0].approval, None);
         assert!(!store.answer("a", request("a", &store), late));
     }
@@ -985,7 +1066,7 @@ mod tests {
         let t1 = t0 + Duration::from_secs(5);
         let first = request("a", &store);
         assert!(store.answer("a", first, t1));
-        assert!(!store.holds("a", t1));
+        assert!(!holds(&store, "a", t1));
         let row = &store.panel(t1).sessions[0];
         assert_eq!(row.state, SessionState::Working);
         assert_eq!(row.age, Duration::ZERO);
@@ -1000,7 +1081,7 @@ mod tests {
         let old = request("a", &store);
         store.apply(held("a"), Activity::Waiting, t0);
         assert!(!store.answer("a", old, t0));
-        assert!(store.holds("a", t0));
+        assert!(holds(&store, "a", t0));
         assert!(store.answer("a", request("a", &store), t0));
     }
 
@@ -1011,14 +1092,14 @@ mod tests {
         store.apply(held("a"), Activity::Waiting, t0);
         let reminder = tool("a", Hold::Reminder, None);
         store.apply(reminder, Activity::Waiting, t0 + Duration::from_secs(6));
-        assert!(store.holds("a", t0 + Duration::from_secs(6)));
+        assert!(holds(&store, "a", t0 + Duration::from_secs(6)));
         let t1 = t0 + Duration::from_secs(20);
         store.apply(event("a", "/p/peal"), Activity::Working, t1);
-        assert!(!store.holds("a", t1));
+        assert!(!holds(&store, "a", t1));
 
         store.apply(held("b"), Activity::Waiting, t1);
         store.apply(event("b", "/p/peal"), Activity::Ended, t1);
-        assert!(!store.holds("b", t1));
+        assert!(!holds(&store, "b", t1));
     }
 
     #[test]
@@ -1029,7 +1110,7 @@ mod tests {
         let echo = tool("a", Hold::ToolStart, bash("git push", None));
         let t1 = t0 + Duration::from_secs(3);
         store.apply(echo, Activity::Working, t1);
-        assert!(store.holds("a", t1));
+        assert!(holds(&store, "a", t1));
         let row = &store.panel(t1).sessions[0];
         assert_eq!(row.state, SessionState::Waiting);
         assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
@@ -1044,7 +1125,7 @@ mod tests {
         store.apply(parallel, Activity::Working, t0);
         let subagent = tool("a", Hold::ToolStart, bash("cargo test", Some("agent-1")));
         store.apply(subagent, Activity::Working, t0);
-        assert!(store.holds("a", t0));
+        assert!(holds(&store, "a", t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
     }
 
@@ -1055,14 +1136,14 @@ mod tests {
         store.apply(held("a"), Activity::Waiting, t0);
         let done = tool("a", Hold::ToolEnd, bash("git push", None));
         store.apply(done, Activity::Working, t0);
-        assert!(!store.holds("a", t0));
+        assert!(!holds(&store, "a", t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
 
         // Denied in the editor: no PostToolUse, the agent just carries on.
         store.apply(held("b"), Activity::Waiting, t0);
         let next = tool("b", Hold::ToolStart, bash("git status", None));
         store.apply(next, Activity::Working, t0);
-        assert!(!store.holds("b", t0));
+        assert!(!holds(&store, "b", t0));
     }
 
     #[test]
@@ -1074,10 +1155,64 @@ mod tests {
             ..held("a")
         };
         store.apply(unheld, Activity::Waiting, t0);
-        assert!(!store.holds("a", t0));
+        assert!(!holds(&store, "a", t0));
         let echo = tool("a", Hold::ToolStart, bash("git push", None));
         store.apply(echo, Activity::Working, t0);
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
+    }
+
+    fn held_by(id: &str, command: &str, agent: Option<&str>) -> SessionEvent {
+        SessionEvent {
+            detail: Some(format!("Bash: {command}")),
+            ..tool(id, Hold::Request { answerable: true }, bash(command, agent))
+        }
+    }
+
+    #[test]
+    fn a_subagent_waits_beside_the_main_agent_and_each_is_answered_in_turn() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let main = store.apply(held_by("a", "git push", None), Activity::Waiting, t0);
+        let sub = store.apply(held_by("a", "rm x", Some("agent-1")), Activity::Waiting, t0);
+        let (main, sub) = (main.unwrap(), sub.unwrap());
+        assert!(store.holds("a", main, t0) && store.holds("a", sub, t0));
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!(row.request, Some(main));
+        assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
+        assert_eq!(row.waits, 2);
+
+        assert!(store.answer("a", main, t0));
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!(row.state, SessionState::Waiting);
+        assert_eq!(row.request, Some(sub));
+        assert_eq!(row.detail.as_deref(), Some("Bash: rm x"));
+        assert!(store.answer("a", sub, t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+    }
+
+    #[test]
+    fn each_agent_is_released_by_its_own_events_and_a_prompt_releases_all() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let main = store
+            .apply(held_by("a", "git push", None), Activity::Waiting, t0)
+            .unwrap();
+        let sub = store
+            .apply(held_by("a", "rm x", Some("agent-1")), Activity::Waiting, t0)
+            .unwrap();
+        // The subagent was denied in the editor and moved on.
+        let moved_on = tool("a", Hold::ToolStart, bash("ls", Some("agent-1")));
+        store.apply(moved_on, Activity::Working, t0);
+        assert!(!store.holds("a", sub, t0));
+        assert!(store.holds("a", main, t0));
+        assert_eq!(store.panel(t0).sessions[0].waits, 1);
+
+        let again = store
+            .apply(held_by("a", "rm y", Some("agent-1")), Activity::Waiting, t0)
+            .unwrap();
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        assert!(!store.holds("a", main, t0) && !store.holds("a", again, t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
     }
 
     #[test]
@@ -1085,8 +1220,8 @@ mod tests {
         let mut store = Store::default();
         let t0 = Instant::now();
         store.apply(held("a"), Activity::Waiting, t0);
-        store.let_go("a");
-        assert!(!store.holds("a", t0));
+        store.let_go("a", request("a", &store));
+        assert!(!holds(&store, "a", t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
     }
 
