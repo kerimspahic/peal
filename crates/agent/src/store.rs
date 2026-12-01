@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Activity, Call, Hold};
+use crate::claude::{Activity, Call, Hold, Subagent};
 
 /// A working session that has gone quiet this long is assumed dead (a crash
 /// skips `SessionEnd`), so it stops counting as working.
@@ -50,6 +50,9 @@ pub struct SessionEvent {
     pub hold: Hold,
     /// The tool call the event is about, if any.
     pub call: Option<Call>,
+    /// `None` keeps the last one.
+    pub model: Option<String>,
+    pub subagent: Option<Subagent>,
 }
 
 impl SessionEvent {
@@ -85,9 +88,35 @@ struct Session {
     /// Which request that is: a new one in the same session is a new
     /// decision, and an answer meant for the old one mustn't reach it.
     request: u64,
+    model: Option<String>,
+    /// Running subagents, by ID, and when each was last heard from.
+    subagents: HashMap<String, Instant>,
 }
 
 impl Session {
+    /// What any event can say, whatever it does to the state.
+    fn hear(&mut self, model: Option<String>, subagent: Option<Subagent>, now: Instant) {
+        self.model = model.or(self.model.take());
+        match subagent {
+            Some(Subagent::Running(id)) => {
+                self.subagents.insert(id, now);
+            }
+            Some(Subagent::Stopped(id)) => {
+                self.subagents.remove(&id);
+            }
+            None => {}
+        }
+    }
+
+    /// A subagent that crashed never sends SubagentStop; one quiet this long
+    /// is assumed gone, as a working session is.
+    fn subagents(&self, now: Instant) -> usize {
+        self.subagents
+            .values()
+            .filter(|heard| now.duration_since(**heard) < WORKING_STALE)
+            .count()
+    }
+
     fn approval_left(&self, now: Instant) -> Option<Duration> {
         self.approval
             .filter(|deadline| *deadline > now)
@@ -107,6 +136,9 @@ pub struct SessionRow {
     pub host: Option<String>,
     pub in_extension: bool,
     pub folder: String,
+    /// As the API names it, such as `claude-opus-5-5`.
+    pub model: Option<String>,
+    pub subagents: usize,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
     /// The request Allow and Deny would answer.
@@ -224,10 +256,18 @@ impl Store {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
                     session.title = event.title.or(session.title.take());
+                    session.hear(event.model, event.subagent, now);
                 }
                 return;
             }
             _ if self.ended.contains_key(&event.id) => return,
+            Activity::Subagent => {
+                if let Some(session) = self.sessions.get_mut(&event.id) {
+                    session.last_event = now;
+                    session.hear(event.model, event.subagent, now);
+                }
+                return;
+            }
             Activity::Working => SessionState::Working,
             Activity::Waiting => SessionState::Waiting,
             Activity::Finished => SessionState::Finished,
@@ -239,9 +279,15 @@ impl Store {
         {
             waiting.last_event = now;
             waiting.title = event.title.or(waiting.title.take());
+            waiting.hear(event.model, event.subagent, now);
             return;
         }
-        let previous = self.sessions.remove(&event.id);
+        let mut previous = self.sessions.remove(&event.id);
+        let subagents = previous
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.subagents))
+            .unwrap_or_default();
+        let model = previous.as_mut().and_then(|p| p.model.take());
         let since = match &previous {
             Some(p) if p.state == state => p.since,
             _ => now,
@@ -251,6 +297,7 @@ impl Store {
             _ => None,
         };
         self.requests += 1;
+        let id = event.id.clone();
         self.sessions.insert(
             event.id,
             Session {
@@ -268,8 +315,17 @@ impl Store {
                 call: event.call.filter(|_| state == SessionState::Waiting),
                 approval,
                 request: self.requests,
+                model,
+                subagents,
             },
         );
+        let session = self.sessions.get_mut(&id).expect("just inserted");
+        session.hear(event.model, event.subagent, now);
+        // The turn is over, so are its subagents. A background one that
+        // isn't comes back with its next tool call.
+        if state == SessionState::Finished {
+            session.subagents.clear();
+        }
     }
 
     /// A title worked out after the event that asked for it.
@@ -434,6 +490,8 @@ impl Store {
                 host: s.host.clone(),
                 in_extension: s.in_extension,
                 folder: s.folder.clone(),
+                model: s.model.clone(),
+                subagents: s.subagents(now),
                 approval: s.approval_left(now),
                 request: s.approval_left(now).map(|_| s.request),
             })
@@ -667,6 +725,60 @@ mod tests {
         store.apply(event("a", "/p/peal"), Activity::Started, t0);
         store.apply(event("a", "/p/peal"), Activity::Working, t0);
         assert_eq!(store.panel(t0).sessions.len(), 1);
+    }
+
+    fn subagent(id: &str, change: fn(String) -> Subagent) -> SessionEvent {
+        SessionEvent {
+            subagent: Some(change(id.into())),
+            ..event("a", "/p/peal")
+        }
+    }
+
+    #[test]
+    fn subagents_count_while_running_and_go_with_the_turn() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let count = |store: &Store| store.panel(now).sessions[0].subagents;
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(subagent("x", Subagent::Running), Activity::Subagent, now);
+        store.apply(subagent("y", Subagent::Running), Activity::Working, now);
+        store.apply(subagent("y", Subagent::Running), Activity::Working, now);
+        assert_eq!(count(&store), 2);
+        store.apply(subagent("x", Subagent::Stopped), Activity::Subagent, now);
+        assert_eq!(count(&store), 1);
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        assert_eq!(count(&store), 0);
+        let later = now + WORKING_STALE;
+        store.apply(subagent("z", Subagent::Running), Activity::Working, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, later);
+        assert_eq!(store.panel(later).sessions[0].subagents, 0);
+    }
+
+    #[test]
+    fn a_subagent_event_neither_starts_nor_revives_a_session() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.apply(subagent("x", Subagent::Running), Activity::Subagent, now);
+        assert!(store.panel(now).sessions.is_empty());
+    }
+
+    #[test]
+    fn the_model_is_kept_until_an_event_names_another() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let with = |model: &str| SessionEvent {
+            model: Some(model.into()),
+            ..event("a", "/p/peal")
+        };
+        store.apply(with("claude-sonnet-5-5"), Activity::Started, now);
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        let model = |store: &Store| store.panel(now).sessions[0].model.clone();
+        assert_eq!(model(&store), None, "a session starts with its first event");
+        store.apply(with("claude-sonnet-5-5"), Activity::Working, now);
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        assert_eq!(model(&store).as_deref(), Some("claude-sonnet-5-5"));
+        store.apply(with("claude-opus-5-5"), Activity::Working, now);
+        assert_eq!(model(&store).as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]

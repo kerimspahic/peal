@@ -65,6 +65,7 @@ const WING: CGFloat = 74.0;
 const INSET: CGFloat = 8.0;
 const ICON: CGFloat = 20.0;
 const DOT: CGFloat = 7.0;
+const RIPPLE_GAP: CGFloat = 2.0;
 const CHECK: CGFloat = 9.0;
 /// Between a status mark and its count.
 const MARK_GAP: CGFloat = 4.0;
@@ -81,6 +82,10 @@ const BAR_HEIGHT: CGFloat = 13.0;
 const SLIDE: f64 = 8.0;
 const PANEL_WIDTH: CGFloat = 580.0;
 const PANEL_RADIUS: CGFloat = 26.0;
+/// A session row before its command and buttons: name, title and status.
+const ROW_HEAD: CGFloat = 58.0;
+/// The model and subagent chips beside a row's name.
+const CHIP_HEIGHT: CGFloat = 18.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
 const ARRIVAL_DEPTH: CGFloat = 52.0;
 const ARRIVAL_RADIUS: CGFloat = 22.0;
@@ -194,11 +199,12 @@ pub enum Effect {
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
-const SOUND_KINDS: [Kind; 4] = [
+const SOUND_KINDS: [Kind; 5] = [
     Kind::Approval,
     Kind::Question,
     Kind::Waiting,
     Kind::Finished,
+    Kind::Subagent,
 ];
 const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
 const NO_NOTCH: [NoNotch; 2] = [NoNotch::Pill, NoNotch::Banners];
@@ -555,6 +561,8 @@ pub struct Notch {
     actions: Retained<Actions>,
     shape: Retained<CAShapeLayer>,
     icon: Retained<CALayer>,
+    /// Behind the icon: rings out once when a subagent finishes.
+    ripple: Retained<CALayer>,
     status: StatusLayers,
     bars: Vec<Retained<CALayer>>,
     /// The wings' outer edges and shared centre line, in canvas coordinates.
@@ -688,8 +696,23 @@ impl Notch {
         let left_edge = CANVAS_WIDTH / 2.0 - notch_width / 2.0 - WING;
         let right_edge = CANVAS_WIDTH / 2.0 + notch_width / 2.0 + WING;
 
+        let icon_frame = rect(left_edge + INSET, mid_y - ICON / 2.0, ICON, ICON);
+        // Just outside the icon, so it shows from its first frame rather
+        // than only once it has grown out from under it.
+        let ripple = CALayer::new();
+        ripple.setFrame(rect(
+            icon_frame.origin.x - RIPPLE_GAP,
+            icon_frame.origin.y - RIPPLE_GAP,
+            ICON + 2.0 * RIPPLE_GAP,
+            ICON + 2.0 * RIPPLE_GAP,
+        ));
+        ripple.setCornerRadius(5.0 + RIPPLE_GAP);
+        ripple.setBorderWidth(1.5);
+        ripple.setOpacity(0.0);
+        root.addSublayer(&ripple);
+
         let icon = CALayer::new();
-        icon.setFrame(rect(left_edge + INSET, mid_y - ICON / 2.0, ICON, ICON));
+        icon.setFrame(icon_frame);
         icon.setCornerRadius(5.0);
         icon.setMasksToBounds(true);
         icon.setContentsGravity(unsafe { kCAGravityResizeAspectFill });
@@ -727,6 +750,7 @@ impl Notch {
             actions,
             shape,
             icon,
+            ripple,
             status,
             bars,
             left_edge,
@@ -919,6 +943,16 @@ impl Notch {
         self.transition(body);
         let arrival = self.arrival;
         self.after(hold, Event::ArrivalDone(arrival));
+    }
+
+    /// A subagent finished: one grey ring out from the glyph, and the wings
+    /// stay as they are. Open, the row's subagent chip already changed.
+    pub fn ripple(&self) {
+        if self.mode != Mode::Closed || self.model == NotchModel::Idle {
+            return;
+        }
+        self.ripple.setBorderColor(Some(&rgb(self.palette.done)));
+        ring_out(&self.ripple, reduce_motion());
     }
 
     /// The cursor moved over an arrival: it stays down, and its countdown
@@ -1971,7 +2005,6 @@ impl Notch {
         arrived: &[&str],
         opening: bool,
     ) -> (Retained<NSView>, CGFloat) {
-        let p = self.palette;
         let content = self.blank_canvas();
         let left = EAR + 16.0;
         let width = PANEL_WIDTH - 32.0;
@@ -2002,20 +2035,7 @@ impl Notch {
             playing,
             CGPoint::new(next, y),
         ));
-        content.addSubview(&self.symbol_button(
-            "gearshape",
-            "Settings",
-            sel!(showSettings:),
-            p.secondary,
-            rect(left + width - 64.0, y, 30.0, 28.0),
-        ));
-        content.addSubview(&self.symbol_button(
-            "chevron.up",
-            "Close Peal",
-            sel!(close:),
-            p.secondary,
-            rect(left + width - 30.0, y, 30.0, 28.0),
-        ));
+        self.toolbar(&content, left, width);
         y -= 10.0;
 
         self.elapsed = None;
@@ -2030,6 +2050,72 @@ impl Notch {
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
         };
         (content, CANVAS_HEIGHT - y + 16.0)
+    }
+
+    /// The open panel's top row, either side of the camera, which holds
+    /// nothing else once the wings have made way: the counts the right wing
+    /// showed on the left, settings and close on the right. The tabs get the
+    /// row below to themselves.
+    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) {
+        let p = self.palette;
+        let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
+        content.addSubview(&self.symbol_button(
+            "gearshape",
+            "Settings",
+            sel!(showSettings:),
+            p.secondary,
+            rect(left + width - 64.0, y, 30.0, 28.0),
+        ));
+        content.addSubview(&self.symbol_button(
+            "chevron.up",
+            "Close Peal",
+            sel!(close:),
+            p.secondary,
+            rect(left + width - 30.0, y, 30.0, 28.0),
+        ));
+
+        let count = |state| {
+            self.panel_model
+                .sessions
+                .iter()
+                .filter(|s| s.state == state)
+                .count()
+        };
+        let counts = [
+            (
+                count(SessionState::Waiting),
+                "waiting",
+                Tone::Clay,
+                p.waiting_text,
+            ),
+            (
+                count(SessionState::Working),
+                "working",
+                Tone::Green,
+                p.working_text,
+            ),
+        ];
+        let font = self.font(LABEL_SIZE, Weight::Semibold);
+        let camera = CANVAS_WIDTH / 2.0 - self.notch_width / 2.0 - 8.0;
+        let mut x = left + 4.0;
+        let mid = CANVAS_HEIGHT - self.height / 2.0;
+        for (n, word, tone, color) in counts.into_iter().filter(|(n, ..)| *n > 0) {
+            let text = format!("{n} {word}");
+            let text_w = text_width(&text, &font);
+            if x + DOT + MARK_GAP + text_w > camera {
+                break;
+            }
+            content.addSubview(&self.mark_view(tone, rect(x, mid - DOT / 2.0, DOT, DOT)));
+            x += DOT + MARK_GAP;
+            content.addSubview(&self.label(
+                &text,
+                LABEL_SIZE,
+                Weight::Semibold,
+                color,
+                rect(x - 2.0, mid - 7.0, text_w + 6.0, 14.0),
+            ));
+            x += text_w + 2.0 * PAIR_GAP;
+        }
     }
 
     /// A tab that reports: the Claude tab carries a badge while something
@@ -2168,7 +2254,8 @@ impl Notch {
             .rows
             .iter()
             .map(|row| {
-                58.0 + 8.0
+                ROW_HEAD
+                    + 8.0
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
                     + if row.approval.is_some() { 44.0 } else { 0.0 }
             })
@@ -2183,7 +2270,7 @@ impl Notch {
         let spare = (y - 24.0 - one_line).max(0.0);
         let lines = (1 + (spare / DETAIL_LINE / with_detail as CGFloat) as isize).min(DETAIL_LINES);
         for (index, row) in view.rows.iter().enumerate() {
-            let mut height = 58.0;
+            let mut height = ROW_HEAD;
             let detail = row
                 .detail
                 .as_deref()
@@ -2300,7 +2387,7 @@ impl Notch {
         let (w, h) = (frame.size.width, frame.size.height);
         let glyph = self.image_view(
             self.claude_glyph.as_deref(),
-            rect(14.0, h - 14.0 - 32.0, 32.0, 32.0),
+            rect(14.0, h - 13.0 - 32.0, 32.0, 32.0),
             8.0,
         );
         if row.tone == Tone::Clay
@@ -2313,24 +2400,32 @@ impl Notch {
 
         let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
         let text_w = w - 56.0 - 14.0 - button_width;
+        self.name_line(&view, row, rect(56.0, h - 30.0, text_w, 17.0));
+        // The status shares the title's line, flush right. It gets up to
+        // half the line and is cut at its end; the title takes the rest.
+        let line_y = h - 47.0;
+        let status_w =
+            (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(text_w / 2.0);
+        let status_x = 56.0 + text_w - status_w;
+        let mark_x = status_x - 3.0 - DOT;
         view.addSubview(&self.label(
             &row.title,
-            13.0,
-            Weight::Bold,
-            p.primary,
-            rect(56.0, h - 31.0, text_w, 17.0),
+            12.0,
+            Weight::Regular,
+            p.secondary,
+            rect(56.0, line_y, mark_x - 12.0 - 56.0, 16.0),
         ));
         let color = match row.tone {
             Tone::Clay => p.waiting_text,
             Tone::Grey | Tone::Green => p.secondary,
         };
-        view.addSubview(&self.mark_view(row.tone, rect(56.0, h - 45.0, DOT, DOT)));
+        view.addSubview(&self.mark_view(row.tone, rect(mark_x, line_y + 5.0, DOT, DOT)));
         view.addSubview(&self.label(
             &row.status,
             12.0,
             Weight::Regular,
             color,
-            rect(68.0, h - 50.0, text_w - 12.0, 16.0),
+            rect(status_x, line_y, status_w, 16.0),
         ));
 
         let mut bottom = 12.0;
@@ -2401,7 +2496,7 @@ impl Notch {
                 open,
                 sel!(openSession:),
                 p.primary,
-                rect(w - 14.0 - 26.0, h - 14.0 - 26.0, 26.0, 26.0),
+                rect(w - 14.0 - 26.0, h - (ROW_HEAD + 26.0) / 2.0, 26.0, 26.0),
             );
             button.setWantsLayer(true);
             if let Some(layer) = button.layer() {
@@ -2413,6 +2508,61 @@ impl Notch {
             view.addSubview(&button);
         }
         view
+    }
+
+    /// The name, then the model and subagent chips. The panel never widens:
+    /// the chips keep their size and the name is cut short, and if even
+    /// they don't fit, the subagents go first, then the model.
+    fn name_line(&self, view: &NSView, row: &RowView, frame: CGRect) {
+        let p = self.palette;
+        let font = self.font(11.0, Weight::Semibold);
+        let mut chips: Vec<(&str, bool, CGFloat)> = row
+            .model
+            .iter()
+            .map(|model| (model.as_str(), false))
+            .chain(row.subagents.iter().map(|n| (n.as_str(), true)))
+            .map(|(text, ring)| {
+                let mark = if ring { DOT + 5.0 } else { 0.0 };
+                (text, ring, 7.0 + mark + text_width(text, &font) + 7.0)
+            })
+            .collect();
+        let room = |chips: &[(&str, bool, CGFloat)]| {
+            frame.size.width - chips.iter().map(|(_, _, w)| w + 6.0).sum::<CGFloat>()
+        };
+        while !chips.is_empty() && room(&chips) < 60.0 {
+            chips.pop();
+        }
+        // A label pads its text by a few points each side.
+        let name_w =
+            (text_width(&row.name, &self.font(13.0, Weight::Bold)) + 6.0).min(room(&chips));
+        view.addSubview(&self.label(
+            &row.name,
+            13.0,
+            Weight::Bold,
+            p.primary,
+            rect(frame.origin.x, frame.origin.y, name_w, frame.size.height),
+        ));
+        let mut x = frame.origin.x + name_w + 4.0;
+        let y = frame.origin.y + (frame.size.height - CHIP_HEIGHT) / 2.0;
+        for (text, ring, width) in chips {
+            let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), p.inset, CHIP_HEIGHT / 2.0);
+            let mut text_x = 7.0;
+            if ring {
+                chip.addSubview(
+                    &self.mark_view(Tone::Green, rect(7.0, (CHIP_HEIGHT - DOT) / 2.0, DOT, DOT)),
+                );
+                text_x += DOT + 5.0;
+            }
+            chip.addSubview(&self.label(
+                text,
+                11.0,
+                Weight::Semibold,
+                p.secondary,
+                rect(text_x - 3.0, 2.0, width - text_x + 1.0, 14.0),
+            ));
+            view.addSubview(&chip);
+            x += width + 6.0;
+        }
     }
 
     /// A row's status mark: the clay dot waits, the turning ring works, a
@@ -2740,26 +2890,34 @@ impl Notch {
             (
                 Switch::OnlyWhenNeeded,
                 "Only when it needs me",
-                "Finished shows, without a drop-down",
+                "No drop-down for Finished",
+            ),
+            (
+                Switch::Subagents,
+                "Subagents finishing",
+                "A soft sound and a ripple",
             ),
         ];
         let group = self.switch_group(&claude_rows, column);
         let group_height = group.frame().size.height;
         group.setFrameOrigin(CGPoint::new(right, y - group_height));
         content.addSubview(&group);
-        y -= group_height;
 
-        y -= 18.0 + 14.0;
-        content.addSubview(&self.section("Sounds", rect(left + 4.0, y, column, 14.0)));
+        // From here each column stacks on its own, so the taller Claude
+        // Code group leaves no hole under the shortcut hint.
+        let mut left_y = y - 26.0 - 22.0 - 18.0 - 14.0;
+        let mut right_y = y - group_height - 18.0 - 14.0;
+        content.addSubview(&self.section("Sounds", rect(left + 4.0, left_y, column, 14.0)));
         content.addSubview(&self.section(
             "Screens without a notch",
-            rect(right + 4.0, y, column, 14.0),
+            rect(right + 4.0, right_y, column, 14.0),
         ));
-        y -= 8.0;
+        left_y -= 8.0;
+        right_y -= 8.0;
         let row_height = 36.0;
         let sounds_height = row_height * SOUND_KINDS.len() as CGFloat;
         let sounds = self.box_view(
-            rect(left, y - sounds_height, column, sounds_height),
+            rect(left, left_y - sounds_height, column, sounds_height),
             self.palette.row,
             16.0,
         );
@@ -2770,6 +2928,7 @@ impl Notch {
                 Kind::Question => QUESTION,
                 Kind::Waiting => self.palette.waiting_text,
                 Kind::Finished => self.palette.working,
+                Kind::Subagent => self.palette.done,
             };
             sounds.addSubview(&self.box_view(rect(14.0, row_y + 14.0, 8.0, 8.0), dot, 4.0));
             sounds.addSubview(&self.label(
@@ -2801,22 +2960,21 @@ impl Notch {
             &["Pill at the top", "Banners only"],
             no_notch.unwrap_or(0),
             sel!(pickNoNotch:),
-            rect(right, y - 26.0, column, 26.0),
+            rect(right, right_y - 26.0, column, 26.0),
         ));
         let focus = self.switch_group(
             &[(
                 Switch::FollowFocus,
                 "Follow Focus modes",
-                "Arrivals become banners Focus filters",
+                "Focus can silence arrivals",
             )],
             column,
         );
-        focus.setFrameOrigin(CGPoint::new(
-            right,
-            y - 26.0 - 10.0 - focus.frame().size.height,
-        ));
+        right_y -= 26.0 + 10.0 + focus.frame().size.height;
+        focus.setFrameOrigin(CGPoint::new(right, right_y));
         content.addSubview(&focus);
-        y -= sounds_height;
+        left_y -= sounds_height;
+        y = left_y.min(right_y);
 
         y -= 16.0 + 20.0;
         content.addSubview(&self.label(
@@ -3279,6 +3437,7 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Question => "Question",
         Kind::Waiting => "Waiting",
         Kind::Finished => "Finished",
+        Kind::Subagent => "Subagent",
     }
 }
 
@@ -3605,6 +3764,34 @@ fn spin(ring: &CALayer) {
     turn.setDuration(1.0);
     turn.setRepeatCount(f32::INFINITY);
     ring.addAnimation_forKey(&turn, Some(ns_string!("spin")));
+}
+
+/// A subagent finished: a single ring grows out from around the glyph and
+/// fades, staying inside the wing. With reduced motion it only fades.
+fn ring_out(ripple: &CALayer, still: bool) {
+    // Fading at an even pace while the ring eases out keeps it visible for
+    // most of its growth; easing both had it gone almost at once.
+    let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+    unsafe {
+        fade.setFromValue(Some(NSNumber::new_f64(0.9).as_ref()));
+        fade.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+    }
+    fade.setDuration(0.9);
+    ripple.addAnimation_forKey(&fade, Some(ns_string!("ripple-fade")));
+    if still {
+        return;
+    }
+    let grow = CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale")));
+    unsafe {
+        grow.setFromValue(Some(NSNumber::new_f64(1.0).as_ref()));
+        // 24 pt to 31 pt: the wing is 32 pt tall.
+        grow.setToValue(Some(NSNumber::new_f64(1.3).as_ref()));
+    }
+    grow.setDuration(0.9);
+    grow.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(unsafe {
+        kCAMediaTimingFunctionEaseOut
+    })));
+    ripple.addAnimation_forKey(&grow, Some(ns_string!("ripple")));
 }
 
 /// Done: the check draws itself once, then sits still.

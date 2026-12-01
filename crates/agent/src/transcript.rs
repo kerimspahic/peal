@@ -1,6 +1,7 @@
-//! The session's name as Claude Code shows it, read from the transcript.
+//! What a session's transcript says that its hooks don't: the name Claude
+//! Code shows for it, and the model answering it.
 
-use std::io::BufRead;
+use std::io::{BufRead, Read, Seek, SeekFrom};
 
 use serde_json::Value;
 
@@ -33,6 +34,38 @@ pub fn session_title(transcript: impl BufRead) -> Option<String> {
         }
     }
     custom.or(generated).or(first_prompt).map(|t| truncate(&t))
+}
+
+/// The model is on every reply, so only the end of the file is read: this
+/// runs on every tool call. A tail that holds no reply (one huge tool
+/// result) gives `None`, and the caller keeps the model it had.
+const TAIL: u64 = 64 * 1024;
+
+/// The model behind the latest reply of the main agent, so it follows
+/// `/model`. Subagents' replies (sidechains) can use another model.
+pub fn model(mut transcript: impl Read + Seek) -> Option<String> {
+    let len = transcript.seek(SeekFrom::End(0)).ok()?;
+    let start = len.saturating_sub(TAIL);
+    transcript.seek(SeekFrom::Start(start)).ok()?;
+    let mut tail = Vec::new();
+    transcript.read_to_end(&mut tail).ok()?;
+    let mut lines = tail.split(|&b| b == b'\n');
+    if start > 0 {
+        // Starts mid-line.
+        lines.next();
+    }
+    lines
+        .rev()
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter(|line| line.contains(r#""type":"assistant""#))
+        .filter_map(parse)
+        .filter(|entry| entry["isSidechain"] != true)
+        .find_map(|entry| {
+            string(&entry["message"]["model"])
+                // Claude Code's own messages, such as an API error, say
+                // `<synthetic>`.
+                .filter(|model| !model.starts_with('<'))
+        })
 }
 
 fn parse(line: &str) -> Option<Value> {
@@ -194,6 +227,44 @@ mod tests {
             session_title(&bytes[..]).as_deref(),
             Some("Tidy my zsh config")
         );
+    }
+
+    fn reply(model: &str, sidechain: bool) -> String {
+        format!(
+            r#"{{"type":"assistant","isSidechain":{sidechain},"message":{{"model":"{model}","content":[]}}}}"#
+        )
+    }
+
+    #[test]
+    fn model_is_the_main_agents_latest_real_reply() {
+        let t = transcript(&[
+            &reply("claude-sonnet-5-5", false),
+            PROMPT,
+            &reply("claude-opus-5-5", false),
+            &reply("claude-haiku-5-5", true),
+            &reply("<synthetic>", false),
+            "",
+        ]);
+        assert_eq!(
+            model(std::io::Cursor::new(t)).as_deref(),
+            Some("claude-opus-5-5")
+        );
+    }
+
+    #[test]
+    fn model_reads_only_the_tail_and_skips_the_line_it_starts_in() {
+        let padding = format!(
+            r#"{{"type":"user","message":{{"content":"{}"}}}}"#,
+            "x".repeat(TAIL as usize)
+        );
+        let t = transcript(&[&reply("claude-sonnet-5-5", false), &padding]);
+        assert_eq!(model(std::io::Cursor::new(t)), None);
+        let t = transcript(&[&padding, &reply("claude-opus-5-5", false)]);
+        assert_eq!(
+            model(std::io::Cursor::new(t)).as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(model(std::io::Cursor::new(Vec::new())), None);
     }
 
     #[test]

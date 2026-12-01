@@ -13,7 +13,7 @@ mod spotify;
 mod spotify_bridge;
 mod store;
 mod theme;
-mod title;
+mod transcript;
 mod vscode;
 mod watch;
 
@@ -409,6 +409,12 @@ fn announce_in(app: &mut App, mut banner: Banner) {
             banner.sound = sound;
             notifier::post(&banner);
         }
+        Route::Ripple(sound) => {
+            notch::play(sound);
+            if let Some(notch) = &app.notch {
+                notch.ripple();
+            }
+        }
         Route::Nothing => {}
     }
 }
@@ -480,6 +486,11 @@ fn on_message(message: Message, connection: socket::Connection) {
     // Claude Code is on, and whether this is an idle prompt for a turn whose
     // Finished arrival has already been shown.
     let announce = Arc::new(AtomicBool::new(true));
+    let subagent = prepared
+        .banner
+        .as_ref()
+        .and_then(|b| b.alert.as_ref())
+        .is_some_and(|alert| alert.kind == claude::Kind::Subagent);
     let (answer, answered) = mpsc::channel();
     {
         let announce = announce.clone();
@@ -503,6 +514,11 @@ fn on_message(message: Message, connection: socket::Connection) {
                 {
                     announce.store(false, Ordering::Relaxed);
                 }
+                // Late, after its session ended, or for one Peal never saw:
+                // a sound with nothing on screen to say where it came from.
+                if subagent && app.store.state(&event.id, now).is_none() {
+                    announce.store(false, Ordering::Relaxed);
+                }
                 if !app.config.claude.approve_from_notch
                     && let Hold::Request { answerable } = &mut event.hold
                 {
@@ -519,9 +535,13 @@ fn on_message(message: Message, connection: socket::Connection) {
         });
     }
     if let Some(pending) = prepared.banner {
+        // A ripple shows no title, and transcripts run to tens of megabytes.
         let title = pending.title.clone().or_else(|| {
+            if subagent {
+                return None;
+            }
             let file = std::fs::File::open(pending.transcript.as_deref()?).ok()?;
-            title::session_title(std::io::BufReader::new(file))
+            transcript::session_title(std::io::BufReader::new(file))
         });
         let session_id = session_id.clone();
         DispatchQueue::main().exec_async(move || {
@@ -537,6 +557,9 @@ fn on_message(message: Message, connection: socket::Connection) {
                     (Some(banner), _) => (banner, false, false),
                     (None, Some(alert)) => {
                         let always = alert.kind == claude::Kind::Approval;
+                        // A subagent finishing must not take the window from
+                        // the session's own Finished, which often follows it.
+                        let dedupe = alert.kind != claude::Kind::Subagent;
                         let banner = Banner::from_alert(
                             alert,
                             &pending.folder,
@@ -544,7 +567,7 @@ fn on_message(message: Message, connection: socket::Connection) {
                             pending.host,
                             pending.in_extension,
                         );
-                        (banner, true, always)
+                        (banner, dedupe, always)
                     }
                     (None, None) => return,
                 };
@@ -650,6 +673,13 @@ fn prepare(message: Message) -> Prepared {
             detail,
             hold: claude::hold(&payload),
             call: claude::call(&payload),
+            // The payload's is the model the session started on; the
+            // transcript's is the one answering now.
+            model: field("transcript_path")
+                .and_then(|path| std::fs::File::open(path).ok())
+                .and_then(transcript::model)
+                .or_else(|| field("model").map(String::from)),
+            subagent: claude::subagent(&payload),
         };
         (event, activity)
     });

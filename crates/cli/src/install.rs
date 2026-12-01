@@ -15,6 +15,8 @@ const HOOKS: &[(&str, Option<&str>)] = &[
     ("PostToolUse", None),
     ("Notification", None),
     ("Stop", None),
+    ("SubagentStart", None),
+    ("SubagentStop", None),
     ("SessionEnd", None),
 ];
 

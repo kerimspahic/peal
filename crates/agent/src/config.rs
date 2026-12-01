@@ -132,6 +132,8 @@ pub struct ClaudeConfig {
     pub quiet_when_in_front: bool,
     /// Finished sessions still show, but don't drop down or play a sound.
     pub only_when_needed: bool,
+    /// A subagent finishing gets a soft sound and a ripple, never a drop-down.
+    pub subagents: bool,
 }
 
 impl Default for ClaudeConfig {
@@ -141,6 +143,7 @@ impl Default for ClaudeConfig {
             approve_from_notch: true,
             quiet_when_in_front: false,
             only_when_needed: false,
+            subagents: true,
         }
     }
 }
@@ -152,6 +155,7 @@ pub struct Sounds {
     pub question: String,
     pub waiting: String,
     pub finished: String,
+    pub subagent: String,
 }
 
 impl Default for Sounds {
@@ -161,6 +165,7 @@ impl Default for Sounds {
             question: Kind::Question.sound().into(),
             waiting: Kind::Waiting.sound().into(),
             finished: Kind::Finished.sound().into(),
+            subagent: Kind::Subagent.sound().into(),
         }
     }
 }
@@ -172,6 +177,7 @@ impl Sounds {
             Kind::Question => &self.question,
             Kind::Waiting => &self.waiting,
             Kind::Finished => &self.finished,
+            Kind::Subagent => &self.subagent,
         }
     }
 
@@ -181,6 +187,7 @@ impl Sounds {
             Kind::Question => &mut self.question,
             Kind::Waiting => &mut self.waiting,
             Kind::Finished => &mut self.finished,
+            Kind::Subagent => &mut self.subagent,
         }
     }
 
@@ -205,17 +212,19 @@ pub enum Switch {
     ApproveFromNotch,
     QuietWhenInFront,
     OnlyWhenNeeded,
+    Subagents,
     FollowFocus,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 7] = [
+    pub const ALL: [Switch; 8] = [
         Switch::Spotify,
         Switch::Claude,
         Switch::Scripts,
         Switch::ApproveFromNotch,
         Switch::QuietWhenInFront,
         Switch::OnlyWhenNeeded,
+        Switch::Subagents,
         Switch::FollowFocus,
     ];
 
@@ -227,6 +236,7 @@ impl Switch {
             Switch::ApproveFromNotch => config.claude.approve_from_notch,
             Switch::QuietWhenInFront => config.claude.quiet_when_in_front,
             Switch::OnlyWhenNeeded => config.claude.only_when_needed,
+            Switch::Subagents => config.claude.subagents,
             Switch::FollowFocus => config.notch.follow_focus,
         }
     }
@@ -239,6 +249,7 @@ impl Switch {
             Switch::ApproveFromNotch => &mut config.claude.approve_from_notch,
             Switch::QuietWhenInFront => &mut config.claude.quiet_when_in_front,
             Switch::OnlyWhenNeeded => &mut config.claude.only_when_needed,
+            Switch::Subagents => &mut config.claude.subagents,
             Switch::FollowFocus => &mut config.notch.follow_focus,
         }
     }
@@ -274,6 +285,8 @@ pub enum Route {
     /// Drop down from the notch (or the pill), playing the sound itself.
     Arrival(Sound),
     Banner(Sound),
+    /// The sound and a ripple in the wing: no drop-down, no banner.
+    Ripple(Sound),
     Nothing,
 }
 
@@ -315,11 +328,21 @@ impl Config {
         }
         let sound = match origin {
             Origin::Claude(kind) => {
-                if self.claude.only_when_needed && kind == Kind::Finished {
+                let news = matches!(kind, Kind::Finished | Kind::Subagent);
+                if self.claude.only_when_needed && news {
                     return Route::Nothing;
                 }
                 if self.claude.quiet_when_in_front && in_front {
                     return Route::Nothing;
+                }
+                if kind == Kind::Subagent {
+                    // A banner is the loud kind of notice, so Focus mode,
+                    // which turns arrivals into banners, silences these.
+                    return if self.claude.subagents && !self.notch.follow_focus {
+                        Route::Ripple(self.sounds.sound(kind))
+                    } else {
+                        Route::Nothing
+                    };
                 }
                 self.sounds.sound(kind)
             }
@@ -588,6 +611,36 @@ mod tests {
         assert_eq!(
             off.route(Origin::Script, Sound::Default, true, false),
             Route::Nothing
+        );
+    }
+
+    #[test]
+    fn a_subagent_finishing_only_ripples_and_never_becomes_a_banner() {
+        let subagent = Origin::Claude(Kind::Subagent);
+        let config = Config::default();
+        for drawn in [true, false] {
+            assert_eq!(
+                config.route(subagent, Sound::Default, drawn, false),
+                Route::Ripple(Sound::Named("Tink"))
+            );
+        }
+        for quiet in [
+            |c: &mut Config| c.claude.subagents = false,
+            |c: &mut Config| c.claude.only_when_needed = true,
+            |c: &mut Config| c.notch.follow_focus = true,
+        ] {
+            let mut config = Config::default();
+            quiet(&mut config);
+            assert_eq!(
+                config.route(subagent, Sound::Default, true, false),
+                Route::Nothing
+            );
+        }
+        let mut silent = Config::default();
+        silent.apply(Change::Sound(Kind::Subagent, NO_SOUND.into()));
+        assert_eq!(
+            silent.route(subagent, Sound::Default, true, false),
+            Route::Ripple(Sound::Silent)
         );
     }
 }

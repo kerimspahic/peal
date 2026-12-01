@@ -190,10 +190,17 @@ dotfiles. Every key is optional; these are the defaults.
     "enabled": true,
     "approveFromNotch": true,
     "quietWhenInFront": false,
-    "onlyWhenNeeded": false
+    "onlyWhenNeeded": false,
+    "subagents": true
   },
   "scripts": { "enabled": true },
-  "sounds":  { "approval": "Funk", "question": "Submarine", "waiting": "Ping", "finished": "Glass" },
+  "sounds":  {
+    "approval": "Funk",
+    "question": "Submarine",
+    "waiting": "Ping",
+    "finished": "Glass",
+    "subagent": "Tink"
+  },
   "look":    { "theme": "hardware", "accent": "theme" }
 }
 ```
@@ -201,6 +208,8 @@ dotfiles. Every key is optional; these are the defaults.
 - `openOn`: `hover`, `click` or `shortcut`. ⌃⌥Space opens the notch whichever
   it is.
 - `noNotch`: `pill` or `banners`, for screens without a notch.
+- `subagents`: a subagent finishing plays its own soft sound and sends one
+  ripple out from the Claude glyph. It never drops down or posts a banner.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `theme`: `hardware`, `system`, `mono`, `terminal` or `glass` (macOS 26 and
   later; `hardware` before). The closed notch is black in every theme.

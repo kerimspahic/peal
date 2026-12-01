@@ -8,6 +8,9 @@ pub enum Kind {
     Question,
     Waiting,
     Finished,
+    /// One of a session's subagents finished. The session carries on, so
+    /// this is noted quietly rather than announced.
+    Subagent,
 }
 
 impl Kind {
@@ -17,6 +20,7 @@ impl Kind {
             Kind::Question => "Question",
             Kind::Waiting => "Waiting for you",
             Kind::Finished => "Finished",
+            Kind::Subagent => "Subagent finished",
         }
     }
 
@@ -27,6 +31,7 @@ impl Kind {
             Kind::Question => "Submarine",
             Kind::Waiting => "Ping",
             Kind::Finished => "Glass",
+            Kind::Subagent => "Tink",
         }
     }
 }
@@ -44,6 +49,8 @@ pub struct Alert {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activity {
     Started,
+    /// A subagent started or stopped: the session's state stays as it is.
+    Subagent,
     Working,
     Waiting,
     Finished,
@@ -75,6 +82,7 @@ pub fn activity(payload: &Value) -> Option<Activity> {
         },
         "Stop" => Activity::Finished,
         "SessionEnd" => Activity::Ended,
+        "SubagentStart" | "SubagentStop" => Activity::Subagent,
         _ => return None,
     })
 }
@@ -150,6 +158,23 @@ impl Call {
     }
 }
 
+/// A subagent coming or going. Its tool calls say it's running too, so the
+/// count is right even for a session started before Peal's subagent hooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subagent {
+    Running(String),
+    Stopped(String),
+}
+
+pub fn subagent(payload: &Value) -> Option<Subagent> {
+    let id = payload["agent_id"].as_str()?.to_string();
+    match payload["hook_event_name"].as_str()? {
+        "SubagentStart" | "PreToolUse" => Some(Subagent::Running(id)),
+        "SubagentStop" => Some(Subagent::Stopped(id)),
+        _ => None,
+    }
+}
+
 pub fn call(payload: &Value) -> Option<Call> {
     Some(Call {
         agent: payload["agent_id"].as_str().map(String::from),
@@ -182,6 +207,7 @@ pub fn alert(payload: &Value) -> Option<Alert> {
             Kind::Finished,
             field("last_assistant_message").and_then(first_line),
         ),
+        "SubagentStop" => (Kind::Subagent, field("agent_type").map(String::from)),
         _ => return None,
     };
     Some(Alert {
@@ -344,6 +370,30 @@ mod tests {
         );
         assert_eq!(
             at("Notification", json!({"notification_type": "auth_success"})),
+            None
+        );
+        assert_eq!(
+            at("SubagentStop", json!({"agent_id": "a1"})),
+            Some(Activity::Subagent)
+        );
+    }
+
+    #[test]
+    fn subagents_are_told_by_their_id_and_the_main_agent_is_not_one() {
+        let running = |event: &str| subagent(&hook(event, json!({"agent_id": "a1"})));
+        assert_eq!(
+            running("SubagentStart"),
+            Some(Subagent::Running("a1".into()))
+        );
+        assert_eq!(running("PreToolUse"), Some(Subagent::Running("a1".into())));
+        assert_eq!(
+            running("SubagentStop"),
+            Some(Subagent::Stopped("a1".into()))
+        );
+        // Can land after SubagentStop: async hooks don't keep their order.
+        assert_eq!(running("PostToolUse"), None);
+        assert_eq!(
+            subagent(&hook("PreToolUse", json!({"tool_name": "Task"}))),
             None
         );
     }
@@ -521,5 +571,20 @@ mod tests {
         .unwrap();
         assert_eq!(done.kind, Kind::Finished);
         assert_eq!(done.detail.as_deref(), Some("Scaffolded the workspace."));
+    }
+
+    #[test]
+    fn a_subagent_finishing_is_its_own_kind_and_names_the_agent() {
+        let done = alert(&hook(
+            "SubagentStop",
+            json!({"agent_id": "a1", "agent_type": "Explore"}),
+        ))
+        .unwrap();
+        assert_eq!(done.kind, Kind::Subagent);
+        assert_eq!(done.detail.as_deref(), Some("Explore"));
+        assert_eq!(
+            alert(&hook("SubagentStart", json!({"agent_id": "a1"}))),
+            None
+        );
     }
 }

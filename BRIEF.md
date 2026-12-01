@@ -35,16 +35,23 @@ design work is choosing what text goes in which slot.
 | Just finished | Claude glyph | grey check, `1 done`, for 2 min or until the panel opens |
 | Music and Claude | album art with the meter beside it | Claude's status, whatever it is |
 | Arrival | drops down with the banner's text, then folds back into its wing: 2 s for a finished session, 4 s for anything else | |
+| Subagent finished | one grey ring grows out from the glyph and fades (0.9 s); a soft sound (`Tink`); no drop-down, no banner | unchanged |
 
 Both wings lay out from their outer edge, 8 pt in, on one centre line, so the
 two sides mirror each other. Counts use tabular figures. When the words don't
 fit beside the camera (`12 working`), the count stands alone.
 
-**Opened** (on hover or click, set in settings; a click on the bare notch opens it too, with nothing going on): a panel about 580 pt wide with
-`Claude Code` and `Music` tabs, a gear and a close chevron.
+**Opened** (on hover or click, set in settings; a click on the bare notch opens it too, with nothing going on): a panel 580 pt wide, and
+never wider. Its top row, either side of the camera, holds the waiting and
+working counts on the left and a gear and a close chevron on the right; the
+`Claude Code` and `Music` tabs have the row below to themselves.
 
-- **Claude tab:** one row per session, with glyph, `project · session title`, and
-  status with elapsed time. A small round arrow opens the session's app, and
+- **Claude tab:** one row per session, with glyph; the project in bold, with
+  chips for the model (`Opus 5.5`) and for running subagents (`2 subagents`,
+  only while any run); the session title on a dimmer second line, since Claude
+  Code's title often trails the work, with the status and elapsed time flush
+  right on the same line (up to half of it, cut at its end; the title gives way first). When the
+  line is too full, the name is cut short, never the panel widened. A small round arrow opens the session's app, and
   so does a click anywhere else on the row. The waiting row expands to show the
   tool and command, with a shell command's program in bold. While the notch can
   answer it, it also shows **Allow ↩** (the one filled button), **Deny** (text
@@ -60,7 +67,7 @@ fit beside the camera (`12 working`), the count stands alone.
   dims while off); "Opens when you" as a segmented control (Hover, Click,
   Shortcut); the look (a theme popup, and whether Allow takes the system
   accent); Claude Code's switches (Allow and Deny here, stay quiet when its
-  app is in front, only when it needs me); a sound popup and a preview button
+  app is in front, only when it needs me, subagents finishing); a sound popup and a preview button
   for each event; "Screens without a notch" (pill or banners only) and Follow
   Focus. The footer names `~/.config/peal/config.json` with **Reveal in
   Finder**, and **Quit Peal**, the only way to stop it short of `pkill`; it

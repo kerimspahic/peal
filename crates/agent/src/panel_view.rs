@@ -30,7 +30,14 @@ pub enum Tone {
 pub struct RowView {
     /// The session's ID, so a row that's new since the last build can slide in.
     pub id: String,
+    /// The folder: always right, so it leads.
+    pub name: String,
+    /// Claude Code's title for the session. It often trails the work, so
+    /// it's a hint under the name, not part of it.
     pub title: String,
+    pub model: Option<String>,
+    /// Running subagents, when there are any.
+    pub subagents: Option<String>,
     pub status: String,
     pub tone: Tone,
     /// The command or question a waiting session needs you for.
@@ -118,7 +125,11 @@ pub fn step(model: &PanelModel, selected: &str, up: bool) -> Option<String> {
 }
 
 fn row(session: &SessionRow) -> RowView {
-    let title = crate::store::session_name(&session.folder, session.title.as_deref(), &session.id);
+    // Two untitled sessions in one project still differ by their ID.
+    let title = session
+        .title
+        .clone()
+        .unwrap_or_else(|| session.id.chars().take(8).collect());
     let age = age(session.age);
     let (status, tone, detail) = match session.state {
         SessionState::Waiting => (
@@ -148,7 +159,14 @@ fn row(session: &SessionRow) -> RowView {
     };
     RowView {
         id: session.id.clone(),
+        name: session.project.clone(),
         title,
+        model: session.model.as_deref().map(model_name),
+        subagents: match session.subagents {
+            0 => None,
+            1 => Some("1 subagent".into()),
+            n => Some(format!("{n} subagents")),
+        },
         status,
         tone,
         detail,
@@ -163,6 +181,43 @@ fn row(session: &SessionRow) -> RowView {
             fraction: (left.as_secs_f64() / APPROVAL_WAIT.as_secs_f64()).clamp(0.0, 1.0),
             seconds: left.as_secs_f64(),
         }),
+    }
+}
+
+/// `claude-opus-5-5` as people say it: Opus 5.5. Dated and older IDs too
+/// (`claude-3-5-haiku-20241022` is Haiku 3.5); anything else, such as a
+/// model behind a proxy, as it is.
+pub fn model_name(id: &str) -> String {
+    let id = id.split('[').next().unwrap_or(id);
+    let Some(rest) = id.strip_prefix("claude-") else {
+        return id.to_string();
+    };
+    let mut family = None;
+    let mut version = Vec::new();
+    for part in rest.split('-') {
+        if part.chars().all(|c| c.is_ascii_digit()) {
+            // A date, not a version.
+            if part.len() <= 2 {
+                version.push(part);
+            }
+        } else if family.is_none() {
+            family = Some(part);
+        } else {
+            return id.to_string();
+        }
+    }
+    let Some(family) = family else {
+        return id.to_string();
+    };
+    let mut chars = family.chars();
+    let family: String = chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default();
+    if version.is_empty() {
+        family
+    } else {
+        format!("{family} {}", version.join("."))
     }
 }
 
@@ -234,6 +289,8 @@ mod tests {
             host: Some("com.microsoft.VSCode".into()),
             in_extension: false,
             folder: "/p/peal".into(),
+            model: Some("claude-opus-5-5".into()),
+            subagents: 0,
             approval: None,
             request: None,
         }
@@ -242,7 +299,10 @@ mod tests {
     #[test]
     fn waiting_row_is_clay_and_shows_what_it_waits_on() {
         let row = row(&session(SessionState::Waiting, 130));
-        assert_eq!(row.title, "peal · Notch design");
+        assert_eq!(row.name, "peal");
+        assert_eq!(row.title, "Notch design");
+        assert_eq!(row.model.as_deref(), Some("Opus 5.5"));
+        assert_eq!(row.subagents, None);
         assert_eq!(row.status, "Needs you · waiting 2 min");
         assert_eq!(row.tone, Tone::Clay);
         assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
@@ -275,8 +335,31 @@ mod tests {
         s.title = None;
         s.host = Some("com.example.Term".into());
         let row = row(&s);
-        assert_eq!(row.title, "peal · a");
+        assert_eq!(row.title, "a");
         assert_eq!(row.open_label, Some("Open"));
+    }
+
+    #[test]
+    fn subagents_are_counted_only_while_some_run() {
+        let mut s = session(SessionState::Working, 0);
+        s.subagents = 1;
+        assert_eq!(row(&s).subagents.as_deref(), Some("1 subagent"));
+        s.subagents = 3;
+        assert_eq!(row(&s).subagents.as_deref(), Some("3 subagents"));
+    }
+
+    #[test]
+    fn model_ids_read_as_people_say_them() {
+        assert_eq!(model_name("claude-opus-5-5"), "Opus 5.5");
+        assert_eq!(model_name("claude-sonnet-4-5-20250929"), "Sonnet 4.5");
+        assert_eq!(model_name("claude-opus-4-20250514"), "Opus 4");
+        assert_eq!(model_name("claude-3-5-haiku-20241022"), "Haiku 3.5");
+        assert_eq!(model_name("claude-opus-4-6[1m]"), "Opus 4.6");
+        assert_eq!(model_name("gpt-5"), "gpt-5");
+        assert_eq!(
+            model_name("claude-something-new-1"),
+            "claude-something-new-1"
+        );
     }
 
     #[test]
