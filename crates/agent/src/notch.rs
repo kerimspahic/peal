@@ -84,6 +84,8 @@ const PANEL_WIDTH: CGFloat = 580.0;
 const PANEL_RADIUS: CGFloat = 26.0;
 /// A session row before its command and buttons: name, title and status.
 const ROW_HEAD: CGFloat = 58.0;
+const COMPACT_ROW: CGFloat = 38.0;
+const COMPACT_GAP: CGFloat = 6.0;
 /// The model and subagent chips beside a row's name.
 const CHIP_HEIGHT: CGFloat = 18.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
@@ -1108,12 +1110,11 @@ impl Notch {
                 let selected = self.selection()?;
                 let request = self.selected.as_ref()?.1?;
                 let effect = self.answer(&selected, request, Decision::Allow);
-                let more = self
-                    .panel_model
-                    .sessions
+                // The model is from before the answer: the same session
+                // still waiting on another call counts too.
+                let more = panel_view::shown(&self.panel_model)
                     .iter()
-                    .take(panel_view::MAX_ROWS)
-                    .any(|s| s.id != selected && s.approval.is_some());
+                    .any(|s| s.approval.is_some() && (s.id != selected || s.waits > 1));
                 if effect.is_some() && !more {
                     self.close();
                 }
@@ -2254,6 +2255,9 @@ impl Notch {
             .rows
             .iter()
             .map(|row| {
+                if row.compact {
+                    return COMPACT_ROW + COMPACT_GAP;
+                }
                 ROW_HEAD
                     + 8.0
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
@@ -2269,8 +2273,15 @@ impl Notch {
             .max(1);
         let spare = (y - 24.0 - one_line).max(0.0);
         let lines = (1 + (spare / DETAIL_LINE / with_detail as CGFloat) as isize).min(DETAIL_LINES);
+        let mut more = view.more;
         for (index, row) in view.rows.iter().enumerate() {
-            let mut height = ROW_HEAD;
+            // Full rows always fit; finished ones only while the canvas
+            // has room, the rest join the count.
+            if row.compact && y - COMPACT_ROW - 32.0 < 0.0 {
+                more += view.rows.len() - index;
+                break;
+            }
+            let mut height = if row.compact { COMPACT_ROW } else { ROW_HEAD };
             let detail = row
                 .detail
                 .as_deref()
@@ -2293,12 +2304,12 @@ impl Notch {
                 slide_in(&row_view);
             }
             content.addSubview(&row_view);
-            y -= 8.0;
+            y -= if row.compact { COMPACT_GAP } else { 8.0 };
         }
-        if view.more > 0 {
+        if more > 0 {
             y -= 16.0;
             content.addSubview(&self.label(
-                &format!("+{} more", view.more),
+                &format!("+{more} more"),
                 12.0,
                 Weight::Regular,
                 p.secondary,
@@ -2385,6 +2396,10 @@ impl Notch {
             }
         }
         let (w, h) = (frame.size.width, frame.size.height);
+        if row.compact {
+            self.compact_row(&view, row, w, h);
+            return view;
+        }
         let glyph = self.image_view(
             self.claude_glyph.as_deref(),
             rect(14.0, h - 13.0 - 32.0, 32.0, 32.0),
@@ -2508,6 +2523,51 @@ impl Notch {
             view.addSubview(&button);
         }
         view
+    }
+
+    /// A finished session on one line: glyph, name, title, and the status
+    /// flush right. The whole row opens it, so it has no arrow.
+    fn compact_row(&self, view: &NSView, row: &RowView, w: CGFloat, h: CGFloat) {
+        let p = self.palette;
+        let text_y = (h - 17.0) / 2.0;
+        view.addSubview(&self.image_view(
+            self.claude_glyph.as_deref(),
+            rect(14.0, (h - 22.0) / 2.0, 22.0, 22.0),
+            6.0,
+        ));
+        let text_x = 46.0;
+        let room = w - text_x - 14.0;
+        let status_w =
+            (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(room / 2.0);
+        let status_x = w - 14.0 - status_w;
+        let mark_x = status_x - 3.0 - DOT;
+        view.addSubview(&self.mark_view(row.tone, rect(mark_x, text_y + 5.0, DOT, DOT)));
+        view.addSubview(&self.label(
+            &row.status,
+            12.0,
+            Weight::Regular,
+            p.secondary,
+            rect(status_x, text_y, status_w, 16.0),
+        ));
+        let left_room = mark_x - 12.0 - text_x;
+        let name_w = (text_width(&row.name, &self.font(13.0, Weight::Bold)) + 6.0).min(left_room);
+        view.addSubview(&self.label(
+            &row.name,
+            13.0,
+            Weight::Bold,
+            p.primary,
+            rect(text_x, text_y, name_w, 17.0),
+        ));
+        let title_x = text_x + name_w + 4.0;
+        if left_room - name_w > 40.0 {
+            view.addSubview(&self.label(
+                &row.title,
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(title_x, text_y, mark_x - 12.0 - title_x, 16.0),
+            ));
+        }
     }
 
     /// The name, then the model and subagent chips. The panel never widens:

@@ -9,8 +9,10 @@ use peal_proto::APPROVAL_WAIT;
 
 use crate::store::{MusicRow, PanelModel, SessionRow, SessionState};
 
-/// More rows than this and the panel stops growing; the rest are counted.
+/// Full rows, for sessions waiting or working. Finished ones are compact,
+/// up to `MAX_COMPACT`, and anything past both is counted.
 pub const MAX_ROWS: usize = 4;
+pub const MAX_COMPACT: usize = 6;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -47,6 +49,8 @@ pub struct RowView {
     /// The request Allow and Deny answer, so a click or Return lands on the
     /// one that was on screen.
     pub request: Option<u64>,
+    /// Finished: one line, name, title and status.
+    pub compact: bool,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -86,22 +90,36 @@ pub struct PanelView {
 /// requests are answered elsewhere, and Return must never land on a
 /// request you didn't pick.
 pub fn view(model: &PanelModel, tab: Tab, selected: Option<&str>) -> PanelView {
-    let rows: Vec<RowView> = model.sessions.iter().take(MAX_ROWS).map(row).collect();
+    let shown = shown(model);
+    let rows: Vec<RowView> = shown.iter().map(|s| row(s)).collect();
     PanelView {
         tab,
         selected: selected
             .filter(|_| tab == Tab::Claude)
             .and_then(|id| rows.iter().position(|row| row.id == id)),
+        more: model.sessions.len() - rows.len(),
         rows,
-        more: model.sessions.len().saturating_sub(MAX_ROWS),
         music: model.music.as_ref().map(music),
     }
+}
+
+/// The sessions that get a row, in the store's order: waiting and working
+/// first, then finished.
+pub fn shown(model: &PanelModel) -> Vec<&SessionRow> {
+    let live = |s: &&SessionRow| s.state != SessionState::Finished;
+    model
+        .sessions
+        .iter()
+        .filter(live)
+        .take(MAX_ROWS)
+        .chain(model.sessions.iter().filter(|s| !live(s)).take(MAX_COMPACT))
+        .collect()
 }
 
 /// Where the keyboard lands: the oldest request the notch can answer, which
 /// sorts first, or else the top row.
 pub fn first_selection(model: &PanelModel) -> Option<String> {
-    let shown = &model.sessions[..model.sessions.len().min(MAX_ROWS)];
+    let shown = shown(model);
     shown
         .iter()
         .find(|s| s.approval.is_some())
@@ -112,7 +130,7 @@ pub fn first_selection(model: &PanelModel) -> Option<String> {
 /// One row up or down from the selected session. If it has gone, the
 /// keyboard starts again where it would on opening.
 pub fn step(model: &PanelModel, selected: &str, up: bool) -> Option<String> {
-    let shown = &model.sessions[..model.sessions.len().min(MAX_ROWS)];
+    let shown = shown(model);
     let Some(at) = shown.iter().position(|s| s.id == selected) else {
         return first_selection(model);
     };
@@ -136,7 +154,7 @@ fn row(session: &SessionRow) -> RowView {
             // Allow answers the first; the next shows once it's answered.
             match session.waits {
                 0 | 1 => format!("Needs you · waiting {age}"),
-                n => format!("Needs you · {n} requests · waiting {age}"),
+                n => format!("{n} requests · waiting {age}"),
             },
             Tone::Clay,
             session.detail.clone(),
@@ -176,6 +194,7 @@ fn row(session: &SessionRow) -> RowView {
         detail,
         open_label: session.host.as_deref().map(open_label),
         request: session.request,
+        compact: session.state == SessionState::Finished,
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
                 "under a minute left".into()
@@ -318,7 +337,7 @@ mod tests {
     fn several_requests_in_one_session_are_counted() {
         let mut s = session(SessionState::Waiting, 130);
         s.waits = 2;
-        assert_eq!(row(&s).status, "Needs you · 2 requests · waiting 2 min");
+        assert_eq!(row(&s).status, "2 requests · waiting 2 min");
     }
 
     #[test]
@@ -383,6 +402,21 @@ mod tests {
         let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS);
         assert_eq!(v.more, 2);
+    }
+
+    #[test]
+    fn finished_sessions_get_compact_rows_after_the_full_ones() {
+        let mut sessions = vec![session(SessionState::Working, 0); MAX_ROWS + 1];
+        sessions.extend(vec![session(SessionState::Finished, 60); MAX_COMPACT + 2]);
+        let model = PanelModel {
+            sessions,
+            music: None,
+        };
+        let v = view(&model, Tab::Claude, None);
+        assert_eq!(v.rows.len(), MAX_ROWS + MAX_COMPACT);
+        assert!(v.rows[..MAX_ROWS].iter().all(|r| !r.compact));
+        assert!(v.rows[MAX_ROWS..].iter().all(|r| r.compact));
+        assert_eq!(v.more, 3);
     }
 
     #[test]
