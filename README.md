@@ -50,7 +50,7 @@ can wait at the same time as the main agent: the row shows the oldest request
 and counts the rest, and answering one brings up the next. Finished sessions
 fold into one-line rows, so a busy day still fits.
 
-![The open notch: an approval with Allow and Deny, a working session and a finished one](docs/screenshots/panel.png)
+![The open notch: a request that can't be undone, held behind Touch ID with a subagent's request queued behind it, a working session with two subagents, and three finished sessions on one line each](docs/screenshots/panel.png)
 
 `peal notify` gives any script the same drop-down:
 
@@ -163,8 +163,12 @@ Guard sorts each permission request into a lane by reading the command:
 
 Per lane, Allow answers at once with no drop-down, Ask is the usual Allow and
 Deny, and Touch ID asks for your fingerprint (or password) before an Allow from
-the notch. Can't undo is never allowed unasked, and its row says what running
-it would lose, such as "Deletes build and everything in it".
+the notch. Set them on the Guard page in settings:
+
+![Guard settings: Allow, Ask or Touch ID for each lane](docs/screenshots/settings-guard.png)
+
+Can't undo is never allowed unasked, and its row says what running it would
+lose, such as "Deletes build and everything in it".
 
 It's rules, not a model, and every doubt goes to Ask: `$(…)`, `sh -c`, pipes
 into a shell, unknown programs, paths outside the project, writes into `.git`,
