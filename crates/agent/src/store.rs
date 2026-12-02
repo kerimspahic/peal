@@ -444,6 +444,13 @@ impl Store {
             .map(|s| (s.state, now.duration_since(s.since)))
     }
 
+    /// Whether this session's subagent was seen starting or calling a tool.
+    pub fn saw_subagent(&self, id: &str, agent: &str) -> bool {
+        self.sessions
+            .get(id)
+            .is_some_and(|s| s.subagents.contains_key(agent))
+    }
+
     /// The hook holding this request went away, or answering from the notch
     /// was switched off: the editor's prompt is the only way to answer now.
     pub fn let_go(&mut self, id: &str, request: u64) {
@@ -879,6 +886,17 @@ mod tests {
         store.apply(subagent("z", Subagent::Running), Activity::Working, now);
         store.apply(event("a", "/p/peal"), Activity::Working, later);
         assert_eq!(store.panel(later).sessions[0].subagents, 0);
+    }
+
+    #[test]
+    fn only_a_subagent_seen_running_counts_as_seen() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(subagent("x", Subagent::Running), Activity::Subagent, now);
+        assert!(store.saw_subagent("a", "x"));
+        assert!(!store.saw_subagent("a", "ghost"));
+        assert!(!store.saw_subagent("b", "x"));
     }
 
     #[test]

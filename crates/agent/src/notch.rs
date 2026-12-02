@@ -190,6 +190,8 @@ pub enum Action {
     Guard(usize, usize),
     Reveal,
     Quit,
+    Update,
+    ReleaseNotes,
 }
 
 /// What the owner should do after an event, because it reaches outside the
@@ -205,6 +207,8 @@ pub enum Effect {
     Configure(Change),
     RevealConfig,
     Quit,
+    Update,
+    ReleaseNotes(String),
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -506,6 +510,16 @@ define_class!(
         fn quit(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::Quit));
         }
+
+        #[unsafe(method(update:))]
+        fn update(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Update));
+        }
+
+        #[unsafe(method(releaseNotes:))]
+        fn release_notes(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ReleaseNotes));
+        }
     }
 );
 
@@ -638,6 +652,8 @@ pub struct Notch {
     config: Config,
     /// Which settings page shows: 0 is General, 1 is Guard.
     settings_page: usize,
+    /// A newer release, and whether it is being installed.
+    update: Option<(String, bool)>,
 }
 
 impl Notch {
@@ -814,6 +830,7 @@ impl Notch {
             keyboard: false,
             config: Config::default(),
             settings_page: 0,
+            update: None,
         };
         let path = notch.path(body);
         notch.shape.setPath(Some(&path));
@@ -841,6 +858,21 @@ impl Notch {
             self.panel.setIgnoresMouseEvents(self.ignores_mouse(true));
         }
         self.restyle();
+        if self.mode == Mode::Settings {
+            self.show_settings();
+        }
+    }
+
+    /// A newer release turned up.
+    pub fn offer_update(&mut self, version: String) {
+        if self
+            .update
+            .as_ref()
+            .is_some_and(|(seen, _)| *seen == version)
+        {
+            return;
+        }
+        self.update = Some((version, false));
         if self.mode == Mode::Settings {
             self.show_settings();
         }
@@ -1217,6 +1249,18 @@ impl Notch {
             }
             Action::Reveal => return Some(Effect::RevealConfig),
             Action::Quit => return Some(Effect::Quit),
+            Action::Update => {
+                let (_, installing) = self.update.as_mut()?;
+                if *installing {
+                    return None;
+                }
+                *installing = true;
+                self.show_settings();
+                return Some(Effect::Update);
+            }
+            Action::ReleaseNotes => {
+                return Some(Effect::ReleaseNotes(self.update.as_ref()?.0.clone()));
+            }
         }
         None
     }
@@ -3230,6 +3274,39 @@ impl Notch {
             self.palette.primary,
             rect(left + width - 76.0, y, 76.0, 22.0),
         ));
+
+        y -= 10.0 + 22.0;
+        let current = env!("CARGO_PKG_VERSION");
+        let status = match &self.update {
+            Some((version, false)) => format!("Peal {version} is out. You have {current}."),
+            Some((version, true)) => format!("Installing Peal {version}…"),
+            None => format!("Peal {current}"),
+        };
+        content.addSubview(&self.label(
+            &status,
+            11.0,
+            Weight::Regular,
+            self.palette.secondary,
+            rect(left + 4.0, y + 4.0, width - 220.0, 14.0),
+        ));
+        if let Some((_, installing)) = &self.update {
+            content.addSubview(&self.pill_button(
+                "What's new",
+                sel!(releaseNotes:),
+                None,
+                self.palette.secondary,
+                rect(left + width - 184.0, y, 104.0, 22.0),
+            ));
+            let update = self.pill_button(
+                "Update",
+                sel!(update:),
+                Some(self.palette.allow),
+                self.palette.allow_text,
+                rect(left + width - 76.0, y, 76.0, 22.0),
+            );
+            update.setEnabled(!installing);
+            content.addSubview(&update);
+        }
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
