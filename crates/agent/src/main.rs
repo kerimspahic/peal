@@ -343,7 +343,7 @@ pub fn notch_event(event: notch::Event) {
                 // macOS words it "Peal is trying to …".
                 let mut touch = false;
                 with_app(|app| {
-                    touch = decision == Decision::Allow
+                    touch = decision != Decision::Deny
                         && app
                             .store
                             .guard(&session, request)
@@ -767,6 +767,7 @@ fn prepare(message: Message) -> Prepared {
                     loses: verdict.loses,
                     // Set from the config on the main thread.
                     rule: config::Rule::Ask,
+                    always: claude::always_label(&payload),
                 }
             }),
         };

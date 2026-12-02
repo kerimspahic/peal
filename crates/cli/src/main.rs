@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use peal_proto::{
     APPROVAL_WAIT, BUNDLE_ID, Decision, Envelope, Message, Notify, PROTOCOL_VERSION, Reply,
-    socket_path,
+    always_suggestion, socket_path,
 };
 
 const USAGE: &str = "usage:
@@ -38,8 +38,8 @@ fn main() -> ExitCode {
         // so every error is swallowed and Claude Code carries on as if Peal
         // weren't installed. Only an answer from the notch prints anything.
         Some("hook") => {
-            if let Ok(Some(decision)) = hook() {
-                println!("{}", decision_output(decision));
+            if let Ok(Some((decision, payload))) = hook() {
+                println!("{}", decision_output(decision, always_suggestion(&payload)));
             }
             ExitCode::SUCCESS
         }
@@ -113,18 +113,22 @@ fn read_hook() -> io::Result<Message> {
 /// the notch. The agent closes it without a word when it isn't holding the
 /// request, and anything unreadable counts as no answer too, so Claude Code's
 /// own prompt stays in charge.
-fn hook() -> io::Result<Option<Decision>> {
+fn hook() -> io::Result<Option<(Decision, serde_json::Value)>> {
     let message = read_hook()?;
-    let waits = matches!(&message, Message::Hook { payload, .. }
-        if payload["hook_event_name"] == "PermissionRequest");
+    let waits = match &message {
+        Message::Hook { payload, .. } if payload["hook_event_name"] == "PermissionRequest" => {
+            Some(payload.clone())
+        }
+        _ => None,
+    };
     let stream = send(message)?;
-    if !waits {
+    let Some(payload) = waits else {
         return Ok(None);
-    }
+    };
     stream.set_read_timeout(Some(APPROVAL_WAIT + Duration::from_secs(10)))?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
-    Ok(parse_reply(&line))
+    Ok(parse_reply(&line).map(|decision| (decision, payload)))
 }
 
 fn parse_reply(line: &str) -> Option<Decision> {
@@ -132,11 +136,16 @@ fn parse_reply(line: &str) -> Option<Decision> {
     (reply.v == PROTOCOL_VERSION).then_some(reply.decision)
 }
 
-/// What Claude Code reads from a `PermissionRequest` hook's stdout.
-fn decision_output(decision: Decision) -> String {
-    let decision = match decision {
-        Decision::Allow => serde_json::json!({ "behavior": "allow" }),
-        Decision::Deny => serde_json::json!({
+/// What Claude Code reads from a `PermissionRequest` hook's stdout. Allow
+/// always hands back the suggestion it was offered, which Claude Code saves.
+fn decision_output(decision: Decision, always: Option<&serde_json::Value>) -> String {
+    let decision = match (decision, always) {
+        (Decision::AllowAlways, Some(rule)) => serde_json::json!({
+            "behavior": "allow",
+            "updatedPermissions": [rule],
+        }),
+        (Decision::Allow | Decision::AllowAlways, _) => serde_json::json!({ "behavior": "allow" }),
+        (Decision::Deny, _) => serde_json::json!({
             "behavior": "deny",
             "message": "Denied from the notch in Peal",
         }),
@@ -232,7 +241,7 @@ mod tests {
     #[test]
     fn decisions_print_as_permission_request_output() {
         let allow: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Allow)).unwrap();
+            serde_json::from_str(&decision_output(Decision::Allow, None)).unwrap();
         assert_eq!(
             allow,
             serde_json::json!({ "hookSpecificOutput": {
@@ -241,9 +250,31 @@ mod tests {
             } })
         );
         let deny: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Deny)).unwrap();
+            serde_json::from_str(&decision_output(Decision::Deny, None)).unwrap();
         assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(deny["hookSpecificOutput"]["decision"]["message"].is_string());
+    }
+
+    #[test]
+    fn allow_always_hands_back_the_suggestion_unchanged() {
+        let rule = serde_json::json!({
+            "type": "addRules",
+            "behavior": "allow",
+            "destination": "localSettings",
+            "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }],
+        });
+        let always: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::AllowAlways, Some(&rule))).unwrap();
+        assert_eq!(
+            always["hookSpecificOutput"]["decision"],
+            serde_json::json!({ "behavior": "allow", "updatedPermissions": [rule] })
+        );
+        let no_rule: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::AllowAlways, None)).unwrap();
+        assert_eq!(
+            no_rule["hookSpecificOutput"]["decision"],
+            serde_json::json!({ "behavior": "allow" })
+        );
     }
 
     #[test]

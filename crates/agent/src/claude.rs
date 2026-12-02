@@ -218,6 +218,25 @@ pub fn alert(payload: &Value) -> Option<Alert> {
     })
 }
 
+/// Allow always's suggestion, as the rule it saves: `npm test`, a whole
+/// tool such as `WebFetch`, or a folder to trust.
+pub fn always_label(payload: &Value) -> Option<String> {
+    let suggestion = peal_proto::always_suggestion(payload)?;
+    if let Some(dir) = suggestion["directories"][0].as_str() {
+        let name = dir.trim_end_matches('/').rsplit('/').next().unwrap_or(dir);
+        return Some(format!("{name}/"));
+    }
+    let rules = suggestion["rules"].as_array()?;
+    let first = &rules[0];
+    let rule = first["ruleContent"]
+        .as_str()
+        .or_else(|| first["toolName"].as_str())?;
+    Some(match rules.len() {
+        1 => rule.to_string(),
+        n => format!("{rule} +{}", n - 1),
+    })
+}
+
 pub fn tool_summary(payload: &Value) -> Option<String> {
     let tool = payload["tool_name"].as_str()?;
     let input = &payload["tool_input"];
@@ -299,6 +318,38 @@ pub fn session_folder(project_dir: Option<&str>, cwd: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn always_names_the_rule_it_saves() {
+        let label = |suggestions: Value| {
+            always_label(&hook(
+                "PermissionRequest",
+                json!({ "permission_suggestions": suggestions }),
+            ))
+        };
+        let rule = |rules: Value| {
+            json!([{ "type": "addRules", "behavior": "allow",
+            "destination": "localSettings", "rules": rules }])
+        };
+        assert_eq!(
+            label(rule(
+                json!([{ "toolName": "Bash", "ruleContent": "cargo test:*" }])
+            )),
+            Some("cargo test:*".into())
+        );
+        assert_eq!(
+            label(rule(
+                json!([{ "toolName": "WebFetch" }, { "toolName": "WebSearch" }])
+            )),
+            Some("WebFetch +1".into())
+        );
+        assert_eq!(
+            label(json!([{ "type": "addDirectories", "destination": "session",
+                "directories": ["/Users/me/Work/shop-api/"] }])),
+            Some("shop-api/".into())
+        );
+        assert_eq!(label(json!([])), None);
+    }
 
     fn hook(event: &str, extra: Value) -> Value {
         let mut payload = json!({
