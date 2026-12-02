@@ -16,6 +16,7 @@ mod store;
 mod theme;
 mod touch_id;
 mod transcript;
+mod update;
 mod vscode;
 mod watch;
 
@@ -63,6 +64,8 @@ struct App {
     /// Re-armed on every refresh rather than queueing a new wake-up each
     /// time, so a burst of hooks leaves one pending timer, not one per hook.
     expiry: DispatchRetained<DispatchSource>,
+    /// A newer release, once announced.
+    update: Option<String>,
 }
 
 thread_local! {
@@ -93,6 +96,7 @@ fn main() {
         config: load_config().unwrap_or_default(),
         watch: config::path().map(|path| watch::Watch::new(&path, config_changed)),
         expiry: expiry_timer(),
+        update: None,
     }));
     // A window ordered in before the app finishes launching never joins other
     // apps' full-screen Spaces, so the notch is built on the first run-loop turn.
@@ -112,6 +116,7 @@ fn main() {
     notifier::start();
     spotify_bridge::start();
     login::register_if_installed();
+    update::watch(update_found);
     if let Err(err) = socket::listen(on_message) {
         eprintln!("peal-agent: {err}");
         std::process::exit(1);
@@ -124,8 +129,33 @@ fn build_surfaces(app: &mut App, mtm: MainThreadMarker) {
     app.notch = Notch::new(mtm, resources.as_deref());
     if let Some(notch) = &mut app.notch {
         notch.configure(&app.config);
+        if let Some(version) = &app.update {
+            notch.offer_update(version.clone());
+        }
     }
     app.pills = pill::build(mtm, resources.as_deref());
+}
+
+/// Said once per version; the button waits in the settings.
+fn update_found(version: String) {
+    with_app(|app| {
+        if app.update.as_ref() == Some(&version) {
+            return;
+        }
+        app.update = Some(version.clone());
+        if let Some(notch) = &mut app.notch {
+            notch.offer_update(version.clone());
+        }
+        announce_in(
+            app,
+            Banner::from_notify(peal_proto::Notify {
+                source: "peal".into(),
+                title: format!("Peal {version} is out"),
+                subtitle: Some("Update from the settings, behind the gear".into()),
+                body: None,
+            }),
+        );
+    });
 }
 
 /// `None` when the file doesn't parse, so a typo keeps what's running
@@ -331,6 +361,8 @@ pub fn notch_event(event: notch::Event) {
             }
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
+            Some(notch::Effect::Update) => update::install(),
+            Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),
             Some(notch::Effect::Quit) => {
                 let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
                 NSApplication::sharedApplication(mtm).terminate(None);
@@ -537,9 +569,16 @@ fn on_message(message: Message, connection: socket::Connection) {
                 {
                     announce.store(false, Ordering::Relaxed);
                 }
-                // Late, after its session ended, or for one Peal never saw:
-                // a sound with nothing on screen to say where it came from.
-                if subagent && app.store.state(&event.id, now).is_none() {
+                // Claude Code's own housekeeping agents end a turn with a
+                // SubagentStop of their own. Only one seen running (and not
+                // late, after its session ended) is news.
+                let seen = match &event.subagent {
+                    Some(claude::Subagent::Stopped(agent)) => {
+                        app.store.saw_subagent(&event.id, agent)
+                    }
+                    _ => false,
+                };
+                if subagent && !seen {
                     announce.store(false, Ordering::Relaxed);
                 }
                 if !app.config.claude.approve_from_notch

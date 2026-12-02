@@ -1,4 +1,5 @@
 mod install;
+mod update;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -16,7 +17,8 @@ const USAGE: &str = "usage:
   peal notify --title <text> [--source <name>] [--subtitle <text>] [--body <text>]
   peal hook < hook.json
   peal install-hooks
-  peal uninstall-hooks";
+  peal uninstall-hooks
+  peal update [--check]";
 
 fn main() -> ExitCode {
     // Lossy, not `args()`: that panics on an argument that isn't UTF-8.
@@ -43,6 +45,22 @@ fn main() -> ExitCode {
         }
         Some("install-hooks") => report(install::run()),
         Some("uninstall-hooks") => report(install::uninstall()),
+        Some("update") if args.get(1).is_some_and(|arg| arg == "--check") => {
+            report(update::check().map(|newer| {
+                if let Some(version) = newer {
+                    println!("{version}");
+                }
+            }))
+        }
+        Some("update") => report(update::run().inspect_err(|err| {
+            // Started by the notch's button, nobody reads the terminal.
+            let _ = send(Message::Notify(Notify {
+                source: "peal".into(),
+                title: "Peal couldn't update".into(),
+                subtitle: None,
+                body: Some(err.to_string()),
+            }));
+        })),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
