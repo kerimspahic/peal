@@ -20,6 +20,16 @@ like: [BRIEF.md](BRIEF.md).
 | 7. Screens without a notch | The pill on external displays | built; needs an external display to check |
 | 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | started; repo public, README rewritten |
 
+Past the phases, each release adds to what's built:
+
+- **0.2:** Guard sorts approvals into risk lanes, with Touch ID for what can't
+  be undone; subagents wait beside the main agent; compact finished rows.
+- **0.3:** Allow always saves Claude Code's suggested rule; Peal checks for a
+  new release daily and updates itself from the settings (`peal update`); no
+  subagent sound for Claude Code's own housekeeping agents.
+- **Next:** the activity trail (last five calls) and plan progress in an
+  opened row, then questions and plans from the notch after a spike.
+
 ## 0. Skeleton (done)
 
 - A Cargo workspace with three crates: `proto`, `cli` and `agent`.

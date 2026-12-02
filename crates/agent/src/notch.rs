@@ -64,6 +64,8 @@ const WING: CGFloat = 74.0;
 /// mirror each other whatever they hold. At 10 pt, "2 working" no longer
 /// fits beside the camera.
 const INSET: CGFloat = 8.0;
+/// Allow always names its rule; a long one is cut in the middle here.
+const ALWAYS_MAX_WIDTH: CGFloat = 150.0;
 const ICON: CGFloat = 20.0;
 const DOT: CGFloat = 7.0;
 const RIPPLE_GAP: CGFloat = 2.0;
@@ -171,6 +173,7 @@ pub enum Action {
     /// The session and request the button was drawn for, captured at the
     /// click: the panel can be rebuilt before the click is handled.
     Allow(String, u64),
+    AllowAlways(String, u64),
     Deny(String, u64),
     PlayPause,
     Next,
@@ -416,6 +419,12 @@ define_class!(
         fn allow(&self, sender: &NSButton) {
             if let Some((session, Some(request))) = drawn_for(sender) {
                 crate::notch_event(Event::Action(Action::Allow(session, request)));
+            }
+        }
+        #[unsafe(method(allowAlways:))]
+        fn allow_always(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::AllowAlways(session, request)));
             }
         }
         #[unsafe(method(deny:))]
@@ -1207,6 +1216,9 @@ impl Notch {
                 }));
             }
             Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
+            Action::AllowAlways(id, request) => {
+                return self.answer(&id, request, Decision::AllowAlways);
+            }
             Action::Deny(id, request) => return self.answer(&id, request, Decision::Deny),
             Action::PlayPause => return Some(Effect::Spotify("playpause")),
             Action::Next => return Some(Effect::Spotify("next track")),
@@ -1289,7 +1301,7 @@ impl Notch {
         let row = self.row(id)?;
         row.approval?;
         if row.request != Some(request)
-            || (decision == Decision::Allow && self.too_long.iter().any(|long| long == id))
+            || (decision != Decision::Deny && self.too_long.iter().any(|long| long == id))
         {
             return None;
         }
@@ -2558,7 +2570,29 @@ impl Notch {
                 );
                 mark(&allow, &row.id, row.request);
                 view.addSubview(&allow);
-                146.0
+                let mut x = 146.0;
+                if let Some(rule) = &row.always {
+                    let title = format!("Always  {rule}");
+                    let width = (text_width(&title, &self.font(13.0, Weight::Semibold)) + 28.0)
+                        .min(ALWAYS_MAX_WIDTH);
+                    let always = self.pill_button(
+                        &title,
+                        sel!(allowAlways:),
+                        Some(p.raised.into()),
+                        p.primary,
+                        rect(x, bottom, width, 32.0),
+                    );
+                    always.setToolTip(Some(&NSString::from_str(
+                        "Allow, and stop asking for this in the project",
+                    )));
+                    if let Some(cell) = always.cell() {
+                        cell.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                    }
+                    mark(&always, &row.id, row.request);
+                    view.addSubview(&always);
+                    x += width + 4.0;
+                }
+                x
             };
             let deny = self.pill_button(
                 "Deny",
@@ -2581,8 +2615,10 @@ impl Notch {
             left.setAlignment(NSTextAlignment::Right);
             view.addSubview(&left);
             // A cut command already says to answer it in the editor.
-            if let Some(guard) = row.guard.as_ref().filter(|_| !cut) {
-                let guard_x = deny_x + 64.0 + 12.0;
+            let guard_x = deny_x + 64.0 + 12.0;
+            // Beside Allow always there may be no room left for the lane.
+            let room = left_x - 12.0 - guard_x;
+            if let Some(guard) = row.guard.as_ref().filter(|_| !cut && room >= 60.0) {
                 let label = self.label(
                     guard,
                     12.0,
@@ -2592,7 +2628,7 @@ impl Notch {
                     } else {
                         p.secondary
                     },
-                    rect(guard_x, bottom + 8.0, left_x - 12.0 - guard_x, 16.0),
+                    rect(guard_x, bottom + 8.0, room, 16.0),
                 );
                 view.addSubview(&label);
             }

@@ -69,6 +69,8 @@ pub struct GuardNote {
     pub lane: Option<Lane>,
     pub loses: Option<String>,
     pub rule: Rule,
+    /// What Allow always would stop asking about, when Claude Code offers it.
+    pub always: Option<String>,
 }
 
 impl SessionEvent {

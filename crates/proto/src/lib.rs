@@ -72,7 +72,30 @@ pub const APPROVAL_HOOK_TIMEOUT_SECS: u64 = 300;
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
+    /// Allow, and save the rule `always_suggestion` picks.
+    AllowAlways,
     Deny,
+}
+
+/// The "don't ask again" Claude Code offers for a `PermissionRequest` that
+/// Allow always saves: its first allow rule, or a directory to trust. A mode
+/// change is left out: it reaches past this one kind of call.
+pub fn always_suggestion(payload: &serde_json::Value) -> Option<&serde_json::Value> {
+    payload["permission_suggestions"]
+        .as_array()?
+        .iter()
+        .find(|suggestion| match suggestion["type"].as_str() {
+            Some("addRules") => {
+                suggestion["behavior"] == "allow"
+                    && suggestion["rules"]
+                        .as_array()
+                        .is_some_and(|rules| !rules.is_empty())
+            }
+            Some("addDirectories") => suggestion["directories"]
+                .as_array()
+                .is_some_and(|dirs| !dirs.is_empty()),
+            _ => false,
+        })
 }
 
 /// The agent's answer to a held `PermissionRequest`: one JSON line back over
@@ -125,6 +148,27 @@ mod tests {
             serde_json::from_str::<Reply>(&json).unwrap(),
             Reply::new(Decision::Deny)
         );
+    }
+
+    #[test]
+    fn always_picks_the_first_allow_rule_or_directory_and_never_a_mode() {
+        let payload = serde_json::json!({ "permission_suggestions": [
+            { "type": "setMode", "mode": "acceptEdits", "destination": "session" },
+            { "type": "addRules", "behavior": "deny", "rules": [{ "toolName": "Bash" }] },
+            { "type": "addRules", "behavior": "allow", "rules": [],
+              "destination": "localSettings" },
+            { "type": "addRules", "behavior": "allow", "destination": "localSettings",
+              "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }] },
+        ] });
+        assert_eq!(
+            always_suggestion(&payload).unwrap()["rules"][0]["ruleContent"],
+            "npm test"
+        );
+        let mode_only = serde_json::json!({ "permission_suggestions": [
+            { "type": "setMode", "mode": "bypassPermissions", "destination": "session" },
+        ] });
+        assert_eq!(always_suggestion(&mode_only), None);
+        assert_eq!(always_suggestion(&serde_json::json!({})), None);
     }
 
     #[test]

@@ -57,6 +57,9 @@ pub struct RowView {
     pub guard: Option<String>,
     /// What a request that can't be undone would lose.
     pub loses: Option<String>,
+    /// The rule Allow always saves. Never offered where Guard wants a
+    /// second look: that would make the look a one-off.
+    pub always: Option<String>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -209,6 +212,11 @@ fn row(session: &SessionRow) -> RowView {
             }
         }),
         loses: session.guard.as_ref().and_then(|note| note.loses.clone()),
+        always: session
+            .guard
+            .as_ref()
+            .filter(|note| note.rule != Rule::TouchId && note.lane != Some(Lane::CantUndo))
+            .and_then(|note| note.always.clone()),
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
                 "under a minute left".into()

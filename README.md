@@ -45,7 +45,9 @@ art and a level meter share the left one.
 Hover over the wings and it opens. The Claude Code tab lists every session:
 waiting first, oldest at the top, then working, then finished. A permission
 request shows the whole command, and Allow or Deny answers it from here while
-the editor's own prompt stays open; whichever you answer first wins. Subagents
+the editor's own prompt stays open; whichever you answer first wins. When
+Claude Code offers a "don't ask again" rule, **Always** allows the call and
+saves that rule to the project, so the same command stops asking. Subagents
 can wait at the same time as the main agent: the row shows the oldest request
 and counts the rest, and answering one brings up the next. Finished sessions
 fold into one-line rows, so a busy day still fits.
@@ -77,8 +79,13 @@ launch Peal registers itself as a login item and asks for notification
 permission. Start a new Claude Code session to see it in the notch: sessions
 already open don't have the hooks.
 
-Run the same line again to update. To have Claude Code set it up, give it this
-README's link and ask it to install Peal.
+To update, press **Update** in the settings when Peal says a new version is
+out (it checks GitHub once a day), run `peal update`, or run the same line
+again. To have Claude Code set it up, give it this README's link and ask it to
+install Peal.
+
+Each release is ad-hoc signed, so macOS treats an updated Peal as a new app and
+may ask again for the permissions below.
 
 The release isn't signed with an Apple Developer ID. Downloaded with `curl`
 it opens normally, but if you download `Peal.zip` from the releases page in a
@@ -168,7 +175,8 @@ the notch. Set them on the Guard page in settings:
 ![Guard settings: Allow, Ask or Touch ID for each lane](docs/screenshots/settings-guard.png)
 
 Can't undo is never allowed unasked, and its row says what running it would
-lose, such as "Deletes build and everything in it".
+lose, such as "Deletes build and everything in it". Always isn't offered there,
+or in a lane set to Touch ID: saving the rule would skip the check next time.
 
 It's rules, not a model, and every doubt goes to Ask: `$(…)`, `sh -c`, pipes
 into a shell, unknown programs, paths outside the project, writes into `.git`,
