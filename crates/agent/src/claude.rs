@@ -175,6 +175,25 @@ pub fn subagent(payload: &Value) -> Option<Subagent> {
     }
 }
 
+/// What a turn left running in the background, as `Stop` and `SubagentStop`
+/// list it; `None` from every other event. Subagents are counted from their
+/// own hooks, and Claude Code's housekeeping (memory saves, auto-mode scans)
+/// isn't the session's work.
+pub fn background(payload: &Value) -> Option<usize> {
+    let tasks = payload["background_tasks"].as_array()?;
+    Some(
+        tasks
+            .iter()
+            .filter(|task| {
+                matches!(
+                    task["type"].as_str(),
+                    Some("shell" | "monitor" | "workflow" | "MCP task" | "cloud session")
+                )
+            })
+            .count(),
+    )
+}
+
 pub fn call(payload: &Value) -> Option<Call> {
     Some(Call {
         agent: payload["agent_id"].as_str().map(String::from),
@@ -447,6 +466,25 @@ mod tests {
             subagent(&hook("PreToolUse", json!({"tool_name": "Task"}))),
             None
         );
+    }
+
+    #[test]
+    fn background_counts_the_sessions_own_tasks_from_stop() {
+        let stop = hook(
+            "Stop",
+            json!({"background_tasks": [
+                {"id": "b1", "type": "shell", "status": "running", "command": "node measure.js"},
+                {"id": "m1", "type": "monitor", "status": "running"},
+                {"id": "a1", "type": "subagent", "status": "running"},
+                {"id": "d1", "type": "dream", "status": "running"},
+            ]}),
+        );
+        assert_eq!(background(&stop), Some(2));
+        assert_eq!(
+            background(&hook("Stop", json!({"background_tasks": []}))),
+            Some(0)
+        );
+        assert_eq!(background(&hook("PostToolUse", json!({}))), None);
     }
 
     #[test]

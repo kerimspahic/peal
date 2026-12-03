@@ -19,6 +19,10 @@ const WORKING_STALE: Duration = Duration::from_secs(10 * 60);
 const WAITING_STALE: Duration = Duration::from_secs(60 * 60);
 /// Finished sessions clear themselves after this long.
 const FINISHED_STALE: Duration = Duration::from_secs(10 * 60);
+/// A background task sends no hooks while it runs, only the turn that reads
+/// its result does; a session quiet this long is assumed to have died with
+/// its task.
+const BACKGROUND_STALE: Duration = Duration::from_secs(60 * 60);
 /// A paused track stays in the notch this long, then leaves it and the panel.
 const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
 /// Async hooks can land after `SessionEnd`; for this long they don't bring
@@ -55,6 +59,9 @@ pub struct SessionEvent {
     /// `None` keeps the last one.
     pub model: Option<String>,
     pub subagent: Option<Subagent>,
+    /// Background tasks still running, from the events that list them;
+    /// `None` keeps the last count.
+    pub background: Option<usize>,
     /// For a permission request: what Guard made of it.
     pub guard: Option<GuardNote>,
     /// The idle prompt, sent a minute after a turn ends, and after an
@@ -111,12 +118,22 @@ struct Session {
     model: Option<String>,
     /// Running subagents, by ID, and when each was last heard from.
     subagents: HashMap<String, Instant>,
+    /// Background tasks running, as the last `Stop` or `SubagentStop` listed
+    /// them.
+    background: usize,
 }
 
 impl Session {
     /// What any event can say, whatever it does to the state.
-    fn hear(&mut self, model: Option<String>, subagent: Option<Subagent>, now: Instant) {
+    fn hear(
+        &mut self,
+        model: Option<String>,
+        subagent: Option<Subagent>,
+        background: Option<usize>,
+        now: Instant,
+    ) {
         self.model = model.or(self.model.take());
+        self.background = background.unwrap_or(self.background);
         match subagent {
             Some(Subagent::Running(id)) => {
                 self.subagents.insert(id, now);
@@ -128,11 +145,21 @@ impl Session {
         }
     }
 
-    /// A finished turn with a background subagent still running is working.
+    /// A finished turn with a background subagent or task still running is
+    /// working.
     fn shown_state(&self, now: Instant) -> SessionState {
         match self.state {
-            SessionState::Finished if self.subagents(now) > 0 => SessionState::Working,
+            SessionState::Finished if self.subagents(now) > 0 || self.background > 0 => {
+                SessionState::Working
+            }
             state => state,
+        }
+    }
+
+    fn stale_after(&self) -> Duration {
+        match self.state {
+            SessionState::Finished if self.background > 0 => BACKGROUND_STALE,
+            state => stale_after(state),
         }
     }
 
@@ -194,6 +221,8 @@ pub struct SessionRow {
     /// As the API names it, such as `claude-opus-5-5`.
     pub model: Option<String>,
     pub subagents: usize,
+    /// Background tasks, such as a shell command or a monitor, still running.
+    pub background: usize,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
     /// The request Allow and Deny would answer.
@@ -315,7 +344,7 @@ impl Store {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
                     session.title = event.title.or(session.title.take());
-                    session.hear(event.model, event.subagent, now);
+                    session.hear(event.model, event.subagent, event.background, now);
                 }
                 return None;
             }
@@ -323,7 +352,7 @@ impl Store {
             Activity::Subagent => {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
-                    session.hear(event.model, event.subagent, now);
+                    session.hear(event.model, event.subagent, event.background, now);
                 }
                 return None;
             }
@@ -341,7 +370,7 @@ impl Store {
                 .filter(|s| s.state == SessionState::Finished)
         {
             finished.last_event = now;
-            finished.hear(event.model, event.subagent, now);
+            finished.hear(event.model, event.subagent, event.background, now);
             return None;
         }
         let approval = match event.hold {
@@ -370,7 +399,7 @@ impl Store {
                 }
                 waiting.last_event = now;
                 waiting.title = event.title.or(waiting.title.take());
-                waiting.hear(event.model, event.subagent, now);
+                waiting.hear(event.model, event.subagent, event.background, now);
                 return held;
             }
         }
@@ -392,6 +421,7 @@ impl Store {
             .map(|p| std::mem::take(&mut p.subagents))
             .unwrap_or_default();
         let model = previous.as_mut().and_then(|p| p.model.take());
+        let background = previous.as_ref().map_or(0, |p| p.background);
         let since = match &previous {
             Some(p) if p.state == state => p.since,
             _ => now,
@@ -426,10 +456,11 @@ impl Store {
                 waits,
                 model,
                 subagents,
+                background,
             },
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
-        session.hear(event.model, event.subagent, now);
+        session.hear(event.model, event.subagent, event.background, now);
         approval.map(|_| self.requests)
     }
 
@@ -619,6 +650,7 @@ impl Store {
                 folder: s.folder.clone(),
                 model: s.model.clone(),
                 subagents: s.subagents(now),
+                background: s.background,
                 approval: s.front(now).and_then(|wait| wait.approval_left(now)),
                 request: s
                     .front(now)
@@ -673,7 +705,7 @@ impl Store {
             .just_done(now)
             .map(|s| (s.since + DONE_SHOWN).duration_since(now));
         self.live(now)
-            .map(|(_, s)| (s.last_event + stale_after(s.state)).duration_since(now))
+            .map(|(_, s)| (s.last_event + s.stale_after()).duration_since(now))
             .chain(paused)
             .chain(approvals)
             .chain(done)
@@ -683,12 +715,12 @@ impl Store {
     fn live(&self, now: Instant) -> impl Iterator<Item = (&String, &Session)> {
         self.sessions
             .iter()
-            .filter(move |(_, s)| now.duration_since(s.last_event) < stale_after(s.state))
+            .filter(move |(_, s)| now.duration_since(s.last_event) < s.stale_after())
     }
 
     pub fn prune(&mut self, now: Instant) {
         self.sessions
-            .retain(|_, s| now.duration_since(s.last_event) < stale_after(s.state));
+            .retain(|_, s| now.duration_since(s.last_event) < s.stale_after());
         self.ended
             .retain(|_, at| now.duration_since(*at) < ENDED_FOR);
     }
@@ -1312,6 +1344,38 @@ mod tests {
 
         store.apply(subagent("bg", Subagent::Stopped), Activity::Subagent, t0);
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Finished);
+    }
+
+    #[test]
+    fn a_background_task_keeps_a_finished_turn_working_until_a_turn_sees_it_done() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let stop = |running| SessionEvent {
+            background: Some(running),
+            ..event("a", "/p/peal")
+        };
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(stop(1), Activity::Finished, t0);
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!((row.state, row.background), (SessionState::Working, 1));
+
+        // Nothing is heard while it runs, so it outlasts a finished turn.
+        let idle = SessionEvent {
+            idle_prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(idle, Activity::Finished, t0);
+        let later = t0 + FINISHED_STALE + Duration::from_secs(60);
+        store.prune(later);
+        assert_eq!(store.panel(later).sessions[0].state, SessionState::Working);
+        assert_eq!(store.status(later).working, 1);
+
+        // Its result starts a turn, which ends with nothing left running.
+        store.apply(event("a", "/p/peal"), Activity::Working, later);
+        store.apply(stop(0), Activity::Finished, later);
+        let row = &store.panel(later).sessions[0];
+        assert_eq!((row.state, row.background), (SessionState::Finished, 0));
+        assert!(store.panel(later + FINISHED_STALE).sessions.is_empty());
     }
 
     #[test]
