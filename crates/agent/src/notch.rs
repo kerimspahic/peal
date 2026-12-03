@@ -2639,6 +2639,17 @@ impl Notch {
             "Keep the Mac and its screen awake for",
             top - 22.0,
         ));
+        if let Some(awake) = current {
+            let status = self.label(
+                &panel_view::awake_status(awake),
+                11.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left + width / 2.0, top - 22.0, width / 2.0 - 12.0, 14.0),
+            );
+            status.setAlignment(NSTextAlignment::Right);
+            content.addSubview(&status);
+        }
         let mut times = vec![("Off".to_string(), "off".to_string(), current.is_none())];
         for hours in [1, 2, 4, 8] {
             times.push((format!("{hours} h"), format!("for:{}", hours * 3600), false));
@@ -2674,62 +2685,25 @@ impl Notch {
         let p = self.palette;
         let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
         let awake = self.panel_model.awake.as_ref();
+        // The cup is the whole indicator: steaming while it keeps the Mac
+        // awake. The time left is in the strip it opens. Heat waves need
+        // macOS 14; before that, a filled cup.
+        let hot = awake.is_some();
+        let symbol = if hot && symbol_exists("cup.and.heat.waves.fill") {
+            "cup.and.heat.waves.fill"
+        } else if hot {
+            "cup.and.saucer.fill"
+        } else {
+            "cup.and.saucer"
+        };
         let cup = self.symbol_button(
-            if awake.is_some() {
-                "cup.and.saucer.fill"
-            } else {
-                "cup.and.saucer"
-            },
+            symbol,
             "Keep awake",
             sel!(awakeMenu:),
-            if awake.is_some() {
-                p.working_text
-            } else {
-                p.secondary
-            },
+            if hot { p.primary } else { p.secondary },
             rect(left + width - 98.0, y, 30.0, 28.0),
         );
         cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
-        if let Some(awake) = awake {
-            // The time left, and a bar that empties with it, in the room
-            // between the camera and the cup.
-            let text = panel_view::awake_label(awake);
-            let font = self.font(LABEL_SIZE, Weight::Semibold);
-            let camera_end = CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0;
-            let end = left + width - 98.0;
-            let mid = CANVAS_HEIGHT - self.height / 2.0;
-            let text_w = (text_width(&text, &font) + 6.0).min(end - camera_end);
-            let label = self.label(
-                &text,
-                LABEL_SIZE,
-                Weight::Semibold,
-                p.working_text,
-                rect(end - text_w, mid - 7.0, text_w, 14.0),
-            );
-            label.setAlignment(NSTextAlignment::Right);
-            content.addSubview(&label);
-            if let AwakeRow::Left {
-                left: remaining,
-                of,
-            } = awake
-            {
-                const BAR: CGFloat = 22.0;
-                let bar_x = end - text_w - 4.0 - BAR;
-                if bar_x > camera_end {
-                    let track = self.box_view(rect(bar_x, mid - 1.5, BAR, 3.0), p.raised, 1.5);
-                    let share = remaining.as_secs_f64() / of.as_secs_f64().max(1.0);
-                    track.addSubview(&self.box_view(
-                        rect(0.0, 0.0, (BAR * share).clamp(1.0, BAR), 3.0),
-                        Fill {
-                            rgb: p.working_text,
-                            alpha: 1.0,
-                        },
-                        1.5,
-                    ));
-                    content.addSubview(&track);
-                }
-            }
-        }
         content.addSubview(&cup);
         content.addSubview(&self.symbol_button(
             "gearshape",
@@ -2772,13 +2746,7 @@ impl Notch {
         let mut x = left + 4.0;
         let mid = CANVAS_HEIGHT - self.height / 2.0;
         for (n, word, tone, color) in counts.into_iter().filter(|(n, ..)| *n > 0) {
-            // Keep awake's pill takes the room across the camera, so the
-            // counts go to their numbers, as the wings show them.
-            let text = if awake.is_some() {
-                n.to_string()
-            } else {
-                format!("{n} {word}")
-            };
+            let text = format!("{n} {word}");
             let text_w = text_width(&text, &font);
             if x + DOT + MARK_GAP + text_w > camera {
                 break;
@@ -4443,6 +4411,11 @@ pub fn play(sound: Sound) {
     if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
         sound.play();
     }
+}
+
+fn symbol_exists(name: &str) -> bool {
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
+        .is_some()
 }
 
 /// What the New session tab has picked and typed.
