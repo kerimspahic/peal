@@ -344,6 +344,20 @@ pub fn awake_label(awake: &AwakeRow) -> String {
     }
 }
 
+/// The time left beside the cup, as short as it reads: `14m`, `1h 42m`.
+/// Only a set time has one.
+pub fn awake_short(awake: &AwakeRow) -> Option<String> {
+    let AwakeRow::Left { left, .. } = awake else {
+        return None;
+    };
+    let minutes = left.as_secs().div_ceil(60);
+    Some(match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    })
+}
+
 /// The strip's quiet status line, beside its first heading.
 pub fn awake_status(awake: &AwakeRow) -> String {
     match awake {
@@ -390,6 +404,15 @@ mod tests {
         assert_eq!(left(7200), "2 h");
         assert_eq!(left(6000), "1 h 40 min");
         assert_eq!(left(59), "1 min");
+        let short = |secs| {
+            awake_short(&AwakeRow::Left {
+                left: Duration::from_secs(secs),
+                of: Duration::from_secs(8 * 3600),
+            })
+        };
+        assert_eq!(short(840).as_deref(), Some("14m"));
+        assert_eq!(short(6120).as_deref(), Some("1h 42m"));
+        assert_eq!(awake_short(&AwakeRow::Always), None);
         assert_eq!(
             awake_status(&AwakeRow::Left {
                 left: Duration::from_secs(6000),

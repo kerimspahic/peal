@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "peal-agent"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "block2",
  "dispatch2",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "peal-cli"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "peal-proto",
  "serde_json",
@@ -227,7 +227,7 @@ dependencies = [
 
 [[package]]
 name = "peal-proto"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -75,6 +75,12 @@ uninstall() {
 		"$app/Contents/MacOS/peal" uninstall-hooks
 	fi
 	pkill -x peal-agent 2>/dev/null || true
+	# Keep awake's lid-closed mode: put sleep back and take its sudo rule out.
+	if [ -f /etc/sudoers.d/peal-lid ]; then
+		say "Removing Peal's lid-closed rule (sudo asks for your password)."
+		sudo /usr/bin/pmset -a disablesleep 0 || true
+		sudo rm -f /etc/sudoers.d/peal-lid
+	fi
 	rm -rf "$app" "$HOME/.config/peal" "$HOME/Library/Caches/Peal" "$HOME/Library/Application Support/Peal"
 	if [ -L "$cli" ]; then
 		rm "$cli"

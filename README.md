@@ -127,10 +127,37 @@ Once the hooks are in, there is nothing to run: sessions show up in the notch
 as they start. Open the notch by hovering over the wings, or with **⌃⌥Space**
 from anywhere.
 
-| Key | In the open notch |
+| Key | What it does |
 |---|---|
+| ⌃⌥Space | Open the notch, with the keyboard on the oldest request |
+| ⌃⌥N | Open the New session tab |
 | Return | Allow the selected request |
 | Escape | Close the notch (never denies) |
+
+### New session
+
+The **New session** tab (⌃⌥N) starts Claude Code from the notch: pick one of
+the projects you last worked in, say what it should do, and choose how much
+it may do without asking (Ask first, Accept edits, or Plan only). It runs
+`claude -p` headless in that folder and shows up in the Claude tab like any
+other session. Its approvals come to the notch; there is no editor behind
+it, so a request nobody answers in time is denied.
+
+### Keep awake
+
+The cup beside the settings gear keeps the Mac awake: for 15 minutes to 8
+hours, indefinitely, or until a working session (or every session)
+finishes. While it's on the cup steams and the time left shows beside it;
+with the notch closed, a thin line drains along the right wing, or in a
+lip under the notch when nothing else is showing.
+
+A set time keeps the screen on too; "until it finishes" keeps only the Mac
+awake, so the screen still locks. **With the lid closed** keeps it running
+on the charger, or on battery too. macOS sleeps on a closed lid whatever an
+app asks, so this switches `pmset disablesleep`, which needs an
+administrator once (see Permissions). Peal turns it back off whenever
+nothing is kept awake, and at launch. On battery, it says so at 10%, and at
+5% a closed lid sleeps again.
 
 To send your own notification from a script:
 
@@ -266,6 +293,10 @@ it had.
   `noNotch` is `banners`.
 - **Automation (Spotify):** for album art and the player buttons. Spotify's
   playback event doesn't include the artwork URL.
+- **Administrator, once (optional):** only if you use keep awake with the
+  lid closed. One password installs `/etc/sudoers.d/peal-lid`, which lets
+  Peal run exactly `pmset -a disablesleep 1` and `pmset -a disablesleep 0`
+  and nothing else. It's checked with `visudo` before it's installed.
 
 ## Uninstall
 
@@ -274,8 +305,9 @@ curl -fsSL https://raw.githubusercontent.com/kerimspahic/peal/main/install.sh | 
 ```
 
 This takes Peal's hooks out of `~/.claude/settings.json` (backing it up first),
-quits Peal, and deletes the app, the `peal` link, and Peal's config, cache and
-state. Remove Peal from System Settings › General › Login Items if it's still
+quits Peal, removes the lid-closed sudo rule if you installed it (asking for
+your password), and deletes the app, the `peal` link, and Peal's config,
+cache and state. Remove Peal from System Settings › General › Login Items if it's still
 listed there.
 
 ## Development
