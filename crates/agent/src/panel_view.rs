@@ -9,7 +9,7 @@ use peal_proto::APPROVAL_WAIT;
 
 use crate::config::Rule;
 use crate::guard::Lane;
-use crate::store::{MusicRow, PanelModel, SessionRow, SessionState};
+use crate::store::{AwakeRow, MusicRow, PanelModel, SessionRow, SessionState};
 
 /// Full rows, for sessions waiting or working. Finished ones are compact,
 /// up to `MAX_COMPACT`, and anything past both is counted.
@@ -21,6 +21,8 @@ pub enum Tab {
     #[default]
     Claude,
     Music,
+    /// Dispatch: start a session from the notch.
+    New,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,8 @@ pub struct PanelView {
     pub music: Option<MusicView>,
     /// The row the keyboard is on, when the keyboard opened the panel.
     pub selected: Option<usize>,
+    /// Keep awake's label, so the toolbar redraws as it changes.
+    pub awake: Option<String>,
 }
 
 /// The keyboard follows a session, not a row: rows reorder and leave as
@@ -110,6 +114,7 @@ pub fn view(model: &PanelModel, tab: Tab, selected: Option<&str>) -> PanelView {
         more: model.sessions.len() - rows.len(),
         rows,
         music: model.music.as_ref().map(music),
+        awake: model.awake.as_ref().map(awake_label),
     }
 }
 
@@ -321,8 +326,52 @@ fn clock(time: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// What the toolbar says beside the keep-awake cup: short, since it shares
+/// the camera's side with the settings.
+pub fn awake_label(awake: &AwakeRow) -> String {
+    match awake {
+        AwakeRow::Left(left) => {
+            let minutes = left.as_secs().div_ceil(60);
+            match (minutes / 60, minutes % 60) {
+                (0, m) => format!("{m} min"),
+                (h, 0) => format!("{h} h"),
+                (h, m) => format!("{h} h {m} min"),
+            }
+        }
+        AwakeRow::Session(_, name) => format!("until {}", name.split(" · ").next().unwrap_or(name)),
+        AwakeRow::Sessions => "while working".into(),
+    }
+}
+
+/// The cup's tooltip, in full.
+pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
+    match awake {
+        None => "Keep awake".into(),
+        Some(left @ AwakeRow::Left(_)) => {
+            format!(
+                "Keeping the Mac and its screen awake, {} left",
+                awake_label(left)
+            )
+        }
+        Some(AwakeRow::Session(_, name)) => format!("Keeping the Mac awake until {name} finishes"),
+        Some(AwakeRow::Sessions) => "Keeping the Mac awake until every session finishes".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keep_awake_reads_short_in_the_toolbar() {
+        let left = |secs| awake_label(&AwakeRow::Left(Duration::from_secs(secs)));
+        assert_eq!(left(7200), "2 h");
+        assert_eq!(left(6000), "1 h 40 min");
+        assert_eq!(left(59), "1 min");
+        assert_eq!(
+            awake_label(&AwakeRow::Session("a".into(), "peal · Notch design".into())),
+            "until peal"
+        );
+    }
+
     use super::*;
     use crate::store::Track;
 
@@ -428,6 +477,7 @@ mod tests {
         let model = PanelModel {
             sessions: vec![session(SessionState::Working, 0); MAX_ROWS + 2],
             music: None,
+            awake: None,
         };
         let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS);
@@ -441,6 +491,7 @@ mod tests {
         let model = PanelModel {
             sessions,
             music: None,
+            awake: None,
         };
         let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS + MAX_COMPACT);
@@ -474,6 +525,7 @@ mod tests {
         let model = PanelModel {
             sessions: vec![with_id("plain", session(SessionState::Waiting, 0)), held],
             music: None,
+            awake: None,
         };
         assert_eq!(first_selection(&model).as_deref(), Some("held"));
         assert_eq!(view(&model, Tab::Claude, Some("held")).selected, Some(1));
@@ -495,6 +547,7 @@ mod tests {
         let both = PanelModel {
             sessions: vec![ls.clone(), rm.clone()],
             music: None,
+            awake: None,
         };
         assert_eq!(view(&both, Tab::Claude, Some("ls")).selected, Some(0));
         // `ls` was answered in the terminal: nothing is selected, rather
@@ -502,6 +555,7 @@ mod tests {
         let only_rm = PanelModel {
             sessions: vec![rm],
             music: None,
+            awake: None,
         };
         assert_eq!(view(&only_rm, Tab::Claude, Some("ls")).selected, None);
     }

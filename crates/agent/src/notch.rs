@@ -19,13 +19,13 @@ use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
     NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightBold,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSPanel,
-    NSPopUpButton, NSResponder, NSScreen, NSSegmentSwitchTracking, NSSegmentedControl, NSSound,
-    NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWorkspace,
+    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSMenu,
+    NSMenuItem, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -49,7 +49,9 @@ use crate::claude::Kind;
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
-use crate::store::{Left, NotchModel, PanelModel, Right, SessionRow, SessionState, Status};
+use crate::store::{
+    AwakeRow, KeepAwake, Left, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
+};
 use crate::theme::{self, Fill, Paint, Palette};
 
 /// The concave flare where the shape meets the menu bar.
@@ -108,8 +110,12 @@ const CANVAS_HEIGHT: CGFloat = 720.0;
 const GLASS_OVERHANG: CGFloat = 40.0;
 /// The most lines a row's command or question wraps to, room permitting.
 const DETAIL_LINES: isize = 6;
-/// Laid out at most; anything longer is cut, and can't be allowed.
-const DETAIL_CHARS: usize = 2000;
+/// Laid out at most; anything longer can't be read in the notch, so it
+/// can't be allowed from there.
+const DETAIL_CHARS: usize = 20_000;
+/// A command taller than its box scrolls, and the scroller takes this much
+/// of the box's width.
+const SCROLLER: CGFloat = 11.0;
 /// One line of the 12 pt monospaced detail.
 const DETAIL_LINE: CGFloat = 15.0;
 /// Springs as SwiftUI states them, converted with
@@ -155,6 +161,8 @@ pub enum Event {
     Exited,
     Clicked,
     Shortcut,
+    /// ⌃⌥N: the New session tab, ready to type.
+    NewSession,
     Key(u16),
     ResignedKey,
     CloseIfOutside(u64),
@@ -195,6 +203,17 @@ pub enum Action {
     Quit,
     Update,
     ReleaseNotes,
+    ShowNew,
+    /// A project chip, by its place in the list.
+    DispatchProject(usize),
+    /// A saved prompt, put in the field.
+    DispatchPreset(String),
+    DispatchMode(usize),
+    DispatchStart,
+    AwakeMenu,
+    /// A keep-awake menu item: `off`, `for:<seconds>`, `all`, or
+    /// `session:<id>`.
+    KeepAwake(String),
 }
 
 /// What the owner should do after an event, because it reaches outside the
@@ -212,6 +231,14 @@ pub enum Effect {
     Quit,
     Update,
     ReleaseNotes(String),
+    KeepAwake(Option<KeepAwake>),
+    Dispatch {
+        folder: String,
+        prompt: String,
+        mode: &'static str,
+    },
+    /// A menu to open under this view.
+    Menu(Retained<NSMenu>, Retained<NSView>),
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -286,6 +313,13 @@ define_class!(
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_become_key_window(&self) -> bool {
             KEYABLE.get()
+        }
+
+        /// Escape while typing goes to the field editor, which hands it up
+        /// the chain as this.
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            crate::notch_event(Event::Key(KEY_ESCAPE));
         }
 
         #[unsafe(method(resignKeyWindow))]
@@ -448,6 +482,42 @@ define_class!(
         #[unsafe(method(openSpotify:))]
         fn open_spotify(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::OpenSpotify));
+        }
+        #[unsafe(method(showNew:))]
+        fn show_new(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowNew));
+        }
+        #[unsafe(method(dispatchProject:))]
+        fn dispatch_project(&self, sender: &NSButton) {
+            if let Some(index) = drawn_for(sender).and_then(|(index, _)| index.parse().ok()) {
+                crate::notch_event(Event::Action(Action::DispatchProject(index)));
+            }
+        }
+        #[unsafe(method(dispatchPreset:))]
+        fn dispatch_preset(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::DispatchPreset(
+                sender.title().to_string(),
+            )));
+        }
+        #[unsafe(method(dispatchMode:))]
+        fn dispatch_mode(&self, sender: &NSSegmentedControl) {
+            let mode = sender.selectedSegment().max(0) as usize;
+            crate::notch_event(Event::Action(Action::DispatchMode(mode)));
+        }
+        #[unsafe(method(dispatchStart:))]
+        fn dispatch_start(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::DispatchStart));
+        }
+        #[unsafe(method(awakeMenu:))]
+        fn awake_menu(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::AwakeMenu));
+        }
+        #[unsafe(method(keepAwake:))]
+        fn keep_awake(&self, sender: &NSMenuItem) {
+            let choice: Option<Retained<NSString>> = unsafe { msg_send![sender, identifier] };
+            if let Some(choice) = choice {
+                crate::notch_event(Event::Action(Action::KeepAwake(choice.to_string())));
+            }
         }
         #[unsafe(method(showSettings:))]
         fn show_settings(&self, _sender: &AnyObject) {
@@ -652,9 +722,16 @@ pub struct Notch {
     /// while the shortcut has the panel open. A new request in that session
     /// isn't selected until you move to it.
     selected: Option<(String, Option<u64>)>,
+    /// The New session tab's form, kept while the panel redraws and closes.
+    compose: Compose,
+    /// The keep-awake cup, which its menu opens under.
+    awake_button: Option<Retained<PealButton>>,
     /// Rows whose request is too long to show whole: Allow isn't offered,
     /// since it would approve what you can't read.
     too_long: Vec<String>,
+    /// The commands that scroll, by row and request, so a rebuild while
+    /// you read one keeps your place.
+    scrolled: Scrolled,
     /// Whether the panel has the keyboard: opened by the shortcut, or showing
     /// settings, whose popups and switches want a key window.
     keyboard: bool,
@@ -836,6 +913,9 @@ impl Notch {
             tick: 0,
             selected: None,
             too_long: Vec::new(),
+            scrolled: Vec::new(),
+            awake_button: None,
+            compose: Compose::default(),
             keyboard: false,
             config: Config::default(),
             settings_page: 0,
@@ -894,6 +974,8 @@ impl Notch {
         self.model = model.clone();
         match self.mode {
             Mode::Closed if model_changed => self.show_closed(),
+            // The form keeps what you typed: only its own buttons redraw it.
+            Mode::Open(Tab::New) => {}
             Mode::Open(tab) => self.show_open(tab, false),
             _ => {}
         }
@@ -944,6 +1026,7 @@ impl Notch {
                     self.open_for_keyboard();
                 }
             }
+            Event::NewSession => self.open_new(),
             Event::Key(code) => return self.key(code),
             // You clicked into another app: it has the keyboard again.
             Event::ResignedKey => {
@@ -958,6 +1041,7 @@ impl Notch {
                     && !self.inside
                     && self.is_open()
                     && self.mode != Mode::Settings
+                    && self.mode != Mode::Open(Tab::New)
                 {
                     self.close();
                 }
@@ -1105,7 +1189,7 @@ impl Notch {
             }
         });
         let force = self.mode != Mode::Open(tab);
-        if self.mode == Mode::Settings {
+        if self.mode == Mode::Settings || self.mode == Mode::Open(Tab::New) {
             self.release_keyboard();
         }
         self.mode = Mode::Open(tab);
@@ -1126,6 +1210,56 @@ impl Notch {
         self.mode = Mode::Open(Tab::Claude);
         self.show_open(Tab::Claude, true);
         self.take_keyboard();
+    }
+
+    /// The New session tab, with the keyboard in its field. The project list
+    /// is read afresh each time it opens.
+    fn open_new(&mut self) {
+        let picked = self.compose.projects.get(self.compose.project).cloned();
+        self.compose.projects = crate::dispatch::projects();
+        self.compose.project = picked
+            .and_then(|folder| self.compose.projects.iter().position(|p| *p == folder))
+            .unwrap_or(0);
+        if self.mode == Mode::Settings {
+            self.release_keyboard();
+        }
+        self.mode = Mode::Open(Tab::New);
+        self.show_open(Tab::New, true);
+        self.take_keyboard();
+        self.focus_prompt();
+    }
+
+    fn focus_prompt(&self) {
+        if let Some(field) = &self.compose.prompt {
+            self.panel.makeFirstResponder(Some(field));
+        }
+    }
+
+    fn redraw_new(&mut self) {
+        self.show_open(Tab::New, true);
+        self.focus_prompt();
+    }
+
+    /// How starting a dispatched session went. Started, it shows up in the
+    /// Claude tab within a second or two, as its first hooks arrive.
+    pub fn dispatched(&mut self, result: Result<(), String>) {
+        match result {
+            Ok(()) => {
+                self.compose.error = None;
+                if let Some(field) = &self.compose.prompt {
+                    field.setStringValue(ns_string!(""));
+                }
+                if self.mode == Mode::Open(Tab::New) {
+                    self.open(Some(Tab::Claude));
+                }
+            }
+            Err(error) => {
+                self.compose.error = Some(error);
+                if self.mode == Mode::Open(Tab::New) {
+                    self.redraw_new();
+                }
+            }
+        }
     }
 
     fn take_keyboard(&mut self) {
@@ -1272,6 +1406,49 @@ impl Notch {
             }
             Action::ReleaseNotes => {
                 return Some(Effect::ReleaseNotes(self.update.as_ref()?.0.clone()));
+            }
+            Action::ShowNew => self.open_new(),
+            Action::DispatchProject(index) => {
+                self.compose.project = index;
+                self.redraw_new();
+            }
+            Action::DispatchPreset(prompt) => {
+                if let Some(field) = &self.compose.prompt {
+                    field.setStringValue(&NSString::from_str(&prompt));
+                }
+                self.focus_prompt();
+            }
+            Action::DispatchMode(mode) => self.compose.mode = mode,
+            Action::DispatchStart => {
+                let prompt = self.compose.prompt.as_ref()?.stringValue().to_string();
+                let prompt = prompt.trim();
+                let folder = self.compose.projects.get(self.compose.project)?;
+                if prompt.is_empty() {
+                    return None;
+                }
+                return Some(Effect::Dispatch {
+                    folder: folder.clone(),
+                    prompt: prompt.to_string(),
+                    mode: crate::dispatch::MODES.get(self.compose.mode)?.1,
+                });
+            }
+            Action::AwakeMenu => {
+                let under = self.awake_button.clone()?;
+                return Some(Effect::Menu(
+                    self.awake_menu(),
+                    Retained::into_super(Retained::into_super(Retained::into_super(under))),
+                ));
+            }
+            Action::KeepAwake(choice) => {
+                let awake = match choice.split_once(':') {
+                    Some(("for", secs)) => Some(KeepAwake::Until(
+                        Instant::now() + Duration::from_secs(secs.parse().ok()?),
+                    )),
+                    Some(("session", id)) => Some(KeepAwake::Session(id.to_string())),
+                    _ if choice == "all" => Some(KeepAwake::Sessions),
+                    _ => None,
+                };
+                return Some(Effect::KeepAwake(awake));
             }
         }
         None
@@ -2127,38 +2304,321 @@ impl Notch {
         );
         let next = left + claude.frame().size.width + 4.0;
         content.addSubview(&claude);
-        content.addSubview(&self.tab(
+        let music = self.tab(
             "Music",
             sel!(showMusic:),
             view.tab == Tab::Music,
             None,
             playing,
             CGPoint::new(next, y),
+        );
+        let next = next + music.frame().size.width + 4.0;
+        content.addSubview(&music);
+        content.addSubview(&self.tab(
+            "New session",
+            sel!(showNew:),
+            view.tab == Tab::New,
+            None,
+            false,
+            CGPoint::new(next, y),
         ));
-        self.toolbar(&content, left, width);
+        self.awake_button = Some(self.toolbar(&content, left, width));
         y -= 10.0;
 
         self.elapsed = None;
         self.too_long.clear();
+        let read: Vec<(String, CGFloat)> = std::mem::take(&mut self.scrolled)
+            .into_iter()
+            .map(|(key, scroll)| (key, from_top(&scroll)))
+            .collect();
         y = match view.tab {
             Tab::Claude => {
-                let (y, too_long) =
-                    self.claude_tab(&content, view, arrived, opening, left, width, y);
+                let (y, too_long, scrolled) =
+                    self.claude_tab(&content, view, arrived, opening, left, width, y, &read);
                 self.too_long = too_long;
+                self.scrolled = scrolled;
                 y
             }
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
+            Tab::New => self.new_tab(&content, left, width, y),
         };
         (content, CANVAS_HEIGHT - y + 16.0)
     }
 
+    /// Dispatch's form: which project, what to do, and how much it may do
+    /// without asking. Return in the field starts it.
+    fn new_tab(
+        &mut self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        mut y: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let typed = self
+            .compose
+            .prompt
+            .as_ref()
+            .map(|field| field.stringValue().to_string())
+            .unwrap_or_default();
+        let caption = |text: &str, y: CGFloat| {
+            self.label(
+                text,
+                11.0,
+                Weight::Semibold,
+                p.secondary,
+                rect(left + 4.0, y, width, 14.0),
+            )
+        };
+
+        y -= 22.0;
+        content.addSubview(&caption("Project", y));
+        y -= 34.0;
+        if self.compose.projects.is_empty() {
+            content.addSubview(&self.label(
+                "No recent projects. Run Claude Code in one first.",
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left + 4.0, y + 6.0, width, 16.0),
+            ));
+        }
+        let font = self.font(13.0, Weight::Semibold);
+        let mut x = left;
+        for (index, folder) in self.compose.projects.iter().enumerate() {
+            let name = crate::store::project_name(folder);
+            let chip_w = text_width(&name, &font) + 26.0;
+            if x + chip_w > left + width {
+                break;
+            }
+            let picked = index == self.compose.project;
+            let chip = self.pill_button(
+                &name,
+                sel!(dispatchProject:),
+                Some(if picked { p.raised } else { p.inset }.into()),
+                if picked { p.primary } else { p.secondary },
+                rect(x, y, chip_w, 28.0),
+            );
+            if picked && let Some(layer) = chip.layer() {
+                layer.setBorderWidth(1.5);
+                layer.setBorderColor(Some(&rgb(p.primary)));
+            }
+            chip.setToolTip(Some(&NSString::from_str(folder)));
+            mark(&chip, &index.to_string(), None);
+            content.addSubview(&chip);
+            x += chip_w + 6.0;
+        }
+
+        y -= 26.0;
+        content.addSubview(&caption("What should it do?", y));
+        y -= 62.0;
+        content.addSubview(&self.box_view(
+            rect(left, y, width, 56.0),
+            p.inset,
+            8.0_f64.min(p.row_radius),
+        ));
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(self.mtm),
+            rect(left + 8.0, y + 6.0, width - 16.0, 44.0),
+        );
+        field.setEditable(true);
+        field.setSelectable(true);
+        field.setBezeled(false);
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setFont(Some(&self.font(13.0, Weight::Regular)));
+        field.setTextColor(Some(&ns_color(p.primary)));
+        field.setPlaceholderString(Some(ns_string!("Fix the failing checkout tests")));
+        if let Some(cell) = field.cell() {
+            cell.setWraps(true);
+            cell.setScrollable(false);
+        }
+        field.setStringValue(&NSString::from_str(&typed));
+        let target: &AnyObject = &self.actions;
+        unsafe { field.setTarget(Some(target)) };
+        unsafe { field.setAction(Some(sel!(dispatchStart:))) };
+        content.addSubview(&field);
+
+        y -= 32.0;
+        let small = self.font(11.5, Weight::Semibold);
+        let mut x = left;
+        for preset in PRESETS {
+            let chip_w = text_width(preset, &small) + 22.0;
+            if x + chip_w > left + width {
+                break;
+            }
+            let chip = self.pill_button(
+                preset,
+                sel!(dispatchPreset:),
+                Some(p.inset.into()),
+                p.secondary,
+                rect(x, y, chip_w, 24.0),
+            );
+            chip.setFont(Some(&small));
+            content.addSubview(&chip);
+            x += chip_w + 6.0;
+        }
+
+        y -= 26.0;
+        content.addSubview(&caption("Permissions", y));
+        y -= 30.0;
+        let labels: Vec<&str> = crate::dispatch::MODES
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        content.addSubview(&self.segmented(
+            &labels,
+            self.compose.mode,
+            sel!(dispatchMode:),
+            rect(left, y, 300.0, 26.0),
+        ));
+
+        y -= 46.0;
+        let start = self.pill_button(
+            "Start  ↩",
+            sel!(dispatchStart:),
+            Some(p.allow),
+            p.allow_text,
+            rect(left, y, 86.0, 32.0),
+        );
+        content.addSubview(&start);
+        let note = match (
+            &self.compose.error,
+            self.compose.projects.get(self.compose.project),
+        ) {
+            (Some(error), _) => Some((error.clone(), p.waiting_text)),
+            (None, Some(folder)) => Some((
+                format!("Runs headless in {}", home_relative(folder)),
+                p.secondary,
+            )),
+            (None, None) => None,
+        };
+        if let Some((note, color)) = note {
+            content.addSubview(&self.label(
+                &note,
+                12.0,
+                Weight::Regular,
+                color,
+                rect(left + 98.0, y + 8.0, width - 98.0, 16.0),
+            ));
+        }
+        self.compose.prompt = Some(field);
+        y
+    }
+
+    /// Off, a few set times, or until a session that's working now
+    /// finishes; the current choice is ticked.
+    fn awake_menu(&self) -> Retained<NSMenu> {
+        let current = self.panel_model.awake.as_ref();
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), ns_string!("Keep awake"));
+        menu.setAutoenablesItems(false);
+        let target: &AnyObject = &self.actions;
+        let add = |title: &str, choice: &str, on: bool| {
+            let item = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &NSString::from_str(title),
+                    Some(sel!(keepAwake:)),
+                    ns_string!(""),
+                )
+            };
+            unsafe { item.setTarget(Some(target)) };
+            let _: () = unsafe { msg_send![&*item, setIdentifier: &*NSString::from_str(choice)] };
+            if on {
+                item.setState(NSControlStateValueOn);
+            }
+            menu.addItem(&item);
+        };
+        let heading = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(self.mtm),
+                ns_string!("Keep awake"),
+                None,
+                ns_string!(""),
+            )
+        };
+        heading.setEnabled(false);
+        menu.addItem(&heading);
+        add("Off", "off", current.is_none());
+        for hours in [1, 2, 4, 8] {
+            let title = match hours {
+                1 => "For 1 hour".to_string(),
+                h => format!("For {h} hours"),
+            };
+            add(&title, &format!("for:{}", hours * 3600), false);
+        }
+        let busy: Vec<&SessionRow> = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Finished)
+            .collect();
+        if !busy.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+        }
+        for session in &busy {
+            let name =
+                crate::store::session_name(&session.folder, session.title.as_deref(), &session.id);
+            let on = matches!(current, Some(AwakeRow::Session(id, _)) if *id == session.id);
+            add(
+                &format!("Until {name} finishes"),
+                &format!("session:{}", session.id),
+                on,
+            );
+        }
+        if busy.len() > 1 {
+            add(
+                "Until every session finishes",
+                "all",
+                matches!(current, Some(AwakeRow::Sessions)),
+            );
+        }
+        menu
+    }
+
     /// The open panel's top row, either side of the camera, which holds
     /// nothing else once the wings have made way: the counts the right wing
-    /// showed on the left, settings and close on the right. The tabs get the
-    /// row below to themselves.
-    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) {
+    /// showed on the left, keep awake, settings and close on the right. The
+    /// tabs get the row below to themselves.
+    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) -> Retained<PealButton> {
         let p = self.palette;
         let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
+        let awake = self.panel_model.awake.as_ref();
+        let cup = self.symbol_button(
+            if awake.is_some() {
+                "cup.and.saucer.fill"
+            } else {
+                "cup.and.saucer"
+            },
+            "Keep awake",
+            sel!(awakeMenu:),
+            if awake.is_some() {
+                p.working_text
+            } else {
+                p.secondary
+            },
+            rect(left + width - 98.0, y, 30.0, 28.0),
+        );
+        cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
+        content.addSubview(&cup);
+        if let Some(awake) = awake {
+            let text = panel_view::awake_label(awake);
+            let font = self.font(LABEL_SIZE, Weight::Semibold);
+            let camera_end = CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0;
+            let end = left + width - 98.0;
+            let text_w = (text_width(&text, &font) + 6.0).min(end - camera_end);
+            let mid = CANVAS_HEIGHT - self.height / 2.0;
+            let label = self.label(
+                &text,
+                LABEL_SIZE,
+                Weight::Semibold,
+                p.working_text,
+                rect(end - text_w, mid - 7.0, text_w, 14.0),
+            );
+            label.setAlignment(NSTextAlignment::Right);
+            content.addSubview(&label);
+        }
         content.addSubview(&self.symbol_button(
             "gearshape",
             "Settings",
@@ -2216,6 +2676,7 @@ impl Notch {
             ));
             x += text_w + 2.0 * PAIR_GAP;
         }
+        cup
     }
 
     /// A tab that reports: the Claude tab carries a badge while something
@@ -2334,9 +2795,11 @@ impl Notch {
         left: CGFloat,
         width: CGFloat,
         mut y: CGFloat,
-    ) -> (CGFloat, Vec<String>) {
+        read: &[(String, CGFloat)],
+    ) -> (CGFloat, Vec<String>, Scrolled) {
         let p = self.palette;
         let mut too_long = Vec::new();
+        let mut scrolled = Vec::new();
         if view.rows.is_empty() {
             y -= 30.0;
             content.addSubview(&self.label(
@@ -2346,7 +2809,7 @@ impl Notch {
                 p.secondary,
                 rect(left + 4.0, y + 6.0, width, 18.0),
             ));
-            return (y, too_long);
+            return (y, too_long, scrolled);
         }
         // Every row at one line of detail, then whatever the canvas has left
         // shared among the rows with a detail.
@@ -2382,14 +2845,22 @@ impl Notch {
                 break;
             }
             let mut height = if row.compact { COMPACT_ROW } else { ROW_HEAD };
+            let key = format!("{}#{:?}", row.id, row.request);
+            let place = read
+                .iter()
+                .find(|(read, _)| *read == key)
+                .map_or(0.0, |(_, place)| *place);
             let detail = row
                 .detail
                 .as_deref()
-                .map(|detail| self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines));
-            if let Some((_, text_height, cut)) = &detail {
-                height += text_height + 19.0;
-                if *cut && row.approval.is_some() {
+                .map(|detail| self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines, place));
+            if let Some(detail) = &detail {
+                height += detail.height + 19.0;
+                if detail.too_long && row.approval.is_some() {
                     too_long.push(row.id.clone());
+                }
+                if let Some(scroll) = &detail.scroll {
+                    scrolled.push((key, scroll.clone()));
                 }
             }
             if row.approval.is_some() {
@@ -2419,39 +2890,64 @@ impl Notch {
                 rect(left + 4.0, y, width, 16.0),
             ));
         }
-        (y, too_long)
+        (y, too_long, scrolled)
     }
 
     /// The command or question a row waits on, wrapped rather than cut to
     /// one line: Allow approves all of it, so all of it should show. Past
-    /// `lines` the last line ends in an ellipsis, and the third value says
-    /// it was cut. A shell command's program is bold, so the eye lands on
-    /// what will run.
-    fn detail_text(
-        &self,
-        detail: &str,
-        width: CGFloat,
-        lines: isize,
-    ) -> (Retained<NSTextField>, CGFloat, bool) {
-        // Far more than six lines hold; laying out megabytes on the main
-        // thread to learn that would stall the notch.
+    /// `lines` it scrolls, starting `place` points from its top. Only text
+    /// past `DETAIL_CHARS` is cut, and is `too_long` to allow. A shell
+    /// command's program is bold, so the eye lands on what will run.
+    fn detail_text(&self, detail: &str, width: CGFloat, lines: isize, place: CGFloat) -> Detail {
+        // Laying out megabytes on the main thread would stall the notch.
         let shown: String = detail.chars().take(DETAIL_CHARS).collect();
-        let mut cut = shown.len() < detail.len();
+        let too_long = shown.len() < detail.len();
         let text = NSTextField::wrappingLabelWithString(&NSString::from_str(&shown), self.mtm);
         text.setAttributedStringValue(&self.command(&shown));
         text.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
-        text.setPreferredMaxLayoutWidth(width);
+        let fit = |width: CGFloat| -> CGFloat {
+            text.setPreferredMaxLayoutWidth(width);
+            let size: CGSize =
+                unsafe { msg_send![&*text, sizeThatFits: CGSize::new(width, 1_000_000.0)] };
+            size.height.ceil().max(17.0)
+        };
         let most = 17.0 + (lines - 1) as CGFloat * DETAIL_LINE;
-        let whole: CGSize =
-            unsafe { msg_send![&*text, sizeThatFits: CGSize::new(width, 100_000.0)] };
-        cut |= whole.height.ceil() > most + 1.0;
-        text.setMaximumNumberOfLines(lines);
-        if let Some(cell) = text.cell() {
-            let _: () = unsafe { msg_send![&*cell, setTruncatesLastVisibleLine: true] };
+        let whole = fit(width);
+        if whole <= most + 1.0 {
+            text.setFrame(rect(8.0, 4.0, width, whole));
+            return Detail {
+                view: Retained::into_super(Retained::into_super(text)),
+                height: whole,
+                too_long,
+                scroll: None,
+            };
         }
-        let height = whole.height.ceil().clamp(17.0, most);
-        text.setFrame(rect(8.0, 4.0, width, height));
-        (text, height, cut)
+        let whole = fit(width - SCROLLER);
+        text.setFrame(rect(0.0, 0.0, width - SCROLLER, whole));
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(self.mtm),
+            rect(8.0, 4.0, width + 8.0, most),
+        );
+        scroll.setDrawsBackground(false);
+        scroll.setHasVerticalScroller(true);
+        // An overlay scroller hides until you scroll, and nothing else
+        // would say there is more to read before Allow.
+        scroll.setScrollerStyle(NSScrollerStyle::Legacy);
+        if let Some(scroller) = scroll.verticalScroller() {
+            scroller.setControlSize(NSControlSize::Small);
+        }
+        scroll.setDocumentView(Some(&text));
+        let clip = scroll.contentView();
+        let end = (whole - most).max(0.0);
+        let y = if text.isFlipped() { place } else { end - place };
+        clip.scrollToPoint(CGPoint::new(0.0, y.clamp(0.0, end)));
+        scroll.reflectScrolledClipView(&clip);
+        Detail {
+            view: Retained::into_super(scroll.clone()),
+            height: most,
+            too_long,
+            scroll: Some(scroll),
+        }
     }
 
     fn command(&self, detail: &str) -> Retained<NSAttributedString> {
@@ -2483,7 +2979,7 @@ impl Notch {
     fn session_row(
         &self,
         row: &RowView,
-        detail: Option<(Retained<NSTextField>, CGFloat, bool)>,
+        detail: Option<Detail>,
         selected: bool,
         frame: CGRect,
     ) -> Retained<NSView> {
@@ -2547,7 +3043,7 @@ impl Notch {
         ));
 
         let mut bottom = 12.0;
-        let cut = detail.as_ref().is_some_and(|(_, _, cut)| *cut);
+        let cut = detail.as_ref().is_some_and(|detail| detail.too_long);
         if let Some(approval) = &row.approval {
             // Deny is safe whatever the command says; Allow only for what
             // you can read. Allow is the one filled thing in the row.
@@ -2649,14 +3145,14 @@ impl Notch {
             ));
             bottom += LOSES_LINE;
         }
-        if let Some((text, text_height, _)) = detail {
+        if let Some(detail) = detail {
             let code_w = w - 56.0 - 14.0;
             let code = self.box_view(
-                rect(56.0, bottom, code_w, text_height + 9.0),
+                rect(56.0, bottom, code_w, detail.height + 9.0),
                 p.inset,
                 8.0_f64.min(p.row_radius),
             );
-            code.addSubview(&text);
+            code.addSubview(&detail.view);
             view.addSubview(&code);
         }
         // The whole row opens the session; this is the visible way in.
@@ -3829,6 +4325,58 @@ pub fn play(sound: Sound) {
     };
     if let Some(sound) = NSSound::soundNamed(&NSString::from_str(name)) {
         sound.play();
+    }
+}
+
+/// What the New session tab has picked and typed.
+#[derive(Default)]
+struct Compose {
+    projects: Vec<String>,
+    project: usize,
+    mode: usize,
+    prompt: Option<Retained<NSTextField>>,
+    /// Why the last start failed.
+    error: Option<String>,
+}
+
+/// The prompts most worth a click, offered under the field.
+const PRESETS: [&str; 3] = [
+    "Run the tests and fix what fails",
+    "Review my uncommitted changes",
+    "Write the commit message",
+];
+
+/// Scrolling commands, keyed by row and request.
+type Scrolled = Vec<(String, Retained<NSScrollView>)>;
+
+/// A row's command or question, laid out.
+struct Detail {
+    view: Retained<NSView>,
+    height: CGFloat,
+    /// Longer than the notch lays out: Allow isn't offered.
+    too_long: bool,
+    /// Set when it is taller than its box and scrolls.
+    scroll: Option<Retained<NSScrollView>>,
+}
+
+fn home_relative(path: &str) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    match path.strip_prefix(home.trim_end_matches('/')) {
+        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// How far down a scrolling command has been read.
+fn from_top(scroll: &NSScrollView) -> CGFloat {
+    let Some(document) = scroll.documentView() else {
+        return 0.0;
+    };
+    let clip = scroll.contentView().bounds();
+    if document.isFlipped() {
+        clip.origin.y
+    } else {
+        document.frame().size.height - clip.size.height - clip.origin.y
     }
 }
 
