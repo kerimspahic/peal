@@ -899,7 +899,7 @@ pub fn session_name(folder: &str, title: Option<&str>, id: &str) -> String {
 
 pub fn project_name(folder: &str) -> String {
     folder
-        .rsplit('/')
+        .rsplit(crate::home::SEPARATORS)
         .find(|part| !part.is_empty())
         .unwrap_or("Claude Code")
         .to_string()

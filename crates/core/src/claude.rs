@@ -300,8 +300,10 @@ pub fn approval_summary(payload: &Value) -> Option<String> {
 
 fn home_relative(path: &str) -> String {
     let home = crate::home::string();
-    match path.strip_prefix(home.trim_end_matches(['/', '\\'])) {
-        Some(rest) if !home.is_empty() && rest.starts_with(['/', '\\']) => format!("~{rest}"),
+    match path.strip_prefix(home.trim_end_matches(crate::home::SEPARATORS)) {
+        Some(rest) if !home.is_empty() && rest.starts_with(crate::home::SEPARATORS) => {
+            format!("~{rest}")
+        }
         _ => path.to_string(),
     }
 }
@@ -328,8 +330,12 @@ fn file_name(path: &str) -> String {
 /// in a Bash call, so it is only the fallback. A session in one of Claude
 /// Code's own worktrees belongs to the repository that holds it.
 pub fn session_folder(project_dir: Option<&str>, cwd: &str) -> String {
-    let folder = project_dir.unwrap_or(cwd).trim_end_matches('/');
-    match folder.find("/.claude/worktrees/") {
+    let folder = project_dir
+        .unwrap_or(cwd)
+        .trim_end_matches(crate::home::SEPARATORS);
+    // Every separator is one byte, so an index into the `/` spelling is an index into the original.
+    let slashed = folder.replace(crate::home::SEPARATORS, "/");
+    match slashed.find("/.claude/worktrees/") {
         Some(at) => folder[..at].to_string(),
         None => folder.to_string(),
     }

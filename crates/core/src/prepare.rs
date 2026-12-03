@@ -78,11 +78,11 @@ pub fn hook(
                 // left the project, relative paths aren't the project's.
                 let cwd = field("cwd")
                     .unwrap_or_default()
-                    .trim_end_matches(['/', '\\']);
+                    .trim_end_matches(crate::home::SEPARATORS);
                 let inside = cwd == folder
                     || cwd
                         .strip_prefix(folder.as_str())
-                        .is_some_and(|rest| rest.starts_with(['/', '\\']));
+                        .is_some_and(|rest| rest.starts_with(crate::home::SEPARATORS));
                 let project = if inside { folder.as_str() } else { "" };
                 let verdict = guard::classify(tool, &payload["tool_input"], project, &home);
                 store::GuardNote {

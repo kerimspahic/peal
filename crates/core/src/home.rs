@@ -19,3 +19,7 @@ pub fn string() -> String {
         .map(|home| home.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+/// Path separators in the folders hooks report: `/` everywhere, and `\` too on Windows. A macOS folder name may
+/// contain a backslash, so it only separates on Windows.
+pub const SEPARATORS: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
