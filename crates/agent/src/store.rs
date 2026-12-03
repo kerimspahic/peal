@@ -276,6 +276,8 @@ pub enum Left {
     Claude {
         needs_you: bool,
     },
+    /// Keep awake's steaming cup, when nothing else has the wings.
+    Awake,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -284,6 +286,8 @@ pub enum Right {
     /// The meter, still: the track is paused.
     Paused,
     Claude(Status),
+    /// Keep awake's minutes left; `None` when it has no end.
+    Awake(Option<u64>),
 }
 
 /// What Claude's wing counts. `done` is only counted when nothing is waiting
@@ -655,7 +659,18 @@ impl Store {
                 },
                 right: Right::Claude(status),
             },
-            (None, false) => NotchModel::Idle,
+            // The notch is the notch's height and no more, so keep awake
+            // shows on the wings it already has, as a session would.
+            (None, false) => match self.awake(now) {
+                Some(awake) => NotchModel::Wings {
+                    left: Left::Awake,
+                    right: Right::Awake(match awake {
+                        KeepAwake::For { until, .. } => Some((*until - now).as_secs().div_ceil(60)),
+                        _ => None,
+                    }),
+                },
+                None => NotchModel::Idle,
+            },
         }
     }
 
@@ -835,8 +850,14 @@ impl Store {
         let done = self
             .just_done(now)
             .map(|s| (s.since + DONE_SHOWN).duration_since(now));
+        // A set time ends, and its minutes left change in the wings.
         let awake = match self.awake(now) {
-            Some(KeepAwake::For { until, .. }) => Some(*until - now),
+            Some(KeepAwake::For { until, .. }) => {
+                let left = *until - now;
+                let minute = Duration::from_secs(60);
+                let to_next = Duration::from_nanos((left.as_nanos() % minute.as_nanos()) as u64);
+                Some(left.min(if to_next.is_zero() { minute } else { to_next }))
+            }
             _ => None,
         };
         self.live(now)
@@ -1533,7 +1554,8 @@ mod tests {
                 of: hour
             })
         );
-        assert_eq!(store.next_expiry(t0), Some(hour));
+        assert_eq!(store.next_expiry(t0), Some(Duration::from_secs(60)));
+        assert_eq!(store.model(t0), wings(Left::Awake, Right::Awake(Some(60))));
         store.prune(t0 + hour);
         assert_eq!(store.awake(t0 + hour), None);
 

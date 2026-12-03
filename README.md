@@ -147,9 +147,11 @@ it, so a request nobody answers in time is denied.
 
 The cup beside the settings gear keeps the Mac awake: for 15 minutes to 8
 hours, indefinitely, or until a working session (or every session)
-finishes. While it's on the cup steams and the time left shows beside it;
-with the notch closed, a thin line drains along the right wing, or in a
-lip under the notch when nothing else is showing.
+finishes. While it's on the cup steams and the time left shows beside it.
+With the notch closed, a thin line drains along the right wing's edge; when
+nothing else is showing, keep awake takes the wings itself, with the cup on
+the left and the minutes left on the right. The notch never grows past its
+own height.
 
 A set time keeps the screen on too; "until it finishes" keeps only the Mac
 awake, so the screen still locks. **With the lid closed** keeps it running

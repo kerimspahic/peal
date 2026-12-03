@@ -21,11 +21,11 @@ use objc2_app_kit::{
     NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightBold,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSPanel,
-    NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
+    NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSScrollView,
+    NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSound, NSStringDrawing,
+    NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -37,8 +37,8 @@ use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
     CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction, CATransform3D, CATransition,
     NSValueCATransform3DAdditions, kCAAlignmentCenter, kCAAlignmentLeft, kCACornerCurveContinuous,
-    kCAFillModeBackwards, kCAGravityResizeAspectFill, kCALineCapRound, kCALineJoinRound,
-    kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut,
+    kCAFillModeBackwards, kCAGravityResizeAspect, kCAGravityResizeAspectFill, kCALineCapRound,
+    kCALineJoinRound, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut,
     kCAMediaTimingFunctionLinear, kCATransitionFromBottom, kCATransitionFromTop, kCATransitionPush,
 };
 
@@ -100,9 +100,6 @@ const ARRIVAL_DEPTH: CGFloat = 52.0;
 const ARRIVAL_RADIUS: CGFloat = 22.0;
 /// The countdown along an arrival's bottom edge.
 const COUNTDOWN_HEIGHT: CGFloat = 2.0;
-/// An idle notch kept awake grows this far down, for its line: inside the
-/// notch's outline the line would be behind the camera housing.
-const AWAKE_LIP: CGFloat = 5.0;
 /// Rows of a panel that has just opened land this far apart.
 const ROW_STAGGER: f64 = 0.03;
 /// Long enough to cross the gap between the wing and the opening panel.
@@ -1254,10 +1251,10 @@ impl Notch {
         }
     }
 
-    /// Keep awake's line on the closed notch. With the wings out it runs
-    /// along the right wing's bottom edge, like an arrival's countdown;
-    /// idle, it sits in the lip the notch grows for it. A set time runs it
-    /// down in the render server, with no ticks; otherwise it stays whole.
+    /// Keep awake's line on the closed notch, along the right wing's bottom
+    /// edge like an arrival's countdown. Keep awake brings the wings out
+    /// when nothing else has. A set time runs it down in the render server,
+    /// with no ticks; otherwise it stays whole.
     fn show_awake_line(&self) {
         let line = &self.awake_line;
         line.removeAllAnimations();
@@ -1270,31 +1267,20 @@ impl Notch {
             without_actions(|| line.setOpacity(0.0));
             return;
         };
-        let bottom = CANVAS_HEIGHT - self.height;
-        let (frame, anchor) = match self.model {
-            NotchModel::Wings { .. } => (
-                rect(
-                    CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0,
-                    bottom + 1.0,
-                    WING - 16.0,
-                    1.5,
-                ),
-                // Toward the camera, as the arrival's line runs.
-                CGPoint::new(0.0, 0.5),
-            ),
-            NotchModel::Idle => {
-                let width = (self.notch_width * 0.6).round();
-                (
-                    rect(
-                        (CANVAS_WIDTH - width) / 2.0,
-                        bottom - AWAKE_LIP + 1.75,
-                        width,
-                        1.5,
-                    ),
-                    CGPoint::new(0.5, 0.5),
-                )
-            }
-        };
+        // On the right wing's bottom edge: inside the notch's outline it
+        // would be behind the camera housing, and the notch never grows.
+        if !matches!(self.model, NotchModel::Wings { .. }) {
+            without_actions(|| line.setOpacity(0.0));
+            return;
+        }
+        let frame = rect(
+            CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0,
+            CANVAS_HEIGHT - self.height + 1.0,
+            WING - 16.0,
+            1.5,
+        );
+        // Toward the camera, as the arrival's line runs.
+        let anchor = CGPoint::new(0.0, 0.5);
         without_actions(|| {
             line.setBackgroundColor(Some(&rgb(self.palette.secondary)));
             // A frame can't be set through the run-down's end transform.
@@ -1636,14 +1622,9 @@ impl Notch {
         match self.model.clone() {
             NotchModel::Idle => {
                 self.show_wings(false);
-                let lip = if self.panel_model.awake.is_some() {
-                    AWAKE_LIP
-                } else {
-                    0.0
-                };
                 self.transition(Body {
                     width: self.notch_width,
-                    height: self.height + lip,
+                    height: self.height,
                     radius: 8.0,
                 });
             }
@@ -2056,6 +2037,7 @@ impl Notch {
         };
         match right {
             Right::Claude(status) => self.show_status(status, before),
+            Right::Awake(minutes) => self.show_awake_minutes(minutes),
             Right::Meter | Right::Paused => self.hide_status(),
         }
         self.right = Some(right);
@@ -2069,15 +2051,22 @@ impl Notch {
             } => image(path),
             Left::Art(None) | Left::ArtAndMeter { art: None, .. } => None,
             Left::Claude { .. } => self.claude_glyph.clone(),
+            Left::Awake => self.steaming_cup(),
         };
         unsafe {
             self.icon
                 .setContents(contents.as_deref().map(|i| i.as_ref()))
         };
         self.icon.setBackgroundColor(Some(&rgb(ART_PLACEHOLDER)));
+        unsafe { self.icon.setContentsGravity(kCAGravityResizeAspectFill) };
         // A clay ring while it needs you; otherwise a hairline, so dark art
-        // doesn't vanish into the black.
-        if matches!(left, Left::Claude { needs_you: true }) {
+        // doesn't vanish into the black. The cup is a glyph, not a picture:
+        // no tile behind it.
+        if matches!(left, Left::Awake) {
+            self.icon.setBackgroundColor(None);
+            self.icon.setBorderWidth(0.0);
+            unsafe { self.icon.setContentsGravity(kCAGravityResizeAspect) };
+        } else if matches!(left, Left::Claude { needs_you: true }) {
             self.icon.setBorderWidth(1.5);
             self.icon.setBorderColor(Some(&rgb(self.palette.waiting)));
         } else {
@@ -2085,6 +2074,45 @@ impl Notch {
             self.icon.setBorderColor(Some(&cg(HAIRLINE)));
         }
         self.icon.setOpacity(1.0);
+    }
+
+    /// Keep awake's cup for the left wing, in the wing's own white: steaming
+    /// on macOS 14 and later, a filled cup before.
+    fn steaming_cup(&self) -> Option<Retained<NSImage>> {
+        let name = if symbol_exists("cup.and.heat.waves.fill") {
+            "cup.and.heat.waves.fill"
+        } else {
+            "cup.and.saucer.fill"
+        };
+        let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(name),
+            Some(ns_string!("Keeping awake")),
+        )?;
+        let color = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&ns_color(
+            self.palette.primary,
+        ));
+        symbol.imageWithSymbolConfiguration(&color)
+    }
+
+    /// Keep awake's minutes left, alone in the right wing, in the quiet
+    /// colour: `14m`, `1h 42m`, or `on` when it has no end.
+    fn show_awake_minutes(&self, minutes: Option<u64>) {
+        self.hide_status();
+        let text = match minutes {
+            Some(m) if m < 60 => format!("{m}m"),
+            Some(m) if m % 60 == 0 => format!("{}h", m / 60),
+            Some(m) => format!("{}h {}m", m / 60, m % 60),
+            None => "on".into(),
+        };
+        let count = &self.status.count;
+        self.place_text(
+            count,
+            &text,
+            &self.wing_font(),
+            self.palette.secondary,
+            self.right_edge - INSET,
+        );
+        count.setOpacity(1.0);
     }
 
     /// Laid out from the right wing's outer edge inward: the word, its
