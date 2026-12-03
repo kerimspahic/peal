@@ -2725,9 +2725,9 @@ impl Notch {
         }
     }
 
-    /// The name, then the model and subagent chips. The panel never widens:
-    /// the chips keep their size and the name is cut short, and if even
-    /// they don't fit, the subagents go first, then the model.
+    /// The name, then the model, subagent and background chips. The panel
+    /// never widens: the chips keep their size and the name is cut short,
+    /// and if even they don't fit, they go from the right, the model last.
     fn name_line(&self, view: &NSView, row: &RowView, frame: CGRect) {
         let p = self.palette;
         let font = self.font(11.0, Weight::Semibold);
@@ -2736,6 +2736,7 @@ impl Notch {
             .iter()
             .map(|model| (model.as_str(), false))
             .chain(row.subagents.iter().map(|n| (n.as_str(), true)))
+            .chain(row.background.iter().map(|n| (n.as_str(), true)))
             .map(|(text, ring)| {
                 let mark = if ring { DOT + 5.0 } else { 0.0 };
                 (text, ring, 7.0 + mark + text_width(text, &font) + 7.0)

@@ -752,6 +752,7 @@ fn prepare(message: Message) -> Prepared {
                 .and_then(transcript::model)
                 .or_else(|| field("model").map(String::from)),
             subagent: claude::subagent(&payload),
+            background: claude::background(&payload),
             idle_prompt: field("notification_type") == Some("idle_prompt"),
             guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {
                 let home = std::env::var("HOME").unwrap_or_default();

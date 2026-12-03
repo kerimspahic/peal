@@ -27,6 +27,9 @@ Past the phases, each release adds to what's built:
 - **0.3:** Allow always saves Claude Code's suggested rule; Peal checks for a
   new release daily and updates itself from the settings (`peal update`); no
   subagent sound for Claude Code's own housekeeping agents.
+- **0.3.1:** a session that leaves a background command, monitor or
+  workflow running stays working, with a count of them, until a later turn
+  ends with none left, instead of finishing and leaving the panel.
 - **Next:** the activity trail (last five calls) and plan progress in an
   opened row, then questions and plans from the notch after a spike.
 

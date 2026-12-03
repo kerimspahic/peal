@@ -42,6 +42,7 @@ pub struct RowView {
     pub model: Option<String>,
     /// Running subagents, when there are any.
     pub subagents: Option<String>,
+    pub background: Option<String>,
     pub status: String,
     pub tone: Tone,
     /// The command or question a waiting session needs you for.
@@ -198,6 +199,8 @@ fn row(session: &SessionRow) -> RowView {
             1 => Some("1 subagent".into()),
             n => Some(format!("{n} subagents")),
         },
+        background: (session.background > 0)
+            .then(|| format!("{} in background", session.background)),
         status,
         tone,
         detail,
@@ -336,6 +339,7 @@ mod tests {
             folder: "/p/peal".into(),
             model: Some("claude-opus-5-5".into()),
             subagents: 0,
+            background: 0,
             approval: None,
             request: None,
             waits: 1,
@@ -400,6 +404,9 @@ mod tests {
         assert_eq!(row(&s).subagents.as_deref(), Some("1 subagent"));
         s.subagents = 3;
         assert_eq!(row(&s).subagents.as_deref(), Some("3 subagents"));
+        assert_eq!(row(&s).background, None);
+        s.background = 2;
+        assert_eq!(row(&s).background.as_deref(), Some("2 in background"));
     }
 
     #[test]
