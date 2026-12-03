@@ -1,6 +1,8 @@
+mod awake;
 mod banner;
 mod claude;
 mod config;
+mod dispatch;
 mod guard;
 mod hotkey;
 mod login;
@@ -66,6 +68,8 @@ struct App {
     expiry: DispatchRetained<DispatchSource>,
     /// A newer release, once announced.
     update: Option<String>,
+    /// Held while the store's keep awake does.
+    awake: Option<awake::Assertion>,
 }
 
 thread_local! {
@@ -97,6 +101,7 @@ fn main() {
         watch: config::path().map(|path| watch::Watch::new(&path, config_changed)),
         expiry: expiry_timer(),
         update: None,
+        awake: None,
     }));
     // A window ordered in before the app finishes launching never joins other
     // apps' full-screen Spaces, so the notch is built on the first run-loop turn.
@@ -268,6 +273,16 @@ fn refresh(app: &mut App) {
     // elsewhere, timed out or ended, is released here and nowhere else.
     app.held
         .retain(|(id, request), _| app.store.holds(id, *request, now));
+    // Keeping awake for a set time is for using the Mac, so the screen stays
+    // on; until a session finishes is for leaving it, so only the Mac does.
+    let display = app
+        .store
+        .awake(now)
+        .map(|awake| matches!(awake, store::KeepAwake::Until(_)));
+    if app.awake.as_ref().map(|held| held.display) != display {
+        app.awake = None;
+        app.awake = display.and_then(awake::Assertion::take);
+    }
     let open = match &mut app.notch {
         Some(notch) => {
             notch.render(&app.store.model(now), &app.store.panel(now));
@@ -360,6 +375,30 @@ pub fn notch_event(event: notch::Event) {
                 }
             }
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
+            Some(notch::Effect::Dispatch {
+                folder,
+                prompt,
+                mode,
+            }) => {
+                let result = dispatch::start(&folder, &prompt, mode)
+                    .map_err(|err| format!("Couldn't start it: {err}"));
+                with_app(|app| {
+                    if let Some(notch) = &mut app.notch {
+                        notch.dispatched(result);
+                    }
+                });
+            }
+            Some(notch::Effect::KeepAwake(awake)) => with_app(|app| {
+                app.store.keep_awake(awake);
+                refresh(app);
+            }),
+            // A menu tracks the mouse in a loop of its own, and its choice
+            // comes back as another notch event, so it opens out here, with
+            // nothing borrowed.
+            Some(notch::Effect::Menu(menu, under)) => {
+                let below = objc2_core_foundation::CGPoint::new(0.0, -4.0);
+                menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(&under));
+            }
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
             Some(notch::Effect::Update) => update::install(),
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),

@@ -311,6 +311,26 @@ pub enum NotchModel {
 pub struct PanelModel {
     pub sessions: Vec<SessionRow>,
     pub music: Option<MusicRow>,
+    pub awake: Option<AwakeRow>,
+}
+
+/// How long the Mac is kept from sleeping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepAwake {
+    Until(Instant),
+    /// While this session works, waits or has background work.
+    Session(String),
+    /// While any session does.
+    Sessions,
+}
+
+/// Keep awake as the toolbar shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AwakeRow {
+    Left(Duration),
+    /// The session's ID, and its name.
+    Session(String, String),
+    Sessions,
 }
 
 #[derive(Default)]
@@ -323,6 +343,7 @@ pub struct Store {
     /// When the panel was last opened: sessions that finished before then
     /// have been seen, so the wing stops saying "done".
     seen: Option<Instant>,
+    awake: Option<KeepAwake>,
 }
 
 impl Store {
@@ -625,6 +646,25 @@ impl Store {
         })
     }
 
+    pub fn keep_awake(&mut self, awake: Option<KeepAwake>) {
+        self.awake = awake;
+    }
+
+    /// Keep awake, while it still holds: until its time, or until its
+    /// sessions stop working.
+    pub fn awake(&self, now: Instant) -> Option<&KeepAwake> {
+        let busy = |id: Option<&str>| {
+            self.live(now).any(|(other, s)| {
+                id.is_none_or(|id| id == other) && s.shown_state(now) != SessionState::Finished
+            })
+        };
+        self.awake.as_ref().filter(|awake| match awake {
+            KeepAwake::Until(until) => now < *until,
+            KeepAwake::Session(id) => busy(Some(id)),
+            KeepAwake::Sessions => busy(None),
+        })
+    }
+
     /// The panel was opened: whatever has finished has been seen.
     pub fn saw_panel(&mut self, now: Instant) {
         self.seen = Some(now);
@@ -686,7 +726,19 @@ impl Store {
                 art: m.art.clone(),
             }
         });
-        PanelModel { sessions, music }
+        let awake = self.awake(now).map(|awake| match awake {
+            KeepAwake::Until(until) => AwakeRow::Left(*until - now),
+            KeepAwake::Session(id) => {
+                let s = &self.sessions[id];
+                AwakeRow::Session(id.clone(), session_name(&s.folder, s.title.as_deref(), id))
+            }
+            KeepAwake::Sessions => AwakeRow::Sessions,
+        });
+        PanelModel {
+            sessions,
+            music,
+            awake,
+        }
     }
 
     /// When the model will next change with no new event, so the caller can
@@ -704,11 +756,16 @@ impl Store {
         let done = self
             .just_done(now)
             .map(|s| (s.since + DONE_SHOWN).duration_since(now));
+        let awake = match self.awake(now) {
+            Some(KeepAwake::Until(until)) => Some(*until - now),
+            _ => None,
+        };
         self.live(now)
             .map(|(_, s)| (s.last_event + s.stale_after()).duration_since(now))
             .chain(paused)
             .chain(approvals)
             .chain(done)
+            .chain(awake)
             .min()
     }
 
@@ -723,6 +780,9 @@ impl Store {
             .retain(|_, s| now.duration_since(s.last_event) < s.stale_after());
         self.ended
             .retain(|_, at| now.duration_since(*at) < ENDED_FOR);
+        if self.awake(now).is_none() {
+            self.awake = None;
+        }
     }
 }
 
@@ -1376,6 +1436,33 @@ mod tests {
         let row = &store.panel(later).sessions[0];
         assert_eq!((row.state, row.background), (SessionState::Finished, 0));
         assert!(store.panel(later + FINISHED_STALE).sessions.is_empty());
+    }
+
+    #[test]
+    fn keep_awake_lasts_its_time_or_until_its_sessions_stop_working() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let hour = Duration::from_secs(3600);
+        store.keep_awake(Some(KeepAwake::Until(t0 + hour)));
+        assert_eq!(store.panel(t0).awake, Some(AwakeRow::Left(hour)));
+        assert_eq!(store.next_expiry(t0), Some(hour));
+        store.prune(t0 + hour);
+        assert_eq!(store.awake(t0 + hour), None);
+
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(event("b", "/p/web"), Activity::Working, t0);
+        store.keep_awake(Some(KeepAwake::Session("a".into())));
+        assert_eq!(
+            store.panel(t0).awake,
+            Some(AwakeRow::Session("a".into(), "peal · a".into()))
+        );
+        store.apply(event("a", "/p/peal"), Activity::Finished, t0);
+        assert_eq!(store.awake(t0), None);
+
+        store.keep_awake(Some(KeepAwake::Sessions));
+        assert!(store.awake(t0).is_some());
+        store.apply(event("b", "/p/web"), Activity::Finished, t0);
+        assert_eq!(store.awake(t0), None);
     }
 
     #[test]

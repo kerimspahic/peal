@@ -1,4 +1,4 @@
-//! The global shortcut, ⌃⌥Space. Carbon's hot keys are the one system-wide
+//! The global shortcuts: ⌃⌥Space opens the notch, ⌃⌥N a new session. Carbon's hot keys are the one system-wide
 //! shortcut API that needs no Accessibility permission; AppKit's global event
 //! monitors do.
 
@@ -41,16 +41,32 @@ unsafe extern "C" {
         options: u32,
         out: *mut Ref,
     ) -> OsStatus;
+    fn GetEventParameter(
+        event: Ref,
+        name: u32,
+        desired_type: u32,
+        actual_type: *mut u32,
+        size: usize,
+        actual_size: *mut usize,
+        data: *mut c_void,
+    ) -> OsStatus;
 }
 
 const KEYBOARD_EVENTS: u32 = u32::from_be_bytes(*b"keyb");
 const HOT_KEY_PRESSED: u32 = 5;
+const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+const HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
+const SIGNATURE: u32 = u32::from_be_bytes(*b"peal");
 const SPACE: u32 = 49;
+const N: u32 = 45;
+const OPEN: u32 = 1;
+const NEW_SESSION: u32 = 2;
 const CONTROL: u32 = 1 << 12;
 const OPTION: u32 = 1 << 11;
 
-/// Registered for the life of the process. If another app holds the
-/// combination, the notch still opens on hover and click.
+/// Registered for the life of the process. If another app holds a
+/// combination, the notch still opens on hover and click, and the tab on a
+/// click.
 pub fn register() {
     unsafe {
         let target = GetApplicationEventTarget();
@@ -64,19 +80,42 @@ pub fn register() {
             eprintln!("peal-agent: no shortcut handler ({status})");
             return;
         }
-        let id = HotKeyId {
-            signature: u32::from_be_bytes(*b"peal"),
-            id: 1,
-        };
-        let mut hot_key = null_mut();
-        let status = RegisterEventHotKey(SPACE, CONTROL | OPTION, id, target, 0, &mut hot_key);
-        if status != 0 {
-            eprintln!("peal-agent: ⌃⌥Space is taken ({status}); no shortcut for the notch");
+        for (key, id, name) in [(SPACE, OPEN, "⌃⌥Space"), (N, NEW_SESSION, "⌃⌥N")] {
+            let id = HotKeyId {
+                signature: SIGNATURE,
+                id,
+            };
+            let mut hot_key = null_mut();
+            let status = RegisterEventHotKey(key, CONTROL | OPTION, id, target, 0, &mut hot_key);
+            if status != 0 {
+                eprintln!("peal-agent: {name} is taken ({status})");
+            }
         }
     }
 }
 
-extern "C" fn on_pressed(_call: Ref, _event: Ref, _data: *mut c_void) -> OsStatus {
-    crate::notch_event(crate::notch::Event::Shortcut);
+extern "C" fn on_pressed(_call: Ref, event: Ref, _data: *mut c_void) -> OsStatus {
+    let mut id = HotKeyId {
+        signature: 0,
+        id: 0,
+    };
+    let status = unsafe {
+        GetEventParameter(
+            event,
+            DIRECT_OBJECT,
+            HOT_KEY_ID,
+            null_mut(),
+            size_of::<HotKeyId>(),
+            null_mut(),
+            (&raw mut id).cast(),
+        )
+    };
+    if status != 0 || id.signature != SIGNATURE {
+        return 0;
+    }
+    crate::notch_event(match id.id {
+        NEW_SESSION => crate::notch::Event::NewSession,
+        _ => crate::notch::Event::Shortcut,
+    });
     0
 }
