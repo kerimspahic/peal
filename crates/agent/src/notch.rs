@@ -21,11 +21,11 @@ use objc2_app_kit::{
     NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightBold,
     NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSMenu,
-    NSMenuItem, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
-    NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMainMenuWindowLevel, NSPanel,
+    NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -237,8 +237,6 @@ pub enum Effect {
         prompt: String,
         mode: &'static str,
     },
-    /// A menu to open under this view.
-    Menu(Retained<NSMenu>, Retained<NSView>),
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -513,10 +511,9 @@ define_class!(
             crate::notch_event(Event::Action(Action::AwakeMenu));
         }
         #[unsafe(method(keepAwake:))]
-        fn keep_awake(&self, sender: &NSMenuItem) {
-            let choice: Option<Retained<NSString>> = unsafe { msg_send![sender, identifier] };
-            if let Some(choice) = choice {
-                crate::notch_event(Event::Action(Action::KeepAwake(choice.to_string())));
+        fn keep_awake(&self, sender: &NSButton) {
+            if let Some((choice, _)) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::KeepAwake(choice)));
             }
         }
         #[unsafe(method(showSettings:))]
@@ -724,8 +721,11 @@ pub struct Notch {
     selected: Option<(String, Option<u64>)>,
     /// The New session tab's form, kept while the panel redraws and closes.
     compose: Compose,
-    /// The keep-awake cup, which its menu opens under.
-    awake_button: Option<Retained<PealButton>>,
+    /// Keep awake's choices show under the tabs.
+    awake_strip: bool,
+    /// Keep awake, seen with the panel closed: a hairline inside the
+    /// notch's bottom edge.
+    awake_line: Retained<CALayer>,
     /// Rows whose request is too long to show whole: Allow isn't offered,
     /// since it would approve what you can't read.
     too_long: Vec<String>,
@@ -854,6 +854,13 @@ impl Notch {
 
         let status = status_layers(&root, scale);
 
+        // Keep awake, on the closed notch: under the camera, the one place
+        // that's black whether the wings are out or not.
+        let awake_line = CALayer::new();
+        awake_line.setCornerRadius(1.0);
+        awake_line.setOpacity(0.0);
+        root.addSublayer(&awake_line);
+
         let bars = (0..4)
             .map(|_| {
                 let bar = CALayer::new();
@@ -914,7 +921,8 @@ impl Notch {
             selected: None,
             too_long: Vec::new(),
             scrolled: Vec::new(),
-            awake_button: None,
+            awake_strip: false,
+            awake_line,
             compose: Compose::default(),
             keyboard: false,
             config: Config::default(),
@@ -969,6 +977,7 @@ impl Notch {
 
     /// The store changed: keep the latest, and redraw whatever is showing.
     pub fn render(&mut self, model: &NotchModel, panel: &PanelModel) {
+        let awake_before = self.panel_model.awake.clone();
         self.panel_model = panel.clone();
         let model_changed = *model != self.model;
         self.model = model.clone();
@@ -978,6 +987,9 @@ impl Notch {
             Mode::Open(Tab::New) => {}
             Mode::Open(tab) => self.show_open(tab, false),
             _ => {}
+        }
+        if self.panel_model.awake != awake_before {
+            self.show_awake_line();
         }
     }
 
@@ -1235,6 +1247,59 @@ impl Notch {
         }
     }
 
+    /// Keep awake's hairline, a third of the notch wide, on the closed
+    /// notch only. A set time runs it down toward the middle in the render
+    /// server, with no ticks; until a session finishes, it stays whole.
+    fn show_awake_line(&self) {
+        let line = &self.awake_line;
+        let awake = self
+            .panel_model
+            .awake
+            .as_ref()
+            .filter(|_| self.mode == Mode::Closed);
+        line.removeAllAnimations();
+        let Some(awake) = awake else {
+            without_actions(|| line.setOpacity(0.0));
+            return;
+        };
+        let whole = (self.notch_width / 3.0).round();
+        without_actions(|| {
+            line.setBackgroundColor(Some(&rgb(self.palette.secondary)));
+            line.setFrame(rect(
+                (CANVAS_WIDTH - whole) / 2.0,
+                CANVAS_HEIGHT - self.height + 2.0,
+                whole,
+                2.0,
+            ));
+            line.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
+            line.setOpacity(1.0);
+        });
+        if let AwakeRow::Left { left, of } = awake {
+            let share = left.as_secs_f64() / of.as_secs_f64().max(1.0);
+            let run_down =
+                CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale.x")));
+            unsafe {
+                run_down.setFromValue(Some(NSNumber::new_f64(share).as_ref()));
+                run_down.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
+                run_down.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
+                    kCAMediaTimingFunctionLinear,
+                )));
+            }
+            run_down.setDuration(left.as_secs_f64());
+            without_actions(|| line.setTransform(CATransform3D::new_scale(0.0, 1.0, 1.0)));
+            line.addAnimation_forKey(&run_down, Some(ns_string!("awake")));
+        }
+    }
+
+    /// The open tab again, now: for what only the notch knows changed.
+    fn redraw_open(&mut self) {
+        match self.mode {
+            Mode::Open(Tab::New) => self.redraw_new(),
+            Mode::Open(tab) => self.show_open(tab, true),
+            _ => {}
+        }
+    }
+
     fn redraw_new(&mut self) {
         self.show_open(Tab::New, true);
         self.focus_prompt();
@@ -1433,17 +1498,20 @@ impl Notch {
                 });
             }
             Action::AwakeMenu => {
-                let under = self.awake_button.clone()?;
-                return Some(Effect::Menu(
-                    self.awake_menu(),
-                    Retained::into_super(Retained::into_super(Retained::into_super(under))),
-                ));
+                self.awake_strip = !self.awake_strip;
+                self.redraw_open();
             }
             Action::KeepAwake(choice) => {
+                self.awake_strip = false;
+                self.redraw_open();
                 let awake = match choice.split_once(':') {
-                    Some(("for", secs)) => Some(KeepAwake::Until(
-                        Instant::now() + Duration::from_secs(secs.parse().ok()?),
-                    )),
+                    Some(("for", secs)) => {
+                        let length = Duration::from_secs(secs.parse().ok()?);
+                        Some(KeepAwake::For {
+                            until: Instant::now() + length,
+                            length,
+                        })
+                    }
                     Some(("session", id)) => Some(KeepAwake::Session(id.to_string())),
                     _ if choice == "all" => Some(KeepAwake::Sessions),
                     _ => None,
@@ -1750,6 +1818,7 @@ impl Notch {
     /// Grows the window to fit both shapes first, springs the path, then
     /// shrinks the window to the new shape once it has settled.
     fn transition(&mut self, to: Body) {
+        self.show_awake_line();
         let from = self.body;
         self.body = to;
         self.generation.set(token());
@@ -2322,8 +2391,11 @@ impl Notch {
             false,
             CGPoint::new(next, y),
         ));
-        self.awake_button = Some(self.toolbar(&content, left, width));
+        self.toolbar(&content, left, width);
         y -= 10.0;
+        if self.awake_strip {
+            y = self.awake_strip(&content, left, width, y);
+        }
 
         self.elapsed = None;
         self.too_long.clear();
@@ -2507,81 +2579,98 @@ impl Notch {
         y
     }
 
-    /// Off, a few set times, or until a session that's working now
-    /// finishes; the current choice is ticked.
-    fn awake_menu(&self) -> Retained<NSMenu> {
+    /// Keep awake's choices, in a strip under the tabs: the cup opens it
+    /// and a pick closes it. A menu would be a window of its own, and the
+    /// panel closes behind it on hover.
+    fn awake_strip(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
+        let p = self.palette;
         let current = self.panel_model.awake.as_ref();
-        let menu = NSMenu::initWithTitle(NSMenu::alloc(self.mtm), ns_string!("Keep awake"));
-        menu.setAutoenablesItems(false);
-        let target: &AnyObject = &self.actions;
-        let add = |title: &str, choice: &str, on: bool| {
-            let item = unsafe {
-                NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(self.mtm),
-                    &NSString::from_str(title),
-                    Some(sel!(keepAwake:)),
-                    ns_string!(""),
-                )
-            };
-            unsafe { item.setTarget(Some(target)) };
-            let _: () = unsafe { msg_send![&*item, setIdentifier: &*NSString::from_str(choice)] };
-            if on {
-                item.setState(NSControlStateValueOn);
-            }
-            menu.addItem(&item);
-        };
-        let heading = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(self.mtm),
-                ns_string!("Keep awake"),
-                None,
-                ns_string!(""),
-            )
-        };
-        heading.setEnabled(false);
-        menu.addItem(&heading);
-        add("Off", "off", current.is_none());
-        for hours in [1, 2, 4, 8] {
-            let title = match hours {
-                1 => "For 1 hour".to_string(),
-                h => format!("For {h} hours"),
-            };
-            add(&title, &format!("for:{}", hours * 3600), false);
-        }
         let busy: Vec<&SessionRow> = self
             .panel_model
             .sessions
             .iter()
             .filter(|s| s.state != SessionState::Finished)
             .collect();
+        let height = if busy.is_empty() { 70.0 } else { 128.0 };
+        let top = y - 4.0;
+        content.addSubview(&self.box_view(
+            rect(left, top - height, width, height),
+            p.inset,
+            12.0_f64.min(p.row_radius),
+        ));
+        let font = self.font(12.0, Weight::Semibold);
+        let chips = |y: CGFloat, choices: Vec<(String, String, bool)>| {
+            let mut x = left + 10.0;
+            for (title, choice, on) in choices {
+                let chip_w = (text_width(&title, &font) + 24.0).min(left + width - 10.0 - x);
+                if chip_w < 60.0 {
+                    break;
+                }
+                let chip = self.pill_button(
+                    &title,
+                    sel!(keepAwake:),
+                    Some(p.raised.into()),
+                    if on { p.primary } else { p.secondary },
+                    rect(x, y, chip_w, 28.0),
+                );
+                chip.setFont(Some(&font));
+                if let Some(cell) = chip.cell() {
+                    cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                }
+                if on && let Some(layer) = chip.layer() {
+                    layer.setBorderWidth(1.5);
+                    layer.setBorderColor(Some(&rgb(p.primary)));
+                }
+                mark(&chip, &choice, None);
+                content.addSubview(&chip);
+                x += chip_w + 6.0;
+            }
+        };
+        let caption = |text: &str, y: CGFloat| {
+            self.label(
+                text,
+                11.0,
+                Weight::Semibold,
+                p.secondary,
+                rect(left + 12.0, y, width - 24.0, 14.0),
+            )
+        };
+        content.addSubview(&caption(
+            "Keep the Mac and its screen awake for",
+            top - 22.0,
+        ));
+        let mut times = vec![("Off".to_string(), "off".to_string(), current.is_none())];
+        for hours in [1, 2, 4, 8] {
+            times.push((format!("{hours} h"), format!("for:{}", hours * 3600), false));
+        }
+        chips(top - 58.0, times);
         if !busy.is_empty() {
-            menu.addItem(&NSMenuItem::separatorItem(self.mtm));
+            content.addSubview(&caption(
+                "Or keep the Mac awake until it finishes",
+                top - 80.0,
+            ));
+            let mut sessions: Vec<(String, String, bool)> = busy
+                .iter()
+                .map(|s| {
+                    let on = matches!(current, Some(AwakeRow::Session(id, _)) if *id == s.id);
+                    let name = crate::store::session_name(&s.folder, s.title.as_deref(), &s.id);
+                    (name, format!("session:{}", s.id), on)
+                })
+                .collect();
+            if busy.len() > 1 {
+                let on = matches!(current, Some(AwakeRow::Sessions));
+                sessions.insert(0, ("Every session".into(), "all".into(), on));
+            }
+            chips(top - 116.0, sessions);
         }
-        for session in &busy {
-            let name =
-                crate::store::session_name(&session.folder, session.title.as_deref(), &session.id);
-            let on = matches!(current, Some(AwakeRow::Session(id, _)) if *id == session.id);
-            add(
-                &format!("Until {name} finishes"),
-                &format!("session:{}", session.id),
-                on,
-            );
-        }
-        if busy.len() > 1 {
-            add(
-                "Until every session finishes",
-                "all",
-                matches!(current, Some(AwakeRow::Sessions)),
-            );
-        }
-        menu
+        top - height - 10.0
     }
 
     /// The open panel's top row, either side of the camera, which holds
     /// nothing else once the wings have made way: the counts the right wing
     /// showed on the left, keep awake, settings and close on the right. The
     /// tabs get the row below to themselves.
-    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) -> Retained<PealButton> {
+    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) {
         let p = self.palette;
         let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
         let awake = self.panel_model.awake.as_ref();
@@ -2601,14 +2690,15 @@ impl Notch {
             rect(left + width - 98.0, y, 30.0, 28.0),
         );
         cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
-        content.addSubview(&cup);
         if let Some(awake) = awake {
+            // The time left, and a bar that empties with it, in the room
+            // between the camera and the cup.
             let text = panel_view::awake_label(awake);
             let font = self.font(LABEL_SIZE, Weight::Semibold);
             let camera_end = CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0;
             let end = left + width - 98.0;
-            let text_w = (text_width(&text, &font) + 6.0).min(end - camera_end);
             let mid = CANVAS_HEIGHT - self.height / 2.0;
+            let text_w = (text_width(&text, &font) + 6.0).min(end - camera_end);
             let label = self.label(
                 &text,
                 LABEL_SIZE,
@@ -2618,7 +2708,29 @@ impl Notch {
             );
             label.setAlignment(NSTextAlignment::Right);
             content.addSubview(&label);
+            if let AwakeRow::Left {
+                left: remaining,
+                of,
+            } = awake
+            {
+                const BAR: CGFloat = 22.0;
+                let bar_x = end - text_w - 4.0 - BAR;
+                if bar_x > camera_end {
+                    let track = self.box_view(rect(bar_x, mid - 1.5, BAR, 3.0), p.raised, 1.5);
+                    let share = remaining.as_secs_f64() / of.as_secs_f64().max(1.0);
+                    track.addSubview(&self.box_view(
+                        rect(0.0, 0.0, (BAR * share).clamp(1.0, BAR), 3.0),
+                        Fill {
+                            rgb: p.working_text,
+                            alpha: 1.0,
+                        },
+                        1.5,
+                    ));
+                    content.addSubview(&track);
+                }
+            }
         }
+        content.addSubview(&cup);
         content.addSubview(&self.symbol_button(
             "gearshape",
             "Settings",
@@ -2660,7 +2772,13 @@ impl Notch {
         let mut x = left + 4.0;
         let mid = CANVAS_HEIGHT - self.height / 2.0;
         for (n, word, tone, color) in counts.into_iter().filter(|(n, ..)| *n > 0) {
-            let text = format!("{n} {word}");
+            // Keep awake's pill takes the room across the camera, so the
+            // counts go to their numbers, as the wings show them.
+            let text = if awake.is_some() {
+                n.to_string()
+            } else {
+                format!("{n} {word}")
+            };
             let text_w = text_width(&text, &font);
             if x + DOT + MARK_GAP + text_w > camera {
                 break;
@@ -2676,7 +2794,6 @@ impl Notch {
             ));
             x += text_w + 2.0 * PAIR_GAP;
         }
-        cup
     }
 
     /// A tab that reports: the Claude tab carries a badge while something
