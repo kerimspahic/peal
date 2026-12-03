@@ -178,17 +178,19 @@ pub fn subagent(payload: &Value) -> Option<Subagent> {
 /// What a turn left running in the background, as `Stop` and `SubagentStop`
 /// list it; `None` from every other event. Subagents are counted from their
 /// own hooks, and Claude Code's housekeeping (memory saves, auto-mode scans)
-/// isn't the session's work.
+/// isn't the session's work. Nor are the watches it arms by itself, such as
+/// an artifact's live subscription: they last the whole session, and the
+/// list drops their `ambient` flag, but they're the only monitors without
+/// the `command` or `server` that one the session started carries.
 pub fn background(payload: &Value) -> Option<usize> {
     let tasks = payload["background_tasks"].as_array()?;
     Some(
         tasks
             .iter()
-            .filter(|task| {
-                matches!(
-                    task["type"].as_str(),
-                    Some("shell" | "monitor" | "workflow" | "MCP task" | "cloud session")
-                )
+            .filter(|task| match task["type"].as_str() {
+                Some("monitor") => task.get("command").is_some() || task.get("server").is_some(),
+                Some("shell" | "workflow" | "MCP task" | "cloud session") => true,
+                _ => false,
             })
             .count(),
     )
@@ -474,9 +476,11 @@ mod tests {
             "Stop",
             json!({"background_tasks": [
                 {"id": "b1", "type": "shell", "status": "running", "command": "node measure.js"},
-                {"id": "m1", "type": "monitor", "status": "running"},
+                {"id": "m1", "type": "monitor", "status": "running", "command": "gh run watch"},
                 {"id": "a1", "type": "subagent", "status": "running"},
                 {"id": "d1", "type": "dream", "status": "running"},
+                {"id": "w1", "type": "monitor", "status": "running",
+                    "description": "Watching the Peal canvas"},
             ]}),
         );
         assert_eq!(background(&stop), Some(2));
