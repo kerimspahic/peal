@@ -326,8 +326,8 @@ fn clock(time: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// What the toolbar says beside the keep-awake cup: short, since it shares
-/// the camera's side with the settings.
+/// Keep awake's state, short: what the panel's structure compares, and the
+/// strip's status line builds on.
 pub fn awake_label(awake: &AwakeRow) -> String {
     match awake {
         AwakeRow::Left { left, .. } => {
@@ -340,6 +340,20 @@ pub fn awake_label(awake: &AwakeRow) -> String {
         }
         AwakeRow::Session(_, name) => format!("until {}", name.split(" · ").next().unwrap_or(name)),
         AwakeRow::Sessions => "while working".into(),
+    }
+}
+
+/// The strip's quiet status line, beside its first heading.
+pub fn awake_status(awake: &AwakeRow) -> String {
+    match awake {
+        AwakeRow::Left { .. } => format!("{} left", awake_label(awake)),
+        AwakeRow::Session(_, name) => {
+            format!(
+                "Until {} finishes",
+                name.split(" · ").next().unwrap_or(name)
+            )
+        }
+        AwakeRow::Sessions => "Until every session finishes".into(),
     }
 }
 
@@ -371,6 +385,17 @@ mod tests {
         assert_eq!(left(7200), "2 h");
         assert_eq!(left(6000), "1 h 40 min");
         assert_eq!(left(59), "1 min");
+        assert_eq!(
+            awake_status(&AwakeRow::Left {
+                left: Duration::from_secs(6000),
+                of: Duration::from_secs(7200),
+            }),
+            "1 h 40 min left"
+        );
+        assert_eq!(
+            awake_status(&AwakeRow::Session("a".into(), "peal · Notch".into())),
+            "Until peal finishes"
+        );
         assert_eq!(
             awake_label(&AwakeRow::Session("a".into(), "peal · Notch design".into())),
             "until peal"
