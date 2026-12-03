@@ -35,6 +35,9 @@ Past the phases, each release adds to what's built:
   set time, indefinitely, until a session finishes, and with the lid closed;
   long requests scroll instead of being cut, so they can be allowed; Claude
   Code's own watches no longer count as background work.
+- **0.4.1:** keep awake never grows the notch: with nothing else showing it
+  takes the wings, the steaming cup on the left and the minutes left on the
+  right, with the countdown along the right wing's edge.
 - **Next:** the activity trail (last five calls) and plan progress in an
   opened row, then questions and plans from the notch after a spike.
 
