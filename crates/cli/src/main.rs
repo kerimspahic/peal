@@ -8,9 +8,9 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
 
+use peal_core::hook::{decision_output, hook_message, parse_notify, parse_reply, waits_for_reply};
 use peal_proto::{
-    APPROVAL_WAIT, BUNDLE_ID, Decision, Envelope, Message, Notify, PROTOCOL_VERSION, Reply,
-    always_suggestion, socket_path,
+    APPROVAL_WAIT, BUNDLE_ID, Decision, Envelope, Message, Notify, always_suggestion, socket_path,
 };
 
 const USAGE: &str = "usage:
@@ -39,7 +39,10 @@ fn main() -> ExitCode {
         // weren't installed. Only an answer from the notch prints anything.
         Some("hook") => {
             if let Ok(Some((decision, payload))) = hook() {
-                println!("{}", decision_output(decision, always_suggestion(&payload)));
+                println!(
+                    "{}",
+                    decision_output(decision, always_suggestion(&payload), "the notch in Peal")
+                );
             }
             ExitCode::SUCCESS
         }
@@ -68,45 +71,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_notify(args: &[String]) -> Result<Notify, String> {
-    let (mut source, mut title, mut subtitle, mut body) = (None, None, None, None);
-    let mut args = args.iter();
-    while let Some(flag) = args.next() {
-        let slot = match flag.as_str() {
-            "--source" => &mut source,
-            "--title" => &mut title,
-            "--subtitle" => &mut subtitle,
-            "--body" => &mut body,
-            other => return Err(format!("unknown argument `{other}`")),
-        };
-        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
-        *slot = Some(value.clone());
-    }
-    Ok(Notify {
-        source: source.unwrap_or_else(|| "default".into()),
-        title: title.ok_or("--title is required")?,
-        subtitle,
-        body,
-    })
-}
-
 fn read_hook() -> io::Result<Message> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
-    let mut payload: serde_json::Value = serde_json::from_str(&input)?;
-    // A tool's whole output, which can run to megabytes. Nothing in Peal
-    // reads it.
-    if let Some(fields) = payload.as_object_mut() {
-        fields.remove("tool_response");
-    }
-    Ok(Message::Hook {
-        payload,
-        host: std::env::var("__CFBundleIdentifier").ok(),
-        project_dir: std::env::var("CLAUDE_PROJECT_DIR")
-            .ok()
-            .filter(|dir| !dir.is_empty()),
-        entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
-    })
+    Ok(hook_message(
+        &input,
+        std::env::var("__CFBundleIdentifier").ok(),
+        std::env::var("CLAUDE_PROJECT_DIR").ok(),
+        std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+    )?)
 }
 
 /// A `PermissionRequest` waits on the same connection for Allow or Deny from
@@ -115,12 +88,7 @@ fn read_hook() -> io::Result<Message> {
 /// own prompt stays in charge.
 fn hook() -> io::Result<Option<(Decision, serde_json::Value)>> {
     let message = read_hook()?;
-    let waits = match &message {
-        Message::Hook { payload, .. } if payload["hook_event_name"] == "PermissionRequest" => {
-            Some(payload.clone())
-        }
-        _ => None,
-    };
+    let waits = waits_for_reply(&message);
     let stream = send(message)?;
     let Some(payload) = waits else {
         return Ok(None);
@@ -129,34 +97,6 @@ fn hook() -> io::Result<Option<(Decision, serde_json::Value)>> {
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line)?;
     Ok(parse_reply(&line).map(|decision| (decision, payload)))
-}
-
-fn parse_reply(line: &str) -> Option<Decision> {
-    let reply: Reply = serde_json::from_str(line).ok()?;
-    (reply.v == PROTOCOL_VERSION).then_some(reply.decision)
-}
-
-/// What Claude Code reads from a `PermissionRequest` hook's stdout. Allow
-/// always hands back the suggestion it was offered, which Claude Code saves.
-fn decision_output(decision: Decision, always: Option<&serde_json::Value>) -> String {
-    let decision = match (decision, always) {
-        (Decision::AllowAlways, Some(rule)) => serde_json::json!({
-            "behavior": "allow",
-            "updatedPermissions": [rule],
-        }),
-        (Decision::Allow | Decision::AllowAlways, _) => serde_json::json!({ "behavior": "allow" }),
-        (Decision::Deny, _) => serde_json::json!({
-            "behavior": "deny",
-            "message": "Denied from the notch in Peal",
-        }),
-    };
-    serde_json::json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PermissionRequest",
-            "decision": decision,
-        }
-    })
-    .to_string()
 }
 
 fn send(message: Message) -> io::Result<UnixStream> {
@@ -197,88 +137,5 @@ fn report(result: io::Result<()>) -> ExitCode {
             eprintln!("peal: {err}");
             ExitCode::FAILURE
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn notify_defaults_the_source() {
-        let notify = parse_notify(&args(&["--title", "Hi", "--body", "there"])).unwrap();
-        assert_eq!(notify.source, "default");
-        assert_eq!(notify.title, "Hi");
-        assert_eq!(notify.body.as_deref(), Some("there"));
-        assert_eq!(notify.subtitle, None);
-    }
-
-    #[test]
-    fn notify_requires_a_title() {
-        assert!(parse_notify(&args(&["--source", "x"])).is_err());
-    }
-
-    #[test]
-    fn notify_rejects_a_flag_without_a_value() {
-        assert!(parse_notify(&args(&["--title"])).is_err());
-    }
-
-    #[test]
-    fn only_a_current_well_formed_reply_is_a_decision() {
-        assert_eq!(
-            parse_reply("{\"v\":1,\"decision\":\"allow\"}\n"),
-            Some(Decision::Allow)
-        );
-        assert_eq!(parse_reply(""), None);
-        assert_eq!(parse_reply("{\"v\":2,\"decision\":\"allow\"}"), None);
-        assert_eq!(parse_reply("{\"v\":1,\"decision\":\"maybe\"}"), None);
-    }
-
-    #[test]
-    fn decisions_print_as_permission_request_output() {
-        let allow: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Allow, None)).unwrap();
-        assert_eq!(
-            allow,
-            serde_json::json!({ "hookSpecificOutput": {
-                "hookEventName": "PermissionRequest",
-                "decision": { "behavior": "allow" }
-            } })
-        );
-        let deny: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Deny, None)).unwrap();
-        assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
-        assert!(deny["hookSpecificOutput"]["decision"]["message"].is_string());
-    }
-
-    #[test]
-    fn allow_always_hands_back_the_suggestion_unchanged() {
-        let rule = serde_json::json!({
-            "type": "addRules",
-            "behavior": "allow",
-            "destination": "localSettings",
-            "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }],
-        });
-        let always: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::AllowAlways, Some(&rule))).unwrap();
-        assert_eq!(
-            always["hookSpecificOutput"]["decision"],
-            serde_json::json!({ "behavior": "allow", "updatedPermissions": [rule] })
-        );
-        let no_rule: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::AllowAlways, None)).unwrap();
-        assert_eq!(
-            no_rule["hookSpecificOutput"]["decision"],
-            serde_json::json!({ "behavior": "allow" })
-        );
-    }
-
-    #[test]
-    fn notify_rejects_unknown_flags() {
-        assert!(parse_notify(&args(&["--title", "a", "--colour", "red"])).is_err());
     }
 }

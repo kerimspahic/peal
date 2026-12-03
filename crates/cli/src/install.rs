@@ -1,31 +1,8 @@
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
 
-use peal_proto::APPROVAL_HOOK_TIMEOUT_SECS;
-use serde_json::{Map, Value, json};
-
-/// Every event the agent reads: the banner events, plus the ones that track a
-/// session's state for the notch. None needs a matcher.
-const HOOKS: &[(&str, Option<&str>)] = &[
-    ("SessionStart", None),
-    ("UserPromptSubmit", None),
-    ("PreToolUse", None),
-    ("PermissionRequest", None),
-    ("PostToolUse", None),
-    ("Notification", None),
-    ("Stop", None),
-    ("SubagentStart", None),
-    ("SubagentStop", None),
-    ("SessionEnd", None),
-];
-
-#[derive(Debug, PartialEq)]
-pub enum Change {
-    Added,
-    Updated,
-    Unchanged,
-}
+use peal_core::install::{Change, merge, remove, save, settings_path};
+use serde_json::{Value, json};
 
 pub fn run() -> io::Result<()> {
     let exe = fs::canonicalize(std::env::current_exe()?)?;
@@ -43,13 +20,13 @@ pub fn run() -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err),
     };
-    let changes = merge(&mut settings, &command)?;
+    let changes = merge(&mut settings, &command, is_peal)?;
 
     if changes
         .iter()
         .any(|(_, change)| *change != Change::Unchanged)
     {
-        save(&path, &settings)?;
+        save(&path, &settings, "peal")?;
     }
     for (event, change) in &changes {
         println!("{event:<18} {change:?}");
@@ -65,189 +42,22 @@ pub fn uninstall() -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err),
     };
-    let removed = remove(&mut settings);
+    let removed = remove(&mut settings, is_peal);
     if removed.is_empty() {
         println!("No Peal hooks in {}", path.display());
         return Ok(());
     }
-    save(&path, &settings)?;
+    save(&path, &settings, "peal")?;
     for event in &removed {
         println!("{event:<18} Removed");
     }
     Ok(())
 }
 
-/// Writes the settings back, first copying the file it replaces: one copy per
-/// run, so a later run never overwrites the copy from before Peal touched it.
-fn save(path: &Path, settings: &Value) -> io::Result<()> {
-    if path.exists() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs());
-        let backup = (0..)
-            .map(|n| match n {
-                0 => path.with_extension(format!("json.peal-backup-{stamp}")),
-                n => path.with_extension(format!("json.peal-backup-{stamp}-{n}")),
-            })
-            .find(|backup| !backup.exists())
-            .expect("some backup name is free");
-        fs::copy(path, &backup)?;
-        println!("Backed up {} to {}", path.display(), backup.display());
-    }
-    fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
-    fs::write(path, serde_json::to_string_pretty(settings)? + "\n")
-}
-
 /// The command Claude Code runs through `sh -c`, quoted so any path works,
 /// including one with a `'` in it.
 fn hook_command(exe: &str) -> String {
     format!("'{}' hook", exe.replace('\'', r"'\''"))
-}
-
-fn settings_path() -> io::Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
-    Ok(Path::new(&home).join(".claude/settings.json"))
-}
-
-/// Adds Peal's handler to each event, or repoints an existing one at `command`.
-/// Every other hook in the file is left exactly as it was.
-pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static str, Change)>> {
-    let not_an_object =
-        || io::Error::other("~/.claude/settings.json: expected objects for `hooks`");
-    let hooks = settings
-        .as_object_mut()
-        .ok_or_else(not_an_object)?
-        .entry("hooks")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(not_an_object)?;
-
-    let mut changes = Vec::new();
-    for &(event, matcher) in HOOKS {
-        let groups = hooks
-            .entry(event)
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .ok_or_else(not_an_object)?;
-        let has_peal = |group: &Value| {
-            group["hooks"]
-                .as_array()
-                .is_some_and(|handlers| handlers.iter().any(is_peal_handler))
-        };
-        // Two Peal handlers for one event would run it twice: the first
-        // group's is kept and repointed, any later one is removed, and so is
-        // a group left with no handlers.
-        let mut duplicates = false;
-        if let Some(first) = groups.iter().position(has_peal) {
-            for group in groups.iter_mut().skip(first + 1).filter(|g| has_peal(g)) {
-                if let Some(handlers) = group["hooks"].as_array_mut() {
-                    handlers.retain(|h| !is_peal_handler(h));
-                    duplicates = true;
-                }
-            }
-            groups.retain(|group| {
-                group["hooks"]
-                    .as_array()
-                    .is_none_or(|handlers| !handlers.is_empty())
-            });
-        }
-        let existing = groups.iter_mut().find(|group| has_peal(group));
-        let change = match existing {
-            Some(group) => {
-                let mut changed = false;
-                let current_matcher = group.get("matcher").and_then(Value::as_str);
-                if current_matcher != matcher {
-                    let group = group.as_object_mut().ok_or_else(not_an_object)?;
-                    match matcher {
-                        Some(matcher) => group.insert("matcher".into(), matcher.into()),
-                        None => group.remove("matcher"),
-                    };
-                    changed = true;
-                }
-                let current = group["hooks"]
-                    .as_array_mut()
-                    .and_then(|handlers| handlers.iter_mut().find(|h| is_peal_handler(h)))
-                    .expect("the group was found by this handler");
-                let wanted = handler(event, command);
-                if *current != wanted {
-                    *current = wanted;
-                    changed = true;
-                }
-                if changed || duplicates {
-                    Change::Updated
-                } else {
-                    Change::Unchanged
-                }
-            }
-            None => {
-                let mut group = Map::new();
-                if let Some(matcher) = matcher {
-                    group.insert("matcher".into(), matcher.into());
-                }
-                group.insert("hooks".into(), json!([handler(event, command)]));
-                groups.push(Value::Object(group));
-                Change::Added
-            }
-        };
-        changes.push((event, change));
-    }
-    Ok(changes)
-}
-
-/// Takes Peal's handler out of every event, and with it any group or event it
-/// leaves empty. Returns the events it was taken from.
-pub fn remove(settings: &mut Value) -> Vec<String> {
-    let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) else {
-        return Vec::new();
-    };
-    let mut removed = Vec::new();
-    hooks.retain(|event, groups| {
-        let Some(groups) = groups.as_array_mut() else {
-            return true;
-        };
-        let mut found = false;
-        for handlers in groups
-            .iter_mut()
-            .filter_map(|group| group.get_mut("hooks").and_then(Value::as_array_mut))
-        {
-            let before = handlers.len();
-            handlers.retain(|h| !is_peal_handler(h));
-            found |= handlers.len() != before;
-        }
-        if !found {
-            return true;
-        }
-        removed.push(event.clone());
-        groups.retain(|group| {
-            group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_none_or(|handlers| !handlers.is_empty())
-        });
-        !groups.is_empty()
-    });
-    if !removed.is_empty() && hooks.is_empty() {
-        settings
-            .as_object_mut()
-            .map(|fields| fields.remove("hooks"));
-    }
-    removed
-}
-
-/// Every event runs async, so the notch never holds up a session, except
-/// `PermissionRequest`: it waits for Allow or Deny from the notch, so it runs
-/// synchronously, bounded by a timeout. Its prompt is on screen in the editor
-/// the whole time, so waiting never blocks anyone.
-fn handler(event: &str, command: &str) -> Value {
-    if event == "PermissionRequest" {
-        json!({ "type": "command", "command": command, "timeout": APPROVAL_HOOK_TIMEOUT_SECS })
-    } else {
-        json!({ "type": "command", "command": command, "async": true })
-    }
-}
-
-fn is_peal_handler(handler: &Value) -> bool {
-    handler["command"].as_str().is_some_and(is_peal)
 }
 
 fn is_peal(command: &str) -> bool {
@@ -257,91 +67,6 @@ fn is_peal(command: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const CMD: &str = "'/Applications/Peal.app/Contents/MacOS/peal' hook";
-
-    #[test]
-    fn adds_every_hook_to_empty_settings() {
-        let mut settings = json!({});
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.iter().all(|(_, c)| *c == Change::Added));
-        assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], CMD);
-        assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["async"], true);
-        assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
-        assert_eq!(
-            settings["hooks"]["SessionEnd"][0]["hooks"][0]["command"],
-            CMD
-        );
-    }
-
-    #[test]
-    fn permission_request_runs_synchronously_with_a_timeout() {
-        let mut settings = json!({});
-        merge(&mut settings, CMD).unwrap();
-        let handler = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
-        assert_eq!(handler["command"], CMD);
-        assert!(handler.get("async").is_none());
-        assert_eq!(handler["timeout"], APPROVAL_HOOK_TIMEOUT_SECS);
-        assert!(APPROVAL_HOOK_TIMEOUT_SECS > peal_proto::APPROVAL_WAIT.as_secs() + 10);
-    }
-
-    #[test]
-    fn upgrades_an_async_permission_request_from_an_older_install() {
-        let mut settings = json!({ "hooks": { "PermissionRequest": [{
-            "hooks": [{ "type": "command", "command": CMD, "async": true }]
-        }] } });
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.contains(&("PermissionRequest", Change::Updated)));
-        assert!(changes.contains(&("Stop", Change::Added)));
-        let groups = settings["hooks"]["PermissionRequest"].as_array().unwrap();
-        assert_eq!(groups.len(), 1);
-        assert!(groups[0]["hooks"][0].get("async").is_none());
-        assert_eq!(groups[0]["hooks"][0]["timeout"], APPROVAL_HOOK_TIMEOUT_SECS);
-    }
-
-    #[test]
-    fn is_idempotent() {
-        let mut settings = json!({});
-        merge(&mut settings, CMD).unwrap();
-        let before = settings.clone();
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.iter().all(|(_, c)| *c == Change::Unchanged));
-        assert_eq!(settings, before);
-    }
-
-    #[test]
-    fn repoints_a_moved_install() {
-        let mut settings = json!({});
-        merge(&mut settings, "'/old/Peal.app/Contents/MacOS/peal' hook").unwrap();
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.iter().all(|(_, c)| *c == Change::Updated));
-        assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn drops_a_matcher_an_older_install_set() {
-        let mut settings = json!({ "hooks": { "PreToolUse": [{
-            "matcher": "AskUserQuestion|ExitPlanMode",
-            "hooks": [{ "type": "command", "command": CMD, "async": true }]
-        }] } });
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.contains(&("PreToolUse", Change::Updated)));
-        assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
-        assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn leaves_other_hooks_and_settings_alone() {
-        let mut settings = json!({
-            "model": "opus",
-            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "other.sh" }] }] }
-        });
-        merge(&mut settings, CMD).unwrap();
-        assert_eq!(settings["model"], "opus");
-        let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 2);
-        assert_eq!(stop[0]["hooks"][0]["command"], "other.sh");
-    }
 
     #[test]
     fn a_quote_in_the_path_is_escaped_for_the_shell() {
@@ -361,74 +86,6 @@ mod tests {
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
             "/Users/me/Kerim's Apps/Peal.app/Contents/MacOS/peal"
-        );
-    }
-
-    #[test]
-    fn a_second_peal_handler_for_an_event_is_removed() {
-        let mut settings = json!({ "hooks": { "Stop": [
-            { "hooks": [{ "type": "command", "command": "'/old/Peal.app/Contents/MacOS/peal' hook" }] },
-            { "hooks": [
-                { "type": "command", "command": "other.sh" },
-                { "type": "command", "command": "'/older/Peal.app/Contents/MacOS/peal' hook" }
-            ] },
-            { "hooks": [{ "type": "command", "command": "peal hook" }] }
-        ] } });
-        let changes = merge(&mut settings, CMD).unwrap();
-        assert!(changes.contains(&("Stop", Change::Updated)));
-        let stop = settings["hooks"]["Stop"].as_array().unwrap();
-        assert_eq!(stop.len(), 2);
-        assert_eq!(stop[0]["hooks"][0]["command"], CMD);
-        assert_eq!(stop[1]["hooks"].as_array().unwrap().len(), 1);
-        assert_eq!(stop[1]["hooks"][0]["command"], "other.sh");
-        assert!(
-            merge(&mut settings, CMD)
-                .unwrap()
-                .iter()
-                .all(|(_, c)| *c == Change::Unchanged)
-        );
-    }
-
-    #[test]
-    fn keeps_key_order() {
-        let mut settings: Value = serde_json::from_str(r#"{"zeta":1,"alpha":2}"#).unwrap();
-        merge(&mut settings, CMD).unwrap();
-        let keys: Vec<_> = settings.as_object().unwrap().keys().cloned().collect();
-        assert_eq!(keys, ["zeta", "alpha", "hooks"]);
-    }
-
-    #[test]
-    fn removing_undoes_an_install_and_nothing_else() {
-        let original = json!({
-            "model": "opus",
-            "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "other.sh" }] }] }
-        });
-        let mut settings = original.clone();
-        merge(&mut settings, CMD).unwrap();
-        let removed = remove(&mut settings);
-        assert_eq!(removed.len(), HOOKS.len());
-        assert_eq!(settings, original);
-        assert!(remove(&mut settings).is_empty());
-    }
-
-    #[test]
-    fn removing_from_settings_peal_filled_leaves_no_hooks_key() {
-        let mut settings = json!({ "model": "opus" });
-        merge(&mut settings, CMD).unwrap();
-        remove(&mut settings);
-        assert_eq!(settings, json!({ "model": "opus" }));
-    }
-
-    #[test]
-    fn removing_keeps_a_group_s_other_handlers() {
-        let mut settings = json!({ "hooks": { "Stop": [{ "hooks": [
-            { "type": "command", "command": "other.sh" },
-            { "type": "command", "command": CMD }
-        ] }] } });
-        assert_eq!(remove(&mut settings), ["Stop"]);
-        assert_eq!(
-            settings["hooks"]["Stop"][0]["hooks"],
-            json!([{ "type": "command", "command": "other.sh" }])
         );
     }
 }

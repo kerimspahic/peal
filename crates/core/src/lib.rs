@@ -7,6 +7,8 @@ pub mod claude;
 pub mod config;
 pub mod guard;
 pub mod home;
+pub mod hook;
+pub mod install;
 pub mod panel_view;
 pub mod store;
 pub mod theme;

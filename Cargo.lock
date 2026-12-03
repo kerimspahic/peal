@@ -222,6 +222,7 @@ dependencies = [
 name = "peal-cli"
 version = "0.4.1"
 dependencies = [
+ "peal-core",
  "peal-proto",
  "serde_json",
 ]
