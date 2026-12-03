@@ -312,7 +312,36 @@ pub struct PanelModel {
     pub sessions: Vec<SessionRow>,
     pub music: Option<MusicRow>,
     pub awake: Option<AwakeRow>,
+    pub lid: Lid,
+    /// Whether Peal may switch lid-closed sleep without asking.
+    pub lid_ready: bool,
+    pub power: Power,
 }
+
+/// Whether keep awake holds with the lid closed too. macOS sleeps on a
+/// closed lid whatever a power assertion says, so this is `pmset
+/// disablesleep`, the setting that outlives Peal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Lid {
+    #[default]
+    Off,
+    /// Until the charger comes out, so a laptop closed into a bag still
+    /// sleeps.
+    Charger,
+    Battery,
+}
+
+/// The battery as macOS last reported it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Power {
+    pub on_battery: bool,
+    /// None on a Mac without one.
+    pub percent: Option<u8>,
+}
+
+/// Below this, on battery, the lid closing lets the Mac sleep again: a
+/// laptop that dies in a bag loses more than the session it was kept for.
+pub const LID_FLOOR: u8 = 5;
 
 /// How long the Mac is kept from sleeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +350,8 @@ pub enum KeepAwake {
         until: Instant,
         length: Duration,
     },
+    /// Until it's switched off.
+    Always,
     /// While this session works, waits or has background work.
     Session(String),
     /// While any session does.
@@ -334,6 +365,7 @@ pub enum AwakeRow {
         left: Duration,
         of: Duration,
     },
+    Always,
     /// The session's ID, and its name.
     Session(String, String),
     Sessions,
@@ -350,6 +382,9 @@ pub struct Store {
     /// have been seen, so the wing stops saying "done".
     seen: Option<Instant>,
     awake: Option<KeepAwake>,
+    lid: Lid,
+    lid_ready: bool,
+    power: Power,
 }
 
 impl Store {
@@ -656,6 +691,36 @@ impl Store {
         self.awake = awake;
     }
 
+    /// More time on a set time; anything else has no end to move.
+    pub fn add_awake(&mut self, more: Duration) {
+        if let Some(KeepAwake::For { until, length }) = &mut self.awake {
+            *until += more;
+            *length += more;
+        }
+    }
+
+    pub fn set_lid(&mut self, lid: Lid, ready: bool) {
+        self.lid = lid;
+        self.lid_ready = ready;
+    }
+
+    pub fn set_power(&mut self, power: Power) {
+        self.power = power;
+    }
+
+    /// Whether the lid closing should leave the Mac running now.
+    pub fn lid_wanted(&self, now: Instant) -> bool {
+        let power = self.power;
+        let low = power.on_battery && power.percent.is_some_and(|p| p <= LID_FLOOR);
+        self.awake(now).is_some()
+            && !low
+            && match self.lid {
+                Lid::Off => false,
+                Lid::Charger => !power.on_battery,
+                Lid::Battery => true,
+            }
+    }
+
     /// Keep awake, while it still holds: until its time, or until its
     /// sessions stop working.
     pub fn awake(&self, now: Instant) -> Option<&KeepAwake> {
@@ -666,6 +731,7 @@ impl Store {
         };
         self.awake.as_ref().filter(|awake| match awake {
             KeepAwake::For { until, .. } => now < *until,
+            KeepAwake::Always => true,
             KeepAwake::Session(id) => busy(Some(id)),
             KeepAwake::Sessions => busy(None),
         })
@@ -742,11 +808,15 @@ impl Store {
                 AwakeRow::Session(id.clone(), session_name(&s.folder, s.title.as_deref(), id))
             }
             KeepAwake::Sessions => AwakeRow::Sessions,
+            KeepAwake::Always => AwakeRow::Always,
         });
         PanelModel {
             sessions,
             music,
             awake,
+            lid: self.lid,
+            lid_ready: self.lid_ready,
+            power: self.power,
         }
     }
 
@@ -1477,10 +1547,45 @@ mod tests {
         store.apply(event("a", "/p/peal"), Activity::Finished, t0);
         assert_eq!(store.awake(t0), None);
 
+        store.keep_awake(Some(KeepAwake::Always));
+        assert!(store.awake(t0 + hour * 100).is_some());
+        store.keep_awake(Some(KeepAwake::For {
+            until: t0 + hour,
+            length: hour,
+        }));
+        store.add_awake(hour);
+        assert_eq!(
+            store.panel(t0).awake,
+            Some(AwakeRow::Left {
+                left: 2 * hour,
+                of: 2 * hour
+            })
+        );
+
         store.keep_awake(Some(KeepAwake::Sessions));
         assert!(store.awake(t0).is_some());
         store.apply(event("b", "/p/web"), Activity::Finished, t0);
         assert_eq!(store.awake(t0), None);
+    }
+
+    #[test]
+    fn the_lid_holds_only_while_awake_and_as_the_power_allows() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let battery = |percent| Power {
+            on_battery: true,
+            percent: Some(percent),
+        };
+        store.set_lid(Lid::Charger, true);
+        assert!(!store.lid_wanted(t0));
+        store.keep_awake(Some(KeepAwake::Always));
+        assert!(store.lid_wanted(t0));
+        store.set_power(battery(80));
+        assert!(!store.lid_wanted(t0));
+        store.set_lid(Lid::Battery, true);
+        assert!(store.lid_wanted(t0));
+        store.set_power(battery(LID_FLOOR));
+        assert!(!store.lid_wanted(t0));
     }
 
     #[test]

@@ -340,6 +340,7 @@ pub fn awake_label(awake: &AwakeRow) -> String {
         }
         AwakeRow::Session(_, name) => format!("until {}", name.split(" · ").next().unwrap_or(name)),
         AwakeRow::Sessions => "while working".into(),
+        AwakeRow::Always => "on".into(),
     }
 }
 
@@ -354,6 +355,7 @@ pub fn awake_status(awake: &AwakeRow) -> String {
             )
         }
         AwakeRow::Sessions => "Until every session finishes".into(),
+        AwakeRow::Always => "On until you turn it off".into(),
     }
 }
 
@@ -369,6 +371,9 @@ pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
         }
         Some(AwakeRow::Session(_, name)) => format!("Keeping the Mac awake until {name} finishes"),
         Some(AwakeRow::Sessions) => "Keeping the Mac awake until every session finishes".into(),
+        Some(AwakeRow::Always) => {
+            "Keeping the Mac and its screen awake until you turn it off".into()
+        }
     }
 }
 
@@ -507,7 +512,7 @@ mod tests {
         let model = PanelModel {
             sessions: vec![session(SessionState::Working, 0); MAX_ROWS + 2],
             music: None,
-            awake: None,
+            ..Default::default()
         };
         let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS);
@@ -521,7 +526,7 @@ mod tests {
         let model = PanelModel {
             sessions,
             music: None,
-            awake: None,
+            ..Default::default()
         };
         let v = view(&model, Tab::Claude, None);
         assert_eq!(v.rows.len(), MAX_ROWS + MAX_COMPACT);
@@ -555,7 +560,7 @@ mod tests {
         let model = PanelModel {
             sessions: vec![with_id("plain", session(SessionState::Waiting, 0)), held],
             music: None,
-            awake: None,
+            ..Default::default()
         };
         assert_eq!(first_selection(&model).as_deref(), Some("held"));
         assert_eq!(view(&model, Tab::Claude, Some("held")).selected, Some(1));
@@ -577,7 +582,7 @@ mod tests {
         let both = PanelModel {
             sessions: vec![ls.clone(), rm.clone()],
             music: None,
-            awake: None,
+            ..Default::default()
         };
         assert_eq!(view(&both, Tab::Claude, Some("ls")).selected, Some(0));
         // `ls` was answered in the terminal: nothing is selected, rather
@@ -585,7 +590,7 @@ mod tests {
         let only_rm = PanelModel {
             sessions: vec![rm],
             music: None,
-            awake: None,
+            ..Default::default()
         };
         assert_eq!(view(&only_rm, Tab::Claude, Some("ls")).selected, None);
     }
