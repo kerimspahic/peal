@@ -500,9 +500,10 @@ define_class!(
             )));
         }
         #[unsafe(method(dispatchMode:))]
-        fn dispatch_mode(&self, sender: &NSSegmentedControl) {
-            let mode = sender.selectedSegment().max(0) as usize;
-            crate::notch_event(Event::Action(Action::DispatchMode(mode)));
+        fn dispatch_mode(&self, sender: &NSButton) {
+            if let Some(mode) = drawn_for(sender).and_then(|(index, _)| index.parse().ok()) {
+                crate::notch_event(Event::Action(Action::DispatchMode(mode)));
+            }
         }
         #[unsafe(method(dispatchStart:))]
         fn dispatch_start(&self, _sender: &AnyObject) {
@@ -1267,13 +1268,14 @@ impl Notch {
         let whole = (self.notch_width / 3.0).round();
         without_actions(|| {
             line.setBackgroundColor(Some(&rgb(self.palette.secondary)));
+            // A frame can't be set through the run-down's end transform.
+            line.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
             line.setFrame(rect(
                 (CANVAS_WIDTH - whole) / 2.0,
                 CANVAS_HEIGHT - self.height + 2.0,
                 whole,
                 2.0,
             ));
-            line.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
             line.setOpacity(1.0);
         });
         if let AwakeRow::Left { left, of } = awake {
@@ -1485,7 +1487,10 @@ impl Notch {
                 }
                 self.focus_prompt();
             }
-            Action::DispatchMode(mode) => self.compose.mode = mode,
+            Action::DispatchMode(mode) => {
+                self.compose.mode = mode;
+                self.redraw_new();
+            }
             Action::DispatchStart => {
                 let prompt = self.compose.prompt.as_ref()?.stringValue().to_string();
                 let prompt = prompt.trim();
@@ -2434,15 +2439,10 @@ impl Notch {
         (content, CANVAS_HEIGHT - y + 16.0)
     }
 
-    /// Dispatch's form: which project, what to do, and how much it may do
-    /// without asking. Return in the field starts it.
-    fn new_tab(
-        &mut self,
-        content: &NSView,
-        left: CGFloat,
-        width: CGFloat,
-        mut y: CGFloat,
-    ) -> CGFloat {
+    /// Dispatch's form, in one box like a row: which project, what to do,
+    /// and how much it may do without asking. Return in the field starts it.
+    fn new_tab(&mut self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
+        const HEIGHT: CGFloat = 322.0;
         let p = self.palette;
         let typed = self
             .compose
@@ -2450,44 +2450,45 @@ impl Notch {
             .as_ref()
             .map(|field| field.stringValue().to_string())
             .unwrap_or_default();
-        let caption = |text: &str, y: CGFloat| {
-            self.label(
-                text,
-                11.0,
-                Weight::Semibold,
-                p.secondary,
-                rect(left + 4.0, y, width, 14.0),
-            )
-        };
+        let top = y - 4.0;
+        content.addSubview(&self.box_view(
+            rect(left, top - HEIGHT, width, HEIGHT),
+            p.row,
+            p.row_radius,
+        ));
+        let x0 = left + 12.0;
+        let inner = width - 24.0;
+        let mut y = top - 12.0;
 
-        y -= 22.0;
-        content.addSubview(&caption("Project", y));
-        y -= 34.0;
+        y -= 14.0;
+        content.addSubview(&self.heading("Project", rect(x0, y, inner, 14.0)));
+        y -= 36.0;
         if self.compose.projects.is_empty() {
             content.addSubview(&self.label(
                 "No recent projects. Run Claude Code in one first.",
                 12.0,
                 Weight::Regular,
                 p.secondary,
-                rect(left + 4.0, y + 6.0, width, 16.0),
+                rect(x0, y + 6.0, inner, 16.0),
             ));
         }
-        let font = self.font(13.0, Weight::Semibold);
-        let mut x = left;
+        let font = self.font(12.0, Weight::Semibold);
+        let mut x = x0;
         for (index, folder) in self.compose.projects.iter().enumerate() {
             let name = crate::store::project_name(folder);
-            let chip_w = text_width(&name, &font) + 26.0;
-            if x + chip_w > left + width {
+            let chip_w = text_width(&name, &font) + 24.0;
+            if x + chip_w > x0 + inner {
                 break;
             }
             let picked = index == self.compose.project;
             let chip = self.pill_button(
                 &name,
                 sel!(dispatchProject:),
-                Some(if picked { p.raised } else { p.inset }.into()),
+                Some(p.inset.into()),
                 if picked { p.primary } else { p.secondary },
                 rect(x, y, chip_w, 28.0),
             );
+            chip.setFont(Some(&font));
             if picked && let Some(layer) = chip.layer() {
                 layer.setBorderWidth(1.5);
                 layer.setBorderColor(Some(&rgb(p.primary)));
@@ -2498,17 +2499,17 @@ impl Notch {
             x += chip_w + 6.0;
         }
 
-        y -= 26.0;
-        content.addSubview(&caption("What should it do?", y));
-        y -= 62.0;
+        y -= 10.0 + 14.0;
+        content.addSubview(&self.heading("What should it do?", rect(x0, y, inner, 14.0)));
+        y -= 8.0 + 56.0;
         content.addSubview(&self.box_view(
-            rect(left, y, width, 56.0),
+            rect(x0, y, inner, 56.0),
             p.inset,
-            8.0_f64.min(p.row_radius),
+            10.0_f64.min(p.row_radius),
         ));
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(self.mtm),
-            rect(left + 8.0, y + 6.0, width - 16.0, 44.0),
+            rect(x0 + 10.0, y + 6.0, inner - 20.0, 44.0),
         );
         field.setEditable(true);
         field.setSelectable(true);
@@ -2529,12 +2530,12 @@ impl Notch {
         unsafe { field.setAction(Some(sel!(dispatchStart:))) };
         content.addSubview(&field);
 
-        y -= 32.0;
-        let small = self.font(11.5, Weight::Semibold);
-        let mut x = left;
+        y -= 8.0 + 24.0;
+        let small = self.font(11.0, Weight::Semibold);
+        let mut x = x0;
         for preset in PRESETS {
             let chip_w = text_width(preset, &small) + 22.0;
-            if x + chip_w > left + width {
+            if x + chip_w > x0 + inner {
                 break;
             }
             let chip = self.pill_button(
@@ -2549,27 +2550,57 @@ impl Notch {
             x += chip_w + 6.0;
         }
 
-        y -= 26.0;
-        content.addSubview(&caption("Permissions", y));
-        y -= 30.0;
-        let labels: Vec<&str> = crate::dispatch::MODES
-            .iter()
-            .map(|(label, _)| *label)
-            .collect();
-        content.addSubview(&self.segmented(
-            &labels,
-            self.compose.mode,
-            sel!(dispatchMode:),
-            rect(left, y, 300.0, 26.0),
+        y -= 12.0 + 14.0;
+        content.addSubview(&self.heading("Permissions", rect(x0, y, inner, 14.0)));
+        y -= 8.0 + 30.0;
+        // A segmented control drawn in the panel's own colours: the
+        // system's is blue, and nothing else in the panel is.
+        content.addSubview(&self.box_view(
+            rect(x0, y, inner, 30.0),
+            p.inset,
+            8.0_f64.min(p.row_radius),
+        ));
+        let segment_w = (inner - 4.0) / crate::dispatch::MODES.len() as CGFloat;
+        for (index, (label, _, _)) in crate::dispatch::MODES.iter().enumerate() {
+            let picked = index == self.compose.mode;
+            let segment = self.pill_button(
+                label,
+                sel!(dispatchMode:),
+                picked.then_some(p.raised.into()),
+                if picked { p.primary } else { p.secondary },
+                rect(
+                    x0 + 2.0 + segment_w * index as CGFloat,
+                    y + 2.0,
+                    segment_w,
+                    26.0,
+                ),
+            );
+            segment.setFont(Some(&font));
+            if let Some(layer) = segment.layer() {
+                layer.setCornerRadius(6.0_f64.min(p.row_radius));
+            }
+            mark(&segment, &index.to_string(), None);
+            content.addSubview(&segment);
+        }
+        y -= 6.0 + 16.0;
+        let hint = crate::dispatch::MODES
+            .get(self.compose.mode)
+            .map_or("", |(_, _, hint)| hint);
+        content.addSubview(&self.label(
+            hint,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(x0, y, inner, 16.0),
         ));
 
-        y -= 46.0;
+        y -= 12.0 + 30.0;
         let start = self.pill_button(
             "Start  ↩",
             sel!(dispatchStart:),
             Some(p.allow),
             p.allow_text,
-            rect(left, y, 86.0, 32.0),
+            rect(x0, y, 86.0, 30.0),
         );
         content.addSubview(&start);
         let note = match (
@@ -2586,14 +2617,26 @@ impl Notch {
         if let Some((note, color)) = note {
             content.addSubview(&self.label(
                 &note,
-                12.0,
+                11.5,
                 Weight::Regular,
                 color,
-                rect(left + 98.0, y + 8.0, width - 98.0, 16.0),
+                rect(x0 + 98.0, y + 7.0, inner - 98.0, 16.0),
             ));
         }
         self.compose.prompt = Some(field);
-        y
+        top - HEIGHT - 10.0
+    }
+
+    /// A section heading in a box: small capitals, as the panel's other
+    /// labels go quiet next to them.
+    fn heading(&self, text: &str, frame: CGRect) -> Retained<NSTextField> {
+        self.label(
+            &text.to_uppercase(),
+            10.0,
+            Weight::Semibold,
+            self.palette.secondary,
+            frame,
+        )
     }
 
     /// Keep awake's choices, in a strip under the tabs: the cup opens it
@@ -2625,31 +2668,32 @@ impl Notch {
         let top = y - 4.0;
         content.addSubview(&self.box_view(
             rect(left, top - height, width, height),
-            p.inset,
-            12.0_f64.min(p.row_radius),
+            p.row,
+            p.row_radius,
         ));
         let font = self.font(12.0, Weight::Semibold);
         let chips = |y: CGFloat, choices: Vec<(String, String, bool)>| {
             let mut x = left + 10.0;
             for (title, choice, on) in choices {
-                let chip_w = (text_width(&title, &font) + 24.0).min(left + width - 10.0 - x);
-                if chip_w < 44.0 {
+                // A chip that doesn't fit is cut short, down to 60 pt;
+                // past that the row ends.
+                let natural = text_width(&title, &font) + 24.0;
+                let room = left + width - 10.0 - x;
+                if room < natural.min(60.0) {
                     break;
                 }
+                let chip_w = natural.min(room);
+                // The current choice is drawn like Allow: the one filled thing.
                 let chip = self.pill_button(
                     &title,
                     sel!(keepAwake:),
-                    Some(p.raised.into()),
-                    if on { p.primary } else { p.secondary },
+                    Some(if on { p.allow } else { p.inset.into() }),
+                    if on { p.allow_text } else { p.secondary },
                     rect(x, y, chip_w, 28.0),
                 );
                 chip.setFont(Some(&font));
                 if let Some(cell) = chip.cell() {
                     cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                }
-                if on && let Some(layer) = chip.layer() {
-                    layer.setBorderWidth(1.5);
-                    layer.setBorderColor(Some(&rgb(p.primary)));
                 }
                 mark(&chip, &choice, None);
                 content.addSubview(&chip);
@@ -2658,13 +2702,7 @@ impl Notch {
         };
         // A heading on the left, and a quiet note on its right.
         let caption = |text: &str, note: Option<String>, y: CGFloat| {
-            content.addSubview(&self.label(
-                text,
-                11.0,
-                Weight::Semibold,
-                p.secondary,
-                rect(left + 12.0, y, width / 2.0, 14.0),
-            ));
+            content.addSubview(&self.heading(text, rect(left + 12.0, y, width / 2.0, 14.0)));
             if let Some(note) = note {
                 let label = self.label(
                     &note,
@@ -2695,7 +2733,10 @@ impl Notch {
             ("4 h", 14400),
             ("8 h", 28800),
         ] {
-            times.push(choice(title, format!("for:{secs}"), false));
+            // Lit while the time running is the one picked; added time
+            // makes it a length of its own.
+            let on = matches!(current, Some(AwakeRow::Left { of, .. }) if of.as_secs() == secs);
+            times.push(choice(title, format!("for:{secs}"), on));
         }
         times.push(choice(
             "Indefinitely",

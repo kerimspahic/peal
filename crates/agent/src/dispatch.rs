@@ -11,13 +11,21 @@ use std::time::SystemTime;
 /// Projects offered, most recently worked in first.
 const PROJECTS: usize = 6;
 
-/// The permission modes offered, as the tab labels them and the CLI names
-/// them. A headless run has no editor to fall back to: whatever the notch
-/// doesn't allow in time is denied.
-pub const MODES: [(&str, &str); 3] = [
-    ("Ask first", "default"),
-    ("Accept edits", "acceptEdits"),
-    ("Plan only", "plan"),
+/// The permission modes offered: as the tab labels them, as the CLI names
+/// them, and what each lets it do. A headless run has no editor to fall
+/// back to: whatever the notch doesn't allow in time is denied.
+pub const MODES: [(&str, &str, &str); 3] = [
+    (
+        "Ask first",
+        "default",
+        "Every edit and command comes to the notch first.",
+    ),
+    (
+        "Accept edits",
+        "acceptEdits",
+        "Edits go ahead; commands still ask.",
+    ),
+    ("Plan only", "plan", "Reads and plans; changes nothing."),
 ];
 
 /// The folders Claude Code was last run in, read from each project's newest
