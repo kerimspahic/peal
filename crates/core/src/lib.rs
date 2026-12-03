@@ -10,6 +10,7 @@ pub mod home;
 pub mod hook;
 pub mod install;
 pub mod panel_view;
+pub mod prepare;
 pub mod store;
 pub mod theme;
 pub mod transcript;
