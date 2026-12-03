@@ -212,6 +212,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-service-management",
  "objc2-user-notifications",
+ "peal-core",
  "peal-proto",
  "serde",
  "serde_json",
@@ -222,6 +223,15 @@ name = "peal-cli"
 version = "0.4.1"
 dependencies = [
  "peal-proto",
+ "serde_json",
+]
+
+[[package]]
+name = "peal-core"
+version = "0.4.1"
+dependencies = [
+ "peal-proto",
+ "serde",
  "serde_json",
 ]
 

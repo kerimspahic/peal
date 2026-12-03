@@ -1,28 +1,23 @@
 mod awake;
 mod banner;
-mod claude;
-mod config;
 mod dispatch;
-mod guard;
 mod hotkey;
 mod lid;
 mod login;
 mod notch;
 mod notifier;
-mod panel_view;
 mod pill;
 mod power;
 mod socket;
 mod space;
 mod spotify;
 mod spotify_bridge;
-mod store;
-mod theme;
 mod touch_id;
-mod transcript;
 mod update;
 mod vscode;
 mod watch;
+
+use peal_core::{claude, config, guard, panel_view, store, theme, transcript};
 
 use std::cell::RefCell;
 use std::collections::HashMap;

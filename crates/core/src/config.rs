@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::banner::{Origin, Sound};
+use crate::announce::{Origin, Sound};
 use crate::claude::Kind;
 use crate::guard::Lane;
 
@@ -417,9 +417,18 @@ impl Config {
     }
 }
 
+/// Peal reads `~/.config/peal/config.json`; Carillon reads `%APPDATA%Carillonconfig.json`.
+/// Same keys either way.
+#[cfg(not(windows))]
 pub fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    let home = crate::home::var()?;
     Some(PathBuf::from(home).join(".config/peal/config.json"))
+}
+
+#[cfg(windows)]
+pub fn path() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").filter(|dir| !dir.is_empty())?;
+    Some(PathBuf::from(appdata).join("Carillon").join("config.json"))
 }
 
 pub fn parse(text: &str) -> serde_json::Result<Config> {
@@ -534,6 +543,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn saving_writes_through_a_symlink_and_keeps_a_file_that_did_not_parse() {
         let dir = std::env::temp_dir().join(format!("peal-config-link-{}", std::process::id()));
         let dotfiles = dir.join("dotfiles");

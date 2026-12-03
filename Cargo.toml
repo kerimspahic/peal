@@ -9,6 +9,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+peal-core = { path = "crates/core" }
 peal-proto = { path = "crates/proto" }
 
 [profile.release]

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use peal_proto::Notify;
 
-use crate::claude::{Alert, Kind};
+use crate::claude::Alert;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
@@ -30,22 +30,7 @@ pub enum Image {
     File(PathBuf),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sound {
-    Default,
-    /// A system sound, by name.
-    Named(&'static str),
-    Silent,
-}
-
-/// Where an event came from, which decides whether and how it's announced.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Origin {
-    Claude(Kind),
-    Spotify,
-    /// `peal notify`.
-    Script,
-}
+pub use peal_core::announce::{Origin, Sound};
 
 #[derive(Debug, PartialEq)]
 pub struct Banner {

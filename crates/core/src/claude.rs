@@ -299,9 +299,9 @@ pub fn approval_summary(payload: &Value) -> Option<String> {
 }
 
 fn home_relative(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    match path.strip_prefix(home.trim_end_matches('/')) {
-        Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+    let home = crate::home::string();
+    match path.strip_prefix(home.trim_end_matches(['/', '\\'])) {
+        Some(rest) if !home.is_empty() && rest.starts_with(['/', '\\']) => format!("~{rest}"),
         _ => path.to_string(),
     }
 }
