@@ -5,11 +5,13 @@ mod config;
 mod dispatch;
 mod guard;
 mod hotkey;
+mod lid;
 mod login;
 mod notch;
 mod notifier;
 mod panel_view;
 mod pill;
+mod power;
 mod socket;
 mod space;
 mod spotify;
@@ -38,7 +40,7 @@ use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSWorkspace,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
-use peal_proto::{APPROVAL_WAIT, Decision, Message};
+use peal_proto::{APPROVAL_WAIT, Decision, Message, Notify};
 
 use banner::{Banner, Deduper};
 use claude::{Activity, Hold};
@@ -70,6 +72,11 @@ struct App {
     update: Option<String>,
     /// Held while the store's keep awake does.
     awake: Option<awake::Assertion>,
+    /// Whether Peal last switched lid-closed sleep off.
+    lid_applied: bool,
+    /// The battery warnings already given this discharge.
+    warned_low: bool,
+    warned_floor: bool,
 }
 
 thread_local! {
@@ -102,7 +109,21 @@ fn main() {
         expiry: expiry_timer(),
         update: None,
         awake: None,
+        lid_applied: false,
+        warned_low: false,
+        warned_floor: false,
     }));
+    // A crash or a restart can leave lid-closed sleep off for good; nothing
+    // is kept awake yet, so it goes back on.
+    let lid_ready = lid::ready();
+    if lid_ready {
+        let _ = lid::set(false);
+    }
+    with_app(|app| {
+        app.store.set_lid(store::Lid::Off, lid_ready);
+        app.store.set_power(power::read());
+    });
+    power::watch(power_changed);
     // A window ordered in before the app finishes launching never joins other
     // apps' full-screen Spaces, so the notch is built on the first run-loop turn.
     DispatchQueue::main().exec_async(|| {
@@ -275,13 +296,19 @@ fn refresh(app: &mut App) {
         .retain(|(id, request), _| app.store.holds(id, *request, now));
     // Keeping awake for a set time is for using the Mac, so the screen stays
     // on; until a session finishes is for leaving it, so only the Mac does.
-    let display = app
-        .store
-        .awake(now)
-        .map(|awake| matches!(awake, store::KeepAwake::For { .. }));
+    let display = app.store.awake(now).map(|awake| {
+        matches!(
+            awake,
+            store::KeepAwake::For { .. } | store::KeepAwake::Always
+        )
+    });
     if app.awake.as_ref().map(|held| held.display) != display {
         app.awake = None;
         app.awake = display.and_then(awake::Assertion::take);
+    }
+    let lid = app.store.lid_wanted(now);
+    if lid != app.lid_applied && lid::set(lid).is_ok() {
+        app.lid_applied = lid;
     }
     let open = match &mut app.notch {
         Some(notch) => {
@@ -388,6 +415,44 @@ pub fn notch_event(event: notch::Event) {
                     }
                 });
             }
+            Some(notch::Effect::AddAwake(more)) => with_app(|app| {
+                app.store.add_awake(more);
+                refresh(app);
+            }),
+            Some(notch::Effect::Lid(choice)) => {
+                let ready = choice == store::Lid::Off || lid::ready();
+                if ready {
+                    with_app(|app| {
+                        app.store.set_lid(choice, true);
+                        refresh(app);
+                    });
+                } else {
+                    // The password dialog blocks until it's answered.
+                    std::thread::spawn(move || {
+                        let installed = lid::install();
+                        DispatchQueue::main().exec_async(move || {
+                            with_app(|app| {
+                                match installed {
+                                    Ok(()) => app.store.set_lid(choice, true),
+                                    Err(_) => announce_in(
+                                        app,
+                                        Banner::from_notify(Notify {
+                                            source: "peal".into(),
+                                            title: "Lid closed: not switched on".into(),
+                                            subtitle: None,
+                                            body: Some(
+                                                "macOS needs an administrator's password for it"
+                                                    .into(),
+                                            ),
+                                        }),
+                                    ),
+                                }
+                                refresh(app);
+                            });
+                        });
+                    });
+                }
+            }
             Some(notch::Effect::KeepAwake(awake)) => with_app(|app| {
                 app.store.keep_awake(awake);
                 refresh(app);
@@ -412,6 +477,53 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
         let _ = sender.send(decision);
     }
     refresh(app);
+}
+
+/// The charger came or went, or the charge moved. Keep awake on a battery
+/// that's running out says so once, at 10%, and once more at the floor,
+/// where the lid closing lets the Mac sleep again.
+fn power_changed() {
+    with_app(|app| {
+        let power = power::read();
+        app.store.set_power(power);
+        let now = Instant::now();
+        let draining = power.on_battery && app.store.awake(now).is_some();
+        let percent = power.percent.unwrap_or(100);
+        if !power.on_battery || percent > 15 {
+            app.warned_low = false;
+            app.warned_floor = false;
+        }
+        let warning = if draining && percent <= store::LID_FLOOR && !app.warned_floor {
+            app.warned_floor = true;
+            app.warned_low = true;
+            app.lid_applied.then(|| {
+                (
+                    format!("Battery at {percent}%"),
+                    "Keep awake goes on, but a closed lid will sleep again",
+                )
+            })
+        } else if draining && percent <= 10 && !app.warned_low {
+            app.warned_low = true;
+            Some((
+                format!("Battery at {percent}%"),
+                "Not enough for a long session: plug in to keep it awake",
+            ))
+        } else {
+            None
+        };
+        if let Some((title, body)) = warning {
+            announce_in(
+                app,
+                Banner::from_notify(Notify {
+                    source: "peal".into(),
+                    title,
+                    subtitle: None,
+                    body: Some(body.into()),
+                }),
+            );
+        }
+        refresh(app);
+    });
 }
 
 /// The hook holding a request open went away before an answer.

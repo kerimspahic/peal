@@ -50,7 +50,7 @@ use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch,
 use crate::guard::Lane;
 use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
 use crate::store::{
-    AwakeRow, KeepAwake, Left, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
+    AwakeRow, KeepAwake, Left, Lid, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
 };
 use crate::theme::{self, Fill, Paint, Palette};
 
@@ -232,6 +232,8 @@ pub enum Effect {
     Update,
     ReleaseNotes(String),
     KeepAwake(Option<KeepAwake>),
+    AddAwake(Duration),
+    Lid(Lid),
     Dispatch {
         folder: String,
         prompt: String,
@@ -1502,6 +1504,20 @@ impl Notch {
                 self.redraw_open();
             }
             Action::KeepAwake(choice) => {
+                let lid = match choice.as_str() {
+                    "lid:off" => Some(Lid::Off),
+                    "lid:charger" => Some(Lid::Charger),
+                    "lid:battery" => Some(Lid::Battery),
+                    _ => None,
+                };
+                // The lid and added time are tweaks to what's on: the strip
+                // stays open for them.
+                if let Some(lid) = lid {
+                    return Some(Effect::Lid(lid));
+                }
+                if let Some(("add", secs)) = choice.split_once(':') {
+                    return Some(Effect::AddAwake(Duration::from_secs(secs.parse().ok()?)));
+                }
                 self.awake_strip = false;
                 self.redraw_open();
                 let awake = match choice.split_once(':') {
@@ -1514,6 +1530,7 @@ impl Notch {
                     }
                     Some(("session", id)) => Some(KeepAwake::Session(id.to_string())),
                     _ if choice == "all" => Some(KeepAwake::Sessions),
+                    _ if choice == "always" => Some(KeepAwake::Always),
                     _ => None,
                 };
                 return Some(Effect::KeepAwake(awake));
@@ -2583,15 +2600,28 @@ impl Notch {
     /// and a pick closes it. A menu would be a window of its own, and the
     /// panel closes behind it on hover.
     fn awake_strip(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
+        const CAPTION: CGFloat = 22.0;
+        const CHIPS: CGFloat = 36.0;
         let p = self.palette;
-        let current = self.panel_model.awake.as_ref();
-        let busy: Vec<&SessionRow> = self
-            .panel_model
+        let model = &self.panel_model;
+        let current = model.awake.as_ref();
+        let timed = matches!(current, Some(AwakeRow::Left { .. }));
+        let busy: Vec<&SessionRow> = model
             .sessions
             .iter()
             .filter(|s| s.state != SessionState::Finished)
             .collect();
-        let height = if busy.is_empty() { 70.0 } else { 128.0 };
+        let height = CAPTION
+            + CHIPS
+            + if timed { CHIPS } else { 0.0 }
+            + if busy.is_empty() {
+                0.0
+            } else {
+                CAPTION + CHIPS
+            }
+            + CAPTION
+            + CHIPS
+            + 4.0;
         let top = y - 4.0;
         content.addSubview(&self.box_view(
             rect(left, top - height, width, height),
@@ -2603,7 +2633,7 @@ impl Notch {
             let mut x = left + 10.0;
             for (title, choice, on) in choices {
                 let chip_w = (text_width(&title, &font) + 24.0).min(left + width - 10.0 - x);
-                if chip_w < 60.0 {
+                if chip_w < 44.0 {
                     break;
                 }
                 let chip = self.pill_button(
@@ -2626,40 +2656,67 @@ impl Notch {
                 x += chip_w + 6.0;
             }
         };
-        let caption = |text: &str, y: CGFloat| {
-            self.label(
+        // A heading on the left, and a quiet note on its right.
+        let caption = |text: &str, note: Option<String>, y: CGFloat| {
+            content.addSubview(&self.label(
                 text,
                 11.0,
                 Weight::Semibold,
                 p.secondary,
-                rect(left + 12.0, y, width - 24.0, 14.0),
-            )
-        };
-        content.addSubview(&caption(
-            "Keep the Mac and its screen awake for",
-            top - 22.0,
-        ));
-        if let Some(awake) = current {
-            let status = self.label(
-                &panel_view::awake_status(awake),
-                11.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left + width / 2.0, top - 22.0, width / 2.0 - 12.0, 14.0),
-            );
-            status.setAlignment(NSTextAlignment::Right);
-            content.addSubview(&status);
-        }
-        let mut times = vec![("Off".to_string(), "off".to_string(), current.is_none())];
-        for hours in [1, 2, 4, 8] {
-            times.push((format!("{hours} h"), format!("for:{}", hours * 3600), false));
-        }
-        chips(top - 58.0, times);
-        if !busy.is_empty() {
-            content.addSubview(&caption(
-                "Or keep the Mac awake until it finishes",
-                top - 80.0,
+                rect(left + 12.0, y, width / 2.0, 14.0),
             ));
+            if let Some(note) = note {
+                let label = self.label(
+                    &note,
+                    11.0,
+                    Weight::Regular,
+                    p.secondary,
+                    rect(left + width / 2.0, y, width / 2.0 - 12.0, 14.0),
+                );
+                label.setAlignment(NSTextAlignment::Right);
+                content.addSubview(&label);
+            }
+        };
+        let choice = |title: &str, id: String, on: bool| (title.to_string(), id, on);
+
+        let mut y = top - CAPTION;
+        caption(
+            "Keep it awake for",
+            current.map(panel_view::awake_status),
+            y,
+        );
+        y -= CHIPS - 2.0;
+        let mut times = vec![choice("Off", "off".into(), current.is_none())];
+        for (title, secs) in [
+            ("15 min", 900),
+            ("30 min", 1800),
+            ("1 h", 3600),
+            ("2 h", 7200),
+            ("4 h", 14400),
+            ("8 h", 28800),
+        ] {
+            times.push(choice(title, format!("for:{secs}"), false));
+        }
+        times.push(choice(
+            "Indefinitely",
+            "always".into(),
+            matches!(current, Some(AwakeRow::Always)),
+        ));
+        chips(y, times);
+        if timed {
+            y -= CHIPS;
+            chips(
+                y,
+                [("+15 min", 900), ("+1 h", 3600), ("+4 h", 14400)]
+                    .into_iter()
+                    .map(|(title, secs)| choice(title, format!("add:{secs}"), false))
+                    .collect(),
+            );
+        }
+        if !busy.is_empty() {
+            y -= CAPTION + 6.0;
+            caption("Or until it finishes", None, y);
+            y -= CHIPS - 2.0;
             let mut sessions: Vec<(String, String, bool)> = busy
                 .iter()
                 .map(|s| {
@@ -2670,10 +2727,42 @@ impl Notch {
                 .collect();
             if busy.len() > 1 {
                 let on = matches!(current, Some(AwakeRow::Sessions));
-                sessions.insert(0, ("Every session".into(), "all".into(), on));
+                sessions.insert(0, choice("Every session", "all".into(), on));
             }
-            chips(top - 116.0, sessions);
+            chips(y, sessions);
         }
+        y -= CAPTION + 6.0;
+        let power = model.power;
+        let lid_note = if !model.lid_ready {
+            Some("Asks for your password once".to_string())
+        } else if model.lid == Lid::Off {
+            None
+        } else if model.lid == Lid::Charger && power.on_battery {
+            Some("Paused on battery".to_string())
+        } else {
+            power
+                .percent
+                .filter(|_| power.on_battery)
+                .map(|percent| format!("On battery · {percent}%"))
+        };
+        caption("With the lid closed", lid_note, y);
+        y -= CHIPS - 2.0;
+        chips(
+            y,
+            vec![
+                choice("Off", "lid:off".into(), model.lid == Lid::Off),
+                choice(
+                    "On charger",
+                    "lid:charger".into(),
+                    model.lid == Lid::Charger,
+                ),
+                choice(
+                    "On battery too",
+                    "lid:battery".into(),
+                    model.lid == Lid::Battery,
+                ),
+            ],
+        );
         top - height - 10.0
     }
 
