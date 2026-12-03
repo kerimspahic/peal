@@ -100,6 +100,9 @@ const ARRIVAL_DEPTH: CGFloat = 52.0;
 const ARRIVAL_RADIUS: CGFloat = 22.0;
 /// The countdown along an arrival's bottom edge.
 const COUNTDOWN_HEIGHT: CGFloat = 2.0;
+/// An idle notch kept awake grows this far down, for its line: inside the
+/// notch's outline the line would be behind the camera housing.
+const AWAKE_LIP: CGFloat = 5.0;
 /// Rows of a panel that has just opened land this far apart.
 const ROW_STAGGER: f64 = 0.03;
 /// Long enough to cross the gap between the wing and the opening panel.
@@ -726,8 +729,8 @@ pub struct Notch {
     compose: Compose,
     /// Keep awake's choices show under the tabs.
     awake_strip: bool,
-    /// Keep awake, seen with the panel closed: a hairline inside the
-    /// notch's bottom edge.
+    /// Keep awake, seen with the panel closed: a line on the right wing's
+    /// bottom edge, or in a lip under an idle notch.
     awake_line: Retained<CALayer>,
     /// Rows whose request is too long to show whole: Allow isn't offered,
     /// since it would approve what you can't read.
@@ -857,10 +860,11 @@ impl Notch {
 
         let status = status_layers(&root, scale);
 
-        // Keep awake, on the closed notch: under the camera, the one place
-        // that's black whether the wings are out or not.
+        // Keep awake, on the closed notch: along the right wing's bottom
+        // edge, or in a lip under an idle notch. Never inside the notch's
+        // outline, which the camera housing covers.
         let awake_line = CALayer::new();
-        awake_line.setCornerRadius(1.0);
+        awake_line.setCornerRadius(0.75);
         awake_line.setOpacity(0.0);
         root.addSublayer(&awake_line);
 
@@ -982,7 +986,7 @@ impl Notch {
     pub fn render(&mut self, model: &NotchModel, panel: &PanelModel) {
         let awake_before = self.panel_model.awake.clone();
         self.panel_model = panel.clone();
-        let model_changed = *model != self.model;
+        let model_changed = *model != self.model || awake_before.is_some() != panel.awake.is_some();
         self.model = model.clone();
         match self.mode {
             Mode::Closed if model_changed => self.show_closed(),
@@ -1250,32 +1254,53 @@ impl Notch {
         }
     }
 
-    /// Keep awake's hairline, a third of the notch wide, on the closed
-    /// notch only. A set time runs it down toward the middle in the render
-    /// server, with no ticks; until a session finishes, it stays whole.
+    /// Keep awake's line on the closed notch. With the wings out it runs
+    /// along the right wing's bottom edge, like an arrival's countdown;
+    /// idle, it sits in the lip the notch grows for it. A set time runs it
+    /// down in the render server, with no ticks; otherwise it stays whole.
     fn show_awake_line(&self) {
         let line = &self.awake_line;
+        line.removeAllAnimations();
         let awake = self
             .panel_model
             .awake
             .as_ref()
             .filter(|_| self.mode == Mode::Closed);
-        line.removeAllAnimations();
         let Some(awake) = awake else {
             without_actions(|| line.setOpacity(0.0));
             return;
         };
-        let whole = (self.notch_width / 3.0).round();
+        let bottom = CANVAS_HEIGHT - self.height;
+        let (frame, anchor) = match self.model {
+            NotchModel::Wings { .. } => (
+                rect(
+                    CANVAS_WIDTH / 2.0 + self.notch_width / 2.0 + 8.0,
+                    bottom + 1.0,
+                    WING - 16.0,
+                    1.5,
+                ),
+                // Toward the camera, as the arrival's line runs.
+                CGPoint::new(0.0, 0.5),
+            ),
+            NotchModel::Idle => {
+                let width = (self.notch_width * 0.6).round();
+                (
+                    rect(
+                        (CANVAS_WIDTH - width) / 2.0,
+                        bottom - AWAKE_LIP + 1.75,
+                        width,
+                        1.5,
+                    ),
+                    CGPoint::new(0.5, 0.5),
+                )
+            }
+        };
         without_actions(|| {
             line.setBackgroundColor(Some(&rgb(self.palette.secondary)));
             // A frame can't be set through the run-down's end transform.
             line.setTransform(CATransform3D::new_scale(1.0, 1.0, 1.0));
-            line.setFrame(rect(
-                (CANVAS_WIDTH - whole) / 2.0,
-                CANVAS_HEIGHT - self.height + 2.0,
-                whole,
-                2.0,
-            ));
+            line.setAnchorPoint(anchor);
+            line.setFrame(frame);
             line.setOpacity(1.0);
         });
         if let AwakeRow::Left { left, of } = awake {
@@ -1611,9 +1636,14 @@ impl Notch {
         match self.model.clone() {
             NotchModel::Idle => {
                 self.show_wings(false);
+                let lip = if self.panel_model.awake.is_some() {
+                    AWAKE_LIP
+                } else {
+                    0.0
+                };
                 self.transition(Body {
                     width: self.notch_width,
-                    height: self.height,
+                    height: self.height + lip,
                     radius: 8.0,
                 });
             }
@@ -2834,6 +2864,22 @@ impl Notch {
             rect(left + width - 98.0, y, 30.0, 28.0),
         );
         cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
+        // The time left, small and grey against the cup: there when you
+        // look for it, never louder than the counts.
+        if let Some(short) = awake.and_then(panel_view::awake_short) {
+            let font = self.font(10.5, Weight::Regular);
+            let text_w = text_width(&short, &font) + 6.0;
+            let mid = CANVAS_HEIGHT - self.height / 2.0;
+            let label = self.label(
+                &short,
+                10.5,
+                Weight::Regular,
+                p.secondary,
+                rect(left + width - 96.0 - text_w, mid - 6.5, text_w, 13.0),
+            );
+            label.setAlignment(NSTextAlignment::Right);
+            content.addSubview(&label);
+        }
         content.addSubview(&cup);
         content.addSubview(&self.symbol_button(
             "gearshape",
