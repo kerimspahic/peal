@@ -330,7 +330,7 @@ fn clock(time: Duration) -> String {
 /// the camera's side with the settings.
 pub fn awake_label(awake: &AwakeRow) -> String {
     match awake {
-        AwakeRow::Left(left) => {
+        AwakeRow::Left { left, .. } => {
             let minutes = left.as_secs().div_ceil(60);
             match (minutes / 60, minutes % 60) {
                 (0, m) => format!("{m} min"),
@@ -347,7 +347,7 @@ pub fn awake_label(awake: &AwakeRow) -> String {
 pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
     match awake {
         None => "Keep awake".into(),
-        Some(left @ AwakeRow::Left(_)) => {
+        Some(left @ AwakeRow::Left { .. }) => {
             format!(
                 "Keeping the Mac and its screen awake, {} left",
                 awake_label(left)
@@ -362,7 +362,12 @@ pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
 mod tests {
     #[test]
     fn keep_awake_reads_short_in_the_toolbar() {
-        let left = |secs| awake_label(&AwakeRow::Left(Duration::from_secs(secs)));
+        let left = |secs| {
+            awake_label(&AwakeRow::Left {
+                left: Duration::from_secs(secs),
+                of: Duration::from_secs(8 * 3600),
+            })
+        };
         assert_eq!(left(7200), "2 h");
         assert_eq!(left(6000), "1 h 40 min");
         assert_eq!(left(59), "1 min");

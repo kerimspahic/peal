@@ -278,7 +278,7 @@ fn refresh(app: &mut App) {
     let display = app
         .store
         .awake(now)
-        .map(|awake| matches!(awake, store::KeepAwake::Until(_)));
+        .map(|awake| matches!(awake, store::KeepAwake::For { .. }));
     if app.awake.as_ref().map(|held| held.display) != display {
         app.awake = None;
         app.awake = display.and_then(awake::Assertion::take);
@@ -392,13 +392,6 @@ pub fn notch_event(event: notch::Event) {
                 app.store.keep_awake(awake);
                 refresh(app);
             }),
-            // A menu tracks the mouse in a loop of its own, and its choice
-            // comes back as another notch event, so it opens out here, with
-            // nothing borrowed.
-            Some(notch::Effect::Menu(menu, under)) => {
-                let below = objc2_core_foundation::CGPoint::new(0.0, -4.0);
-                menu.popUpMenuPositioningItem_atLocation_inView(None, below, Some(&under));
-            }
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
             Some(notch::Effect::Update) => update::install(),
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),

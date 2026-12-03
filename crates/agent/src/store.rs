@@ -317,7 +317,10 @@ pub struct PanelModel {
 /// How long the Mac is kept from sleeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepAwake {
-    Until(Instant),
+    For {
+        until: Instant,
+        length: Duration,
+    },
     /// While this session works, waits or has background work.
     Session(String),
     /// While any session does.
@@ -327,7 +330,10 @@ pub enum KeepAwake {
 /// Keep awake as the toolbar shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AwakeRow {
-    Left(Duration),
+    Left {
+        left: Duration,
+        of: Duration,
+    },
     /// The session's ID, and its name.
     Session(String, String),
     Sessions,
@@ -659,7 +665,7 @@ impl Store {
             })
         };
         self.awake.as_ref().filter(|awake| match awake {
-            KeepAwake::Until(until) => now < *until,
+            KeepAwake::For { until, .. } => now < *until,
             KeepAwake::Session(id) => busy(Some(id)),
             KeepAwake::Sessions => busy(None),
         })
@@ -727,7 +733,10 @@ impl Store {
             }
         });
         let awake = self.awake(now).map(|awake| match awake {
-            KeepAwake::Until(until) => AwakeRow::Left(*until - now),
+            KeepAwake::For { until, length } => AwakeRow::Left {
+                left: *until - now,
+                of: *length,
+            },
             KeepAwake::Session(id) => {
                 let s = &self.sessions[id];
                 AwakeRow::Session(id.clone(), session_name(&s.folder, s.title.as_deref(), id))
@@ -757,7 +766,7 @@ impl Store {
             .just_done(now)
             .map(|s| (s.since + DONE_SHOWN).duration_since(now));
         let awake = match self.awake(now) {
-            Some(KeepAwake::Until(until)) => Some(*until - now),
+            Some(KeepAwake::For { until, .. }) => Some(*until - now),
             _ => None,
         };
         self.live(now)
@@ -1443,8 +1452,17 @@ mod tests {
         let mut store = Store::default();
         let t0 = Instant::now();
         let hour = Duration::from_secs(3600);
-        store.keep_awake(Some(KeepAwake::Until(t0 + hour)));
-        assert_eq!(store.panel(t0).awake, Some(AwakeRow::Left(hour)));
+        store.keep_awake(Some(KeepAwake::For {
+            until: t0 + hour,
+            length: hour,
+        }));
+        assert_eq!(
+            store.panel(t0).awake,
+            Some(AwakeRow::Left {
+                left: hour,
+                of: hour
+            })
+        );
         assert_eq!(store.next_expiry(t0), Some(hour));
         store.prune(t0 + hour);
         assert_eq!(store.awake(t0 + hour), None);
