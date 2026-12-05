@@ -216,11 +216,22 @@ pub enum Action {
     /// A saved prompt, put in the field.
     DispatchPreset(String),
     DispatchMode(usize),
+    DispatchWorktree,
     DispatchStart,
+    Run(String, RunAct),
     AwakeMenu,
     /// A keep-awake menu item: `off`, `for:<seconds>`, `all`, or
     /// `session:<id>`.
     KeepAwake(String),
+}
+
+/// What a dispatched run's buttons do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunAct {
+    Stop,
+    Terminal,
+    VsCode,
+    Reveal,
 }
 
 /// What the owner should do after an event, because it reaches outside the
@@ -245,7 +256,11 @@ pub enum Effect {
         folder: String,
         prompt: String,
         mode: &'static str,
+        /// On a branch of its own, in a worktree.
+        worktree: bool,
     },
+    /// A button of a dispatched run, by its session.
+    Run(String, RunAct),
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -288,6 +303,12 @@ fn mark(button: &NSButton, session: &str, request: Option<u64>) {
         None => session.to_string(),
     };
     let _: () = unsafe { msg_send![button, setIdentifier: &*NSString::from_str(&mark)] };
+}
+
+fn run_action(button: &NSButton, act: RunAct) {
+    if let Some((session, _)) = drawn_for(button) {
+        crate::notch_event(Event::Action(Action::Run(session, act)));
+    }
 }
 
 fn drawn_for(button: &NSButton) -> Option<(String, Option<u64>)> {
@@ -530,6 +551,26 @@ define_class!(
             if let Some(mode) = drawn_for(sender).and_then(|(index, _)| index.parse().ok()) {
                 crate::notch_event(Event::Action(Action::DispatchMode(mode)));
             }
+        }
+        #[unsafe(method(dispatchWorktree:))]
+        fn dispatch_worktree(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::DispatchWorktree));
+        }
+        #[unsafe(method(runStop:))]
+        fn run_stop(&self, sender: &NSButton) {
+            run_action(sender, RunAct::Stop);
+        }
+        #[unsafe(method(runTerminal:))]
+        fn run_terminal(&self, sender: &NSButton) {
+            run_action(sender, RunAct::Terminal);
+        }
+        #[unsafe(method(runVsCode:))]
+        fn run_vscode(&self, sender: &NSButton) {
+            run_action(sender, RunAct::VsCode);
+        }
+        #[unsafe(method(runReveal:))]
+        fn run_reveal(&self, sender: &NSButton) {
+            run_action(sender, RunAct::Reveal);
         }
         #[unsafe(method(dispatchStart:))]
         fn dispatch_start(&self, _sender: &AnyObject) {
@@ -1557,6 +1598,11 @@ impl Notch {
                 }
                 self.focus_prompt();
             }
+            Action::DispatchWorktree => {
+                self.compose.separate = !self.compose.separate;
+                self.redraw_new();
+            }
+            Action::Run(session, act) => return Some(Effect::Run(session, act)),
             Action::DispatchMode(mode) => {
                 self.compose.mode = mode;
                 self.redraw_new();
@@ -1572,6 +1618,7 @@ impl Notch {
                     folder: folder.clone(),
                     prompt: prompt.to_string(),
                     mode: crate::dispatch::MODES.get(self.compose.mode)?.1,
+                    worktree: self.compose.separate,
                 });
             }
             Action::AwakeMenu => {
@@ -2559,7 +2606,7 @@ impl Notch {
     /// Dispatch's form, in one box like a row: which project, what to do,
     /// and how much it may do without asking. Return in the field starts it.
     fn new_tab(&mut self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
-        const HEIGHT: CGFloat = 322.0;
+        const HEIGHT: CGFloat = 356.0;
         let p = self.palette;
         let typed = self
             .compose
@@ -2711,6 +2758,37 @@ impl Notch {
             rect(x0, y, inner, 16.0),
         ));
 
+        y -= 12.0 + 22.0;
+        let separate = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), rect(x0, y, 38.0, 22.0));
+        separate.setState(if self.compose.separate {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        self.target(&separate, sel!(dispatchWorktree:));
+        content.addSubview(&separate);
+        let switch_label = "Work on a separate branch";
+        let label_w = text_width(switch_label, &self.font(12.5, Weight::Regular)) + 6.0;
+        content.addSubview(&self.label(
+            switch_label,
+            12.5,
+            Weight::Regular,
+            p.primary,
+            rect(x0 + 46.0, y + 3.0, label_w, 16.0),
+        ));
+        let branch_hint = if self.compose.separate {
+            "· in a worktree, so it can't edit under your editor"
+        } else {
+            "· edits your checkout directly"
+        };
+        content.addSubview(&self.label(
+            branch_hint,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(x0 + 46.0 + label_w, y + 3.5, inner - 46.0 - label_w, 16.0),
+        ));
+
         y -= 12.0 + 30.0;
         let start = self.pill_button(
             "Start  ↩",
@@ -2741,7 +2819,100 @@ impl Notch {
             ));
         }
         self.compose.prompt = Some(field);
-        top - HEIGHT - 10.0
+        self.run_history(content, left, width, top - HEIGHT - 10.0)
+    }
+
+    /// Recent dispatched runs under the form, each with its way back in.
+    fn run_history(
+        &self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        mut y: CGFloat,
+    ) -> CGFloat {
+        const SHOWN: usize = 5;
+        let p = self.palette;
+        let runs = &self.panel_model.runs;
+        if runs.is_empty() {
+            return y;
+        }
+        y -= 4.0 + 14.0;
+        content.addSubview(&self.heading("Recent", rect(left + 4.0, y, width, 14.0)));
+        y -= 6.0;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for run in runs.iter().take(SHOWN) {
+            y -= 34.0;
+            content.addSubview(&self.box_view(
+                rect(left, y, width, 30.0),
+                p.row,
+                10.0_f64.min(p.row_radius),
+            ));
+            let running = run.ended.is_none();
+            let status = if running {
+                "Working".to_string()
+            } else {
+                let ago = Duration::from_secs(now.saturating_sub(run.ended.unwrap_or(run.started)));
+                let ago = panel_view::age(ago);
+                let what = if run.stopped { "Stopped" } else { "Done" };
+                if ago == "just now" {
+                    format!("{what} just now")
+                } else {
+                    format!("{what} {ago} ago")
+                }
+            };
+            // The way back in: Stop while it runs, then Terminal and VS Code.
+            let mut x = left + width - 8.0;
+            let buttons: &[(&str, Sel)] = if running {
+                &[("Stop", sel!(runStop:))]
+            } else {
+                &[
+                    ("VS Code", sel!(runVsCode:)),
+                    ("Terminal", sel!(runTerminal:)),
+                ]
+            };
+            let small = self.font(11.5, Weight::Semibold);
+            for (title, action) in buttons {
+                let button_w = text_width(title, &small) + 20.0;
+                x -= button_w;
+                let button = self.pill_button(
+                    title,
+                    *action,
+                    Some(p.inset.into()),
+                    p.primary,
+                    rect(x, y + 4.0, button_w, 22.0),
+                );
+                button.setFont(Some(&small));
+                mark(&button, &run.session, None);
+                content.addSubview(&button);
+                x -= 4.0;
+            }
+            let status_w = text_width(&status, &self.font(11.5, Weight::Regular)) + 6.0;
+            x -= status_w + 4.0;
+            let state = self.label(
+                &status,
+                11.5,
+                Weight::Regular,
+                p.secondary,
+                rect(x, y + 7.0, status_w, 16.0),
+            );
+            state.setAlignment(NSTextAlignment::Right);
+            content.addSubview(&state);
+            let name = format!(
+                "{} · {}",
+                crate::store::project_name(&run.project),
+                run.prompt.lines().next().unwrap_or_default()
+            );
+            content.addSubview(&self.label(
+                &name,
+                12.5,
+                Weight::Semibold,
+                p.primary,
+                rect(left + 10.0, y + 7.0, x - left - 16.0, 16.0),
+            ));
+        }
+        y - 4.0
     }
 
     /// A section heading in a box: small capitals, as the panel's other
@@ -3172,6 +3343,7 @@ impl Notch {
                     + 8.0
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
                     + approval_height(row)
+                    + run_bar_height(row)
                     + if row.loses.is_some() { LOSES_LINE } else { 0.0 }
                     + if row.covers.is_some() {
                         LOSES_LINE
@@ -3216,7 +3388,7 @@ impl Notch {
                     scrolled.push((key, scroll.clone()));
                 }
             }
-            height += approval_height(row);
+            height += approval_height(row) + run_bar_height(row);
             if row.loses.is_some() {
                 height += LOSES_LINE;
             }
@@ -3365,6 +3537,26 @@ impl Notch {
             layer.setBorderColor(Some(&rgb(p.waiting)));
         }
         view.addSubview(&glyph);
+        // Started from the notch: a small arrow on the glyph's corner.
+        if row.run.is_some() {
+            let badge = self.box_view(
+                rect(14.0 + 32.0 - 10.0, h - 13.0 - 32.0 - 3.0, 14.0, 14.0),
+                Fill::from(p.primary),
+                7.0,
+            );
+            badge.addSubview(&self.label(
+                "↗",
+                9.5,
+                Weight::Bold,
+                0x000000,
+                rect(0.5, 0.0, 14.0, 13.0),
+            ));
+            if let Some(layer) = badge.layer() {
+                layer.setBorderWidth(1.5);
+                layer.setBorderColor(Some(&rgb(0x000000)));
+            }
+            view.addSubview(&badge);
+        }
 
         let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
         let text_w = w - 56.0 - 14.0 - button_width;
@@ -3398,6 +3590,40 @@ impl Notch {
 
         let mut bottom = 12.0;
         let cut = detail.as_ref().is_some_and(|detail| detail.too_long);
+        if let Some(run) = row.run.as_ref().filter(|_| row.approval.is_none()) {
+            let mut x = 56.0;
+            let buttons: Vec<(&str, Sel, bool)> = if run.running {
+                vec![("Stop", sel!(runStop:), false)]
+            } else {
+                vec![
+                    ("Continue in Terminal", sel!(runTerminal:), true),
+                    ("Open in VS Code", sel!(runVsCode:), false),
+                    (
+                        if run.branch.is_some() {
+                            "Show the branch"
+                        } else {
+                            "Show the folder"
+                        },
+                        sel!(runReveal:),
+                        false,
+                    ),
+                ]
+            };
+            for (title, action, filled) in buttons {
+                let button_w = text_width(title, &self.font(13.0, Weight::Semibold)) + 28.0;
+                let button = self.pill_button(
+                    title,
+                    action,
+                    Some(if filled { p.allow } else { p.raised.into() }),
+                    if filled { p.allow_text } else { p.primary },
+                    rect(x, bottom, button_w, 30.0),
+                );
+                mark(&button, &row.id, None);
+                view.addSubview(&button);
+                x += button_w + 6.0;
+            }
+            bottom += 40.0;
+        }
         if let (Some(approval), Some(ask)) = (&row.approval, &row.ask) {
             bottom = self.ask_bar(&view, row, ask, approval, w, bottom);
         }
@@ -3719,6 +3945,12 @@ impl Notch {
                 row.background
                     .iter()
                     .map(|n| (n.as_str(), ChipMark::Working)),
+            )
+            .chain(
+                row.run
+                    .iter()
+                    .filter_map(|run| run.branch.as_deref())
+                    .map(|branch| (branch, ChipMark::None)),
             )
             .map(|(text, mark)| {
                 let room = match mark {
@@ -4868,6 +5100,15 @@ fn approval_height(row: &RowView) -> CGFloat {
     }
 }
 
+/// A dispatched session's buttons, when it isn't waiting on you.
+fn run_bar_height(row: &RowView) -> CGFloat {
+    if row.run.is_some() && row.approval.is_none() {
+        40.0
+    } else {
+        0.0
+    }
+}
+
 /// What a chip shows before its text.
 #[derive(Clone, Copy)]
 enum ChipMark<'a> {
@@ -4884,14 +5125,28 @@ const CONTEXT_RING: CGFloat = 9.0;
 const CONTEXT_WARN: f64 = 0.8;
 
 /// What the New session tab has picked and typed.
-#[derive(Default)]
 struct Compose {
     projects: Vec<String>,
     project: usize,
     mode: usize,
+    /// Run on a branch of its own, in a worktree.
+    separate: bool,
     prompt: Option<Retained<NSTextField>>,
     /// Why the last start failed.
     error: Option<String>,
+}
+
+impl Default for Compose {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            project: 0,
+            mode: 0,
+            separate: true,
+            prompt: None,
+            error: None,
+        }
+    }
 }
 
 /// The prompts most worth a click, offered under the field.

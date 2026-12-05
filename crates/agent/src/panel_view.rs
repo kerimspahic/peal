@@ -33,6 +33,14 @@ pub enum Tone {
     Green,
 }
 
+/// A dispatched session's own part of its row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunView {
+    pub running: bool,
+    pub stopped: bool,
+    pub branch: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
     /// The session's ID, so a row that's new since the last build can slide in.
@@ -71,6 +79,8 @@ pub struct RowView {
     pub ask: Option<Ask>,
     /// What else Allow always would allow, under the buttons.
     pub covers: Option<String>,
+    /// Started from the notch.
+    pub run: Option<RunView>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -193,6 +203,15 @@ fn row(session: &SessionRow) -> RowView {
             Tone::Green,
             None,
         ),
+        SessionState::Finished if session.run.as_ref().is_some_and(|run| run.stopped) => (
+            if age == "just now" {
+                "Stopped just now".to_string()
+            } else {
+                format!("Stopped {age} ago")
+            },
+            Tone::Grey,
+            None,
+        ),
         SessionState::Finished => (
             if age == "just now" {
                 "Finished just now".to_string()
@@ -223,8 +242,15 @@ fn row(session: &SessionRow) -> RowView {
         detail,
         open_label: session.host.as_deref().map(open_label),
         request: session.request,
-        compact: session.state == SessionState::Finished,
+        // A dispatched session keeps its full row: its buttons are the way
+        // back into it.
+        compact: session.state == SessionState::Finished && session.run.is_none(),
         ask: session.ask.clone(),
+        run: session.run.as_ref().map(|run| RunView {
+            running: run.ended.is_none(),
+            stopped: run.stopped,
+            branch: run.branch.clone(),
+        }),
         covers: (session.covers > 0)
             .then(|| session.guard.as_ref()?.always.clone())
             .flatten()
@@ -512,6 +538,7 @@ mod tests {
             ask: None,
             covers: 0,
             ruled: None,
+            run: None,
             approval: None,
             request: None,
             waits: 1,
