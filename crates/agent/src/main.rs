@@ -74,6 +74,8 @@ struct App {
     awake: Option<awake::Assertion>,
     /// Whether Peal last switched lid-closed sleep off.
     lid_applied: bool,
+    /// Dispatched runs, newest first, as the history file keeps them.
+    runs: Vec<dispatch::Run>,
     /// The battery warnings already given this discharge.
     warned_low: bool,
     warned_floor: bool,
@@ -110,6 +112,15 @@ fn main() {
         update: None,
         awake: None,
         lid_applied: false,
+        // A run still open from before a restart can't be stopped or
+        // followed any more: it counts as ended.
+        runs: dispatch::history()
+            .into_iter()
+            .map(|mut run| {
+                run.ended = run.ended.or(Some(run.started));
+                run
+            })
+            .collect(),
         warned_low: false,
         warned_floor: false,
     }));
@@ -122,6 +133,7 @@ fn main() {
     with_app(|app| {
         app.store.set_lid(store::Lid::Off, lid_ready);
         app.store.set_power(power::read());
+        app.store.set_runs(app.runs.clone());
     });
     power::watch(power_changed);
     // A window ordered in before the app finishes launching never joins other
@@ -406,15 +418,46 @@ pub fn notch_event(event: notch::Event) {
                 folder,
                 prompt,
                 mode,
+                worktree,
             }) => {
-                let result = dispatch::start(&folder, &prompt, mode)
+                let result = dispatch::start(&folder, &prompt, mode, worktree, dispatch_ended)
                     .map_err(|err| format!("Couldn't start it: {err}"));
                 with_app(|app| {
-                    if let Some(notch) = &mut app.notch {
-                        notch.dispatched(result);
+                    if let Ok(run) = &result {
+                        app.runs.insert(0, run.clone());
+                        dispatch::save_history(&app.runs);
+                        app.store.set_runs(app.runs.clone());
                     }
+                    if let Some(notch) = &mut app.notch {
+                        notch.dispatched(result.map(|_| ()));
+                    }
+                    refresh(app);
                 });
             }
+            Some(notch::Effect::Run(session, act)) => with_app(|app| {
+                let Some(run) = app.runs.iter_mut().find(|run| run.session == session) else {
+                    return;
+                };
+                match act {
+                    notch::RunAct::Stop => {
+                        if dispatch::stop(&session) {
+                            run.stopped = true;
+                        }
+                    }
+                    notch::RunAct::Terminal => {
+                        let _ = dispatch::continue_in_terminal(run);
+                    }
+                    notch::RunAct::VsCode => notifier::activate(&banner::Activate {
+                        bundle_id: "com.microsoft.VSCode".into(),
+                        folder: Some(run.dir.clone()),
+                        session: Some(run.session.clone()),
+                    }),
+                    notch::RunAct::Reveal => dispatch::reveal(run),
+                }
+                dispatch::save_history(&app.runs);
+                app.store.set_runs(app.runs.clone());
+                refresh(app);
+            }),
             Some(notch::Effect::AddAwake(more)) => with_app(|app| {
                 app.store.add_awake(more);
                 refresh(app);
@@ -525,6 +568,22 @@ fn power_changed() {
                 }),
             );
         }
+        refresh(app);
+    });
+}
+
+/// A dispatched run's process exited, on its own or after Stop.
+fn dispatch_ended(session: String) {
+    with_app(|app| {
+        if let Some(run) = app.runs.iter_mut().find(|run| run.session == session) {
+            run.ended = Some(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs()),
+            );
+        }
+        dispatch::save_history(&app.runs);
+        app.store.set_runs(app.runs.clone());
         refresh(app);
     });
 }

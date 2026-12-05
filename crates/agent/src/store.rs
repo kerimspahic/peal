@@ -9,6 +9,7 @@ use peal_proto::APPROVAL_WAIT;
 
 use crate::claude::{Activity, Ask, Call, Hold, Subagent};
 use crate::config::Rule;
+use crate::dispatch::Run;
 use crate::guard::Lane;
 
 /// A working session that has gone quiet this long is assumed dead (a crash
@@ -251,6 +252,8 @@ pub struct SessionRow {
     pub covers: usize,
     /// The rule that let this session go on without a click, lately.
     pub ruled: Option<String>,
+    /// Started from the notch: the run it is.
+    pub run: Option<Run>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -341,6 +344,8 @@ pub struct PanelModel {
     /// Whether Peal may switch lid-closed sleep without asking.
     pub lid_ready: bool,
     pub power: Power,
+    /// Dispatched runs, newest first.
+    pub runs: Vec<Run>,
 }
 
 /// Whether keep awake holds with the lid closed too. macOS sleeps on a
@@ -410,6 +415,7 @@ pub struct Store {
     lid: Lid,
     lid_ready: bool,
     power: Power,
+    runs: Vec<Run>,
 }
 
 impl Store {
@@ -800,6 +806,10 @@ impl Store {
         self.lid_ready = ready;
     }
 
+    pub fn set_runs(&mut self, runs: Vec<Run>) {
+        self.runs = runs;
+    }
+
     pub fn set_power(&mut self, power: Power) {
         self.power = power;
     }
@@ -889,6 +899,7 @@ impl Store {
                     .front(now)
                     .and_then(|wait| wait.guard.as_ref()?.always.as_deref())
                     .map_or(0, |rule| self.covered(id, &s.folder, rule)),
+                run: self.runs.iter().find(|run| run.session == *id).cloned(),
                 ruled: s
                     .ruled
                     .as_ref()
@@ -942,6 +953,7 @@ impl Store {
             lid: self.lid,
             lid_ready: self.lid_ready,
             power: self.power,
+            runs: self.runs.clone(),
         }
     }
 
