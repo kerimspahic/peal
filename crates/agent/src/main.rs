@@ -1,6 +1,7 @@
 mod awake;
 mod banner;
 mod claude;
+mod compact;
 mod config;
 mod dispatch;
 mod guard;
@@ -965,7 +966,10 @@ fn prepare(message: Message) -> Prepared {
             call: claude::call(&payload),
             // The payload's is the model the session started on; the
             // transcript's is the one answering now.
-            context: reply.as_ref().and_then(|reply| reply.context),
+            // Against the window Claude Code compacts this session at.
+            context: reply
+                .as_ref()
+                .and_then(|reply| Some((reply.context?, compact::window(&reply.model, &folder)))),
             model: reply
                 .map(|reply| reply.model)
                 .or_else(|| field("model").map(String::from)),
