@@ -143,6 +143,25 @@ it may do without asking (Ask first, Accept edits, or Plan only). It runs
 other session. Its approvals come to the notch; there is no editor behind
 it, so a request nobody answers in time is denied.
 
+**Work on a separate branch** (on by default) runs it in a git worktree on a
+new `peal/…` branch from your current commit, so it can't edit files under
+your open editor. A dispatched session's row has an arrow on its glyph and its
+branch as a chip: **Stop** while it works, then **Continue in Terminal**
+(`claude --resume` in its folder), **Open in VS Code** and **Show the branch**.
+The tab lists your recent runs under the form.
+
+### Questions, plans and context
+
+When Claude asks a multiple-choice question, its options are buttons in the
+row. A finished plan shows in the row with **Approve**, **Approve, accept
+edits** and **Keep planning**. Either way the editor's own prompt still works,
+and whichever answers first wins.
+
+Each session's model chip has a ring for how full its context is, measured
+against the point where Claude Code compacts it: the `autoCompactWindow` you
+set with `/autocompact`, or the window Claude Code picks for the model. It
+turns clay past 80%.
+
 ### Keep awake
 
 The cup beside the settings gear keeps the Mac awake: for 15 minutes to 8
@@ -182,6 +201,9 @@ for Allow or Deny.
 - **Nothing is allowed unseen unless you choose it.** A command too long to
   show in full can only be denied from the notch. Guard (below) allows a lane
   unasked only if you set that lane to Allow; out of the box, every lane asks.
+- **Always says what else it allows.** When the rule Always would save also
+  covers another session's waiting request, the row says so before you press
+  it, and a row that a rule let go on says "allowed by" that rule.
 - **Held requests let go on their own.** A held request is released as soon as
   its tool call runs (you allowed it in the editor), its agent moves on (you
   denied it), or the session stops or ends.
