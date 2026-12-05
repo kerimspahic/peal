@@ -38,8 +38,13 @@ Past the phases, each release adds to what's built:
 - **0.4.1:** keep awake never grows the notch: with nothing else showing it
   takes the wings, the steaming cup on the left and the minutes left on the
   right, with the countdown along the right wing's edge.
+- **0.5:** questions and plans answered from the notch; a context ring in
+  each session's model chip, against where Claude Code compacts; Always
+  says what else its rule allows; Dispatch gets its own branch, Stop,
+  Continue in Terminal, Open in VS Code and a history; releases can be
+  signed with one certificate so macOS keeps Peal's permissions.
 - **Next:** the activity trail (last five calls) and plan progress in an
-  opened row, then questions and plans from the notch after a spike.
+  opened row, Allow all alike, then slow commands and wake me when done.
 
 ## 0. Skeleton (done)
 
