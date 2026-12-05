@@ -234,7 +234,7 @@ fn row(session: &SessionRow) -> RowView {
         },
         context: session
             .context
-            .map(|used| context_left(session.model.as_deref(), used)),
+            .map(|(used, window)| context_left(used, window)),
         background: (session.background > 0)
             .then(|| format!("{} in background", session.background)),
         status,
@@ -382,42 +382,13 @@ fn clock(time: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-/// How many tokens a model's context holds, as Claude Code itself reports
-/// it (`modelUsage.contextWindow` in a headless run's result, checked
-/// 2026-12-05): every generation 5 model (Opus, Sonnet, Haiku and Fable 5)
-/// and Opus 4.8 hold a million; Haiku 4.5 and the other generation 4
-/// models 200,000; `[1m]` asks for the million.
-fn context_window(model: Option<&str>) -> u64 {
-    let Some(model) = model else {
-        return 200_000;
-    };
-    if model.contains("[1m]") {
-        return 1_000_000;
-    }
-    let id = model.split('[').next().unwrap_or(model);
-    let rest = id.strip_prefix("claude-").unwrap_or(id);
-    // `opus-5-5`, `fable-5-2`, `opus-4-8`: the family, then the version.
-    let mut parts = rest.split('-');
-    let family = parts.next().unwrap_or_default();
-    let major: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let minor: u32 = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    if major >= 5 || (family == "opus" && major == 4 && minor >= 8) {
-        1_000_000
-    } else {
-        200_000
-    }
-}
-
-/// How full a session's context is, and the tooltip that says so. A
-/// context already past a model's window must be on the larger one.
-pub fn context_left(model: Option<&str>, used: u64) -> (f64, String) {
-    let mut window = context_window(model);
-    if used > window {
-        window = 1_000_000;
-    }
+/// How full a session's context is against the window Claude Code
+/// compacts it at, and the tooltip that says so.
+pub fn context_left(used: u64, window: u64) -> (f64, String) {
+    let window = window.max(1);
     let share = (used as f64 / window as f64).clamp(0.0, 1.0);
     let tip = format!(
-        "Context {}% used: {}k of {}k tokens",
+        "Context {}% used: {}k of the {}k it compacts at",
         (share * 100.0).round(),
         used / 1000,
         window / 1000
@@ -493,23 +464,11 @@ pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn context_goes_by_the_window_claude_code_reports() {
-        let (share, tip) = context_left(Some("claude-opus-5-5"), 250_000);
-        assert_eq!(share, 0.25);
-        assert_eq!(tip, "Context 25% used: 250k of 1000k tokens");
-        // As Claude Code's own modelUsage reported each window.
-        for model in [
-            "claude-sonnet-5-5",
-            "claude-haiku-5-5",
-            "claude-fable-5-2",
-            "claude-opus-4-8",
-        ] {
-            assert_eq!(context_window(Some(model)), 1_000_000, "{model}");
-        }
-        assert_eq!(context_window(Some("claude-haiku-4-5")), 200_000);
-        assert_eq!(context_window(Some("claude-sonnet-4-5[1m]")), 1_000_000);
-        assert_eq!(context_left(Some("claude-haiku-4-5"), 100_000).0, 0.5);
-        assert_eq!(context_left(Some("claude-haiku-4-5"), 300_000).0, 0.3);
+    fn context_is_a_share_of_the_window_it_compacts_at() {
+        let (share, tip) = context_left(300_000, 400_000);
+        assert_eq!(share, 0.75);
+        assert_eq!(tip, "Context 75% used: 300k of the 400k it compacts at");
+        assert_eq!(context_left(500_000, 400_000).0, 1.0);
     }
 
     #[test]

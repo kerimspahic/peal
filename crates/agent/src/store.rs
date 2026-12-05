@@ -59,9 +59,9 @@ pub struct SessionEvent {
     pub call: Option<Call>,
     /// `None` keeps the last one.
     pub model: Option<String>,
-    /// Tokens in the main agent's context at its latest reply; `None` keeps
-    /// the last count.
-    pub context: Option<u64>,
+    /// Tokens in the main agent's context at its latest reply, and the
+    /// window it compacts at; `None` keeps the last.
+    pub context: Option<(u64, u64)>,
     pub subagent: Option<Subagent>,
     /// A question or plan the notch can answer.
     pub ask: Option<Ask>,
@@ -127,7 +127,7 @@ struct Session {
     /// Background tasks running, as the last `Stop` or `SubagentStop` listed
     /// them.
     background: usize,
-    context: Option<u64>,
+    context: Option<(u64, u64)>,
     /// Allow always saved a rule that covered this session's request too,
     /// and when.
     ruled: Option<(String, Instant)>,
@@ -140,7 +140,7 @@ impl Session {
         model: Option<String>,
         subagent: Option<Subagent>,
         background: Option<usize>,
-        context: Option<u64>,
+        context: Option<(u64, u64)>,
         now: Instant,
     ) {
         self.model = model.or(self.model.take());
@@ -236,8 +236,9 @@ pub struct SessionRow {
     pub subagents: usize,
     /// Background tasks, such as a shell command or a monitor, still running.
     pub background: usize,
-    /// Tokens in the main agent's context at its latest reply.
-    pub context: Option<u64>,
+    /// Tokens in the main agent's context at its latest reply, and the
+    /// window it compacts at.
+    pub context: Option<(u64, u64)>,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
     /// The request Allow and Deny would answer.
