@@ -68,13 +68,19 @@ pub struct Notify {
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(240);
 pub const APPROVAL_HOOK_TIMEOUT_SECS: u64 = 300;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Decision {
     Allow,
     /// Allow, and save the rule `always_suggestion` picks.
     AllowAlways,
     Deny,
+    /// A question answered: each question's text, and the label picked.
+    Answer(std::collections::BTreeMap<String, String>),
+    /// A plan approved, with the session switched to accepting edits.
+    AllowAcceptEdits,
+    /// A plan sent back to keep planning.
+    KeepPlanning,
 }
 
 /// The "don't ask again" Claude Code offers for a `PermissionRequest` that

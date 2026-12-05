@@ -41,9 +41,25 @@ pub fn session_title(transcript: impl BufRead) -> Option<String> {
 /// result) gives `None`, and the caller keeps the model it had.
 const TAIL: u64 = 64 * 1024;
 
-/// The model behind the latest reply of the main agent, so it follows
-/// `/model`. Subagents' replies (sidechains) can use another model.
-pub fn model(mut transcript: impl Read + Seek) -> Option<String> {
+/// The main agent's latest reply: the model behind it, so it follows
+/// `/model`, and how much of the context it carried.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub model: String,
+    /// Tokens the request held: fresh input plus what came from and went
+    /// into the cache. `None` when the reply has no usage.
+    pub context: Option<u64>,
+}
+
+/// The model behind the latest reply of the main agent.
+#[cfg(test)]
+pub fn model(transcript: impl Read + Seek) -> Option<String> {
+    latest(transcript).map(|reply| reply.model)
+}
+
+/// The main agent's latest real reply. Subagents' replies (sidechains) can
+/// use another model and another context.
+pub fn latest(mut transcript: impl Read + Seek) -> Option<Reply> {
     let len = transcript.seek(SeekFrom::End(0)).ok()?;
     let start = len.saturating_sub(TAIL);
     transcript.seek(SeekFrom::Start(start)).ok()?;
@@ -61,10 +77,18 @@ pub fn model(mut transcript: impl Read + Seek) -> Option<String> {
         .filter_map(parse)
         .filter(|entry| entry["isSidechain"] != true)
         .find_map(|entry| {
-            string(&entry["message"]["model"])
+            let message = &entry["message"];
+            let model = string(&message["model"])
                 // Claude Code's own messages, such as an API error, say
                 // `<synthetic>`.
-                .filter(|model| !model.starts_with('<'))
+                .filter(|model| !model.starts_with('<'))?;
+            let usage = &message["usage"];
+            let context = usage["input_tokens"].as_u64().map(|input| {
+                input
+                    + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
+                    + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+            });
+            Some(Reply { model, context })
         })
 }
 

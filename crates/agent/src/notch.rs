@@ -45,10 +45,10 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
-use crate::claude::Kind;
+use crate::claude::{Ask, Kind};
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
-use crate::panel_view::{self, MusicView, PanelView, RowView, Tab, Tone};
+use crate::panel_view::{self, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
 use crate::store::{
     AwakeRow, KeepAwake, Left, Lid, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
 };
@@ -104,6 +104,9 @@ const COUNTDOWN_HEIGHT: CGFloat = 2.0;
 const ROW_STAGGER: f64 = 0.03;
 /// Long enough to cross the gap between the wing and the opening panel.
 const CLOSE_DELAY: Duration = Duration::from_millis(350);
+/// After a click shrank the panel away from the cursor: long enough to see
+/// what the click did.
+const SHRUNK_CLOSE_DELAY: Duration = Duration::from_millis(1600);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
 const CANVAS_HEIGHT: CGFloat = 720.0;
 /// Comfortably wider than the rim Liquid Glass draws at its own edge.
@@ -183,6 +186,10 @@ pub enum Action {
     Allow(String, u64),
     AllowAlways(String, u64),
     Deny(String, u64),
+    /// A question's option, by its place.
+    AnswerQuestion(String, u64, usize),
+    ApproveAcceptEdits(String, u64),
+    KeepPlanning(String, u64),
     PlayPause,
     Next,
     Previous,
@@ -461,6 +468,25 @@ define_class!(
                 crate::notch_event(Event::Action(Action::AllowAlways(session, request)));
             }
         }
+        #[unsafe(method(answerQuestion:))]
+        fn answer_question(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                let option = sender.tag().max(0) as usize;
+                crate::notch_event(Event::Action(Action::AnswerQuestion(session, request, option)));
+            }
+        }
+        #[unsafe(method(approveAcceptEdits:))]
+        fn approve_accept_edits(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::ApproveAcceptEdits(session, request)));
+            }
+        }
+        #[unsafe(method(keepPlanning:))]
+        fn keep_planning(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::KeepPlanning(session, request)));
+            }
+        }
         #[unsafe(method(deny:))]
         fn deny(&self, sender: &NSButton) {
             if let Some((session, Some(request))) = drawn_for(sender) {
@@ -706,6 +732,9 @@ pub struct Notch {
     body: Body,
     inside: bool,
     hover: u64,
+    /// When something in the panel was last clicked: what it changes can
+    /// shrink the panel out from under a cursor that hasn't moved.
+    acted: Option<Instant>,
     arrival: u64,
     /// When the arrival folds, and since when hovering has held it down.
     arrival_due: Instant,
@@ -914,6 +943,7 @@ impl Notch {
             body,
             inside: false,
             hover: 0,
+            acted: None,
             arrival: 0,
             arrival_due: Instant::now(),
             arrival_held: None,
@@ -1017,7 +1047,17 @@ impl Notch {
                 self.inside = false;
                 self.hover = token();
                 let hover = self.hover;
-                self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
+                // Just after a click the panel may have shrunk away from a
+                // still cursor: give the change a moment to be seen.
+                let delay = if self
+                    .acted
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+                {
+                    SHRUNK_CLOSE_DELAY
+                } else {
+                    CLOSE_DELAY
+                };
+                self.after(delay, Event::CloseIfOutside(hover));
                 self.release_arrival();
             }
             Event::Clicked => {
@@ -1394,6 +1434,10 @@ impl Notch {
             KEY_RETURN | KEY_ENTER => {
                 let selected = self.selection()?;
                 let request = self.selected.as_ref()?.1?;
+                // A question has no answer Return could stand for.
+                if matches!(self.row(&selected)?.ask, Some(Ask::Question { .. })) {
+                    return None;
+                }
                 let effect = self.answer(&selected, request, Decision::Allow);
                 // The model is from before the answer: the same session
                 // still waiting on another call counts too.
@@ -1411,6 +1455,7 @@ impl Notch {
     }
 
     fn act(&mut self, action: Action) -> Option<Effect> {
+        self.acted = Some(Instant::now());
         match action {
             Action::ShowClaude => self.open(Some(Tab::Claude)),
             Action::ShowMusic => self.open(Some(Tab::Music)),
@@ -1434,6 +1479,20 @@ impl Notch {
                 return self.answer(&id, request, Decision::AllowAlways);
             }
             Action::Deny(id, request) => return self.answer(&id, request, Decision::Deny),
+            Action::AnswerQuestion(id, request, option) => {
+                let Some(Ask::Question { question, options }) = &self.row(&id)?.ask else {
+                    return None;
+                };
+                let (label, _) = options.get(option)?;
+                let answers = [(question.clone(), label.clone())].into();
+                return self.answer(&id, request, Decision::Answer(answers));
+            }
+            Action::ApproveAcceptEdits(id, request) => {
+                return self.answer(&id, request, Decision::AllowAcceptEdits);
+            }
+            Action::KeepPlanning(id, request) => {
+                return self.answer(&id, request, Decision::KeepPlanning);
+            }
             Action::PlayPause => return Some(Effect::Spotify("playpause")),
             Action::Next => return Some(Effect::Spotify("next track")),
             Action::Previous => return Some(Effect::Spotify("previous track")),
@@ -3112,8 +3171,13 @@ impl Notch {
                 ROW_HEAD
                     + 8.0
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
-                    + if row.approval.is_some() { 44.0 } else { 0.0 }
+                    + approval_height(row)
                     + if row.loses.is_some() { LOSES_LINE } else { 0.0 }
+                    + if row.covers.is_some() {
+                        LOSES_LINE
+                    } else {
+                        0.0
+                    }
             })
             .sum::<CGFloat>()
             + if view.more > 0 { 16.0 } else { 0.0 };
@@ -3152,10 +3216,11 @@ impl Notch {
                     scrolled.push((key, scroll.clone()));
                 }
             }
-            if row.approval.is_some() {
-                height += 44.0;
-            }
+            height += approval_height(row);
             if row.loses.is_some() {
+                height += LOSES_LINE;
+            }
+            if row.covers.is_some() {
                 height += LOSES_LINE;
             }
             y -= height;
@@ -3333,7 +3398,10 @@ impl Notch {
 
         let mut bottom = 12.0;
         let cut = detail.as_ref().is_some_and(|detail| detail.too_long);
-        if let Some(approval) = &row.approval {
+        if let (Some(approval), Some(ask)) = (&row.approval, &row.ask) {
+            bottom = self.ask_bar(&view, row, ask, approval, w, bottom);
+        }
+        if let Some(approval) = row.approval.as_ref().filter(|_| row.ask.is_none()) {
             // Deny is safe whatever the command says; Allow only for what
             // you can read. Allow is the one filled thing in the row.
             let deny_x = if cut {
@@ -3434,6 +3502,16 @@ impl Notch {
             ));
             bottom += LOSES_LINE;
         }
+        if let Some(covers) = &row.covers {
+            view.addSubview(&self.label(
+                covers,
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(60.0, bottom, w - 60.0 - 14.0, 16.0),
+            ));
+            bottom += LOSES_LINE;
+        }
         if let Some(detail) = detail {
             let code_w = w - 56.0 - 14.0;
             let code = self.box_view(
@@ -3463,6 +3541,114 @@ impl Notch {
             view.addSubview(&button);
         }
         view
+    }
+
+    /// A question's options, one button each, or a plan's three answers, in
+    /// place of Allow and Deny; the time left stays at the bottom right.
+    /// Returns the new bottom.
+    fn ask_bar(
+        &self,
+        view: &NSView,
+        row: &RowView,
+        ask: &Ask,
+        approval: &ApprovalView,
+        w: CGFloat,
+        mut bottom: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let left_w = text_width(&approval.left, &self.font(12.0, Weight::Regular)) + 6.0;
+        let left_x = w - 14.0 - 22.0 - left_w;
+        let time_left = |y: CGFloat| {
+            let left = self.label(
+                &approval.left,
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left_x, y + 8.0, left_w, 16.0),
+            );
+            left.setAlignment(NSTextAlignment::Right);
+            view.addSubview(&left);
+            view.addSubview(&self.countdown_ring(
+                approval.fraction,
+                approval.seconds,
+                rect(w - 14.0 - 14.0, y + 9.0, 14.0, 14.0),
+            ));
+        };
+        match ask {
+            Ask::Question { options, .. } => {
+                time_left(bottom - 4.0);
+                view.addSubview(&self.label(
+                    "Pick an answer, or answer in the editor",
+                    12.0,
+                    Weight::Regular,
+                    p.secondary,
+                    rect(60.0, bottom + 4.0, left_x - 72.0, 16.0),
+                ));
+                bottom += QUESTION_FOOT;
+                let font = self.font(12.5, Weight::Semibold);
+                for (index, (label, description)) in options.iter().enumerate().rev() {
+                    let title = if description.is_empty() {
+                        label.clone()
+                    } else {
+                        format!("{label}  ·  {description}")
+                    };
+                    let option = self.pill_button(
+                        &title,
+                        sel!(answerQuestion:),
+                        Some(p.inset.into()),
+                        p.primary,
+                        rect(56.0, bottom, w - 56.0 - 14.0, OPTION_HEIGHT),
+                    );
+                    option.setFont(Some(&font));
+                    option.setAlignment(NSTextAlignment::Left);
+                    if let Some(layer) = option.layer() {
+                        layer.setCornerRadius(10.0_f64.min(p.row_radius));
+                    }
+                    if let Some(cell) = option.cell() {
+                        cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                    }
+                    option.setTag(index as isize);
+                    mark(&option, &row.id, row.request);
+                    view.addSubview(&option);
+                    bottom += OPTION_HEIGHT + OPTION_GAP;
+                }
+                bottom + 4.0
+            }
+            Ask::Plan(_) => {
+                let approve = self.pill_button(
+                    "Approve  ↩",
+                    sel!(allow:),
+                    Some(p.allow),
+                    p.allow_text,
+                    rect(56.0, bottom, 104.0, 32.0),
+                );
+                mark(&approve, &row.id, row.request);
+                view.addSubview(&approve);
+                let edits_title = "Approve, accept edits";
+                let edits_w = text_width(edits_title, &self.font(13.0, Weight::Semibold)) + 28.0;
+                let edits = self.pill_button(
+                    edits_title,
+                    sel!(approveAcceptEdits:),
+                    Some(p.raised.into()),
+                    p.primary,
+                    rect(164.0, bottom, edits_w, 32.0),
+                );
+                mark(&edits, &row.id, row.request);
+                view.addSubview(&edits);
+                let keep_x = 164.0 + edits_w + 4.0;
+                let keep = self.pill_button(
+                    "Keep planning",
+                    sel!(keepPlanning:),
+                    None,
+                    p.secondary,
+                    rect(keep_x, bottom, (left_x - 8.0 - keep_x).min(120.0), 32.0),
+                );
+                mark(&keep, &row.id, row.request);
+                view.addSubview(&keep);
+                time_left(bottom);
+                bottom + 44.0
+            }
+        }
     }
 
     /// A finished session on one line: glyph, name, title, and the status
@@ -3516,18 +3702,34 @@ impl Notch {
     fn name_line(&self, view: &NSView, row: &RowView, frame: CGRect) {
         let p = self.palette;
         let font = self.font(11.0, Weight::Semibold);
-        let mut chips: Vec<(&str, bool, CGFloat)> = row
+        // The model chip carries how full the context is, as a ring.
+        let model_mark = row.context.as_ref().map_or(ChipMark::None, |(share, tip)| {
+            ChipMark::Context(*share, tip)
+        });
+        let mut chips: Vec<(&str, ChipMark, CGFloat)> = row
             .model
             .iter()
-            .map(|model| (model.as_str(), false))
-            .chain(row.subagents.iter().map(|n| (n.as_str(), true)))
-            .chain(row.background.iter().map(|n| (n.as_str(), true)))
-            .map(|(text, ring)| {
-                let mark = if ring { DOT + 5.0 } else { 0.0 };
-                (text, ring, 7.0 + mark + text_width(text, &font) + 7.0)
+            .map(|model| (model.as_str(), model_mark))
+            .chain(
+                row.subagents
+                    .iter()
+                    .map(|n| (n.as_str(), ChipMark::Working)),
+            )
+            .chain(
+                row.background
+                    .iter()
+                    .map(|n| (n.as_str(), ChipMark::Working)),
+            )
+            .map(|(text, mark)| {
+                let room = match mark {
+                    ChipMark::None => 0.0,
+                    ChipMark::Working => DOT + 5.0,
+                    ChipMark::Context(..) => CONTEXT_RING + 5.0,
+                };
+                (text, mark, 7.0 + room + text_width(text, &font) + 7.0)
             })
             .collect();
-        let room = |chips: &[(&str, bool, CGFloat)]| {
+        let room = |chips: &[(&str, ChipMark, CGFloat)]| {
             frame.size.width - chips.iter().map(|(_, _, w)| w + 6.0).sum::<CGFloat>()
         };
         while !chips.is_empty() && room(&chips) < 60.0 {
@@ -3545,14 +3747,35 @@ impl Notch {
         ));
         let mut x = frame.origin.x + name_w + 4.0;
         let y = frame.origin.y + (frame.size.height - CHIP_HEIGHT) / 2.0;
-        for (text, ring, width) in chips {
+        for (text, mark, width) in chips {
             let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), p.inset, CHIP_HEIGHT / 2.0);
             let mut text_x = 7.0;
-            if ring {
-                chip.addSubview(
-                    &self.mark_view(Tone::Green, rect(7.0, (CHIP_HEIGHT - DOT) / 2.0, DOT, DOT)),
-                );
-                text_x += DOT + 5.0;
+            match mark {
+                ChipMark::None => {}
+                ChipMark::Working => {
+                    chip.addSubview(
+                        &self
+                            .mark_view(Tone::Green, rect(7.0, (CHIP_HEIGHT - DOT) / 2.0, DOT, DOT)),
+                    );
+                    text_x += DOT + 5.0;
+                }
+                ChipMark::Context(share, tip) => {
+                    // Clay once it's close to compacting.
+                    let color = if share >= CONTEXT_WARN {
+                        p.waiting
+                    } else {
+                        p.secondary
+                    };
+                    let ring_y = (CHIP_HEIGHT - CONTEXT_RING) / 2.0;
+                    chip.addSubview(&self.ring(
+                        share,
+                        0.0,
+                        color,
+                        rect(7.0, ring_y, CONTEXT_RING, CONTEXT_RING),
+                    ));
+                    chip.setToolTip(Some(&NSString::from_str(tip)));
+                    text_x += CONTEXT_RING + 5.0;
+                }
             }
             chip.addSubview(&self.label(
                 text,
@@ -4412,6 +4635,13 @@ impl Notch {
     /// Runs down to the hold's deadline in the render server: one animation,
     /// no per-second updates.
     fn countdown_ring(&self, fraction: f64, seconds: f64, frame: CGRect) -> Retained<NSView> {
+        self.ring(fraction, seconds, self.palette.waiting, frame)
+    }
+
+    /// A ring drawn to `fraction` from the top, clockwise, over a faint
+    /// track of the same colour; with `seconds`, it runs down to empty in
+    /// the render server.
+    fn ring(&self, fraction: f64, seconds: f64, color: u32, frame: CGRect) -> Retained<NSView> {
         let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
         let root = CALayer::new();
         view.setLayer(Some(&root));
@@ -4432,12 +4662,11 @@ impl Notch {
                 true,
             )
         };
-        let p = self.palette;
         let track = Fill {
-            rgb: p.waiting,
+            rgb: color,
             alpha: 0.25,
         };
-        for (color, end, runs) in [(track, 1.0, false), (Fill::from(p.waiting), fraction, true)] {
+        for (color, end, runs) in [(track, 1.0, false), (Fill::from(color), fraction, true)] {
             let arc = CAShapeLayer::new();
             arc.setFrame(rect(0.0, 0.0, size, size));
             arc.setPath(Some(&path));
@@ -4621,6 +4850,38 @@ fn symbol_exists(name: &str) -> bool {
     NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
         .is_some()
 }
+
+/// A question's option buttons, and the line under them.
+const OPTION_HEIGHT: CGFloat = 30.0;
+const OPTION_GAP: CGFloat = 4.0;
+const QUESTION_FOOT: CGFloat = 28.0;
+
+/// How tall a row's answering part is: Allow and Deny, a plan's three
+/// answers, or one button per option of a question.
+fn approval_height(row: &RowView) -> CGFloat {
+    match (&row.approval, &row.ask) {
+        (None, _) => 0.0,
+        (Some(_), Some(Ask::Question { options, .. })) => {
+            QUESTION_FOOT + (OPTION_HEIGHT + OPTION_GAP) * options.len() as CGFloat + 4.0
+        }
+        (Some(_), _) => 44.0,
+    }
+}
+
+/// What a chip shows before its text.
+#[derive(Clone, Copy)]
+enum ChipMark<'a> {
+    None,
+    /// The turning ring of something working.
+    Working,
+    /// How full the context is, and its tooltip.
+    Context(f64, &'a str),
+}
+
+/// The context ring in the model chip.
+const CONTEXT_RING: CGFloat = 9.0;
+/// Past this share, the ring turns clay: the session is near compacting.
+const CONTEXT_WARN: f64 = 0.8;
 
 /// What the New session tab has picked and typed.
 #[derive(Default)]
