@@ -23,6 +23,6 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Peal asks Spotify for the current track's album art and sends play, pause and skip from the notch.</string>
+	<string>Peal asks Spotify for the current track's album art and sends play, pause and skip from the notch, and opens Terminal to continue a session you started from the notch.</string>
 </dict>
 </plist>

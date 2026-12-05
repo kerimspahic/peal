@@ -425,6 +425,19 @@ impl Store {
             return None;
         }
         let state = match activity {
+            // A dispatched run ends its session when it's done or stopped;
+            // its row stays, finished, with its ways back in.
+            Activity::Ended if self.runs.iter().any(|run| run.session == event.id) => {
+                if let Some(session) = self.sessions.get_mut(&event.id) {
+                    session.state = SessionState::Finished;
+                    session.since = now;
+                    session.last_event = now;
+                    session.waits.clear();
+                    session.subagents.clear();
+                    session.background = 0;
+                }
+                return None;
+            }
             Activity::Ended => {
                 self.sessions.remove(&event.id);
                 self.ended.insert(event.id, now);
@@ -1801,6 +1814,32 @@ mod tests {
         );
         assert_eq!(row(&store, "b").ruled.as_deref(), Some("npm test:*"));
         assert_eq!(row(&store, "c").ruled, None);
+    }
+
+    #[test]
+    fn a_dispatched_run_stays_finished_after_its_session_ends() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.set_runs(vec![Run {
+            session: "d".into(),
+            project: "/p/web".into(),
+            dir: "/p/web".into(),
+            branch: None,
+            prompt: "Fix it".into(),
+            mode: "default".into(),
+            started: 0,
+            ended: Some(1),
+            stopped: true,
+        }]);
+        store.apply(event("d", "/p/web"), Activity::Working, t0);
+        store.apply(event("d", "/p/web"), Activity::Ended, t0);
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!(row.state, SessionState::Finished);
+        assert!(row.run.is_some());
+
+        store.apply(event("e", "/p/web"), Activity::Working, t0);
+        store.apply(event("e", "/p/web"), Activity::Ended, t0);
+        assert_eq!(store.panel(t0).sessions.len(), 1);
     }
 
     #[test]
