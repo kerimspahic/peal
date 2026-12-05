@@ -194,7 +194,7 @@ fn row(session: &SessionRow) -> RowView {
         ),
         SessionState::Working => (
             match (&session.ruled, &session.detail) {
-                (Some(rule), _) => format!("Working · Allowed by your rule {rule}"),
+                (Some(rule), _) => format!("Working · allowed by {rule}"),
                 // The age goes first: the command can be long, and the line
                 // is truncated at its end.
                 (None, Some(detail)) => format!("Working · {age} · {detail}"),

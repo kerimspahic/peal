@@ -3375,10 +3375,10 @@ impl Notch {
                 .iter()
                 .find(|(read, _)| *read == key)
                 .map_or(0.0, |(_, place)| *place);
-            let detail = row
-                .detail
-                .as_deref()
-                .map(|detail| self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines, place));
+            let detail = row.detail.as_deref().map(|detail| {
+                let prose = row.ask.is_some();
+                self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines, place, prose)
+            });
             if let Some(detail) = &detail {
                 height += detail.height + 19.0;
                 if detail.too_long && row.approval.is_some() {
@@ -3424,12 +3424,25 @@ impl Notch {
     /// `lines` it scrolls, starting `place` points from its top. Only text
     /// past `DETAIL_CHARS` is cut, and is `too_long` to allow. A shell
     /// command's program is bold, so the eye lands on what will run.
-    fn detail_text(&self, detail: &str, width: CGFloat, lines: isize, place: CGFloat) -> Detail {
+    fn detail_text(
+        &self,
+        detail: &str,
+        width: CGFloat,
+        lines: isize,
+        place: CGFloat,
+        prose: bool,
+    ) -> Detail {
         // Laying out megabytes on the main thread would stall the notch.
         let shown: String = detail.chars().take(DETAIL_CHARS).collect();
         let too_long = shown.len() < detail.len();
         let text = NSTextField::wrappingLabelWithString(&NSString::from_str(&shown), self.mtm);
-        text.setAttributedStringValue(&self.command(&shown));
+        // A question or a plan is prose; only a command is code.
+        if prose {
+            text.setFont(Some(&self.font(13.0, Weight::Regular)));
+            text.setTextColor(Some(&ns_color(self.palette.primary)));
+        } else {
+            text.setAttributedStringValue(&self.command(&shown));
+        }
         text.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
         let fit = |width: CGFloat| -> CGFloat {
             text.setPreferredMaxLayoutWidth(width);
@@ -3813,10 +3826,11 @@ impl Notch {
                 bottom += QUESTION_FOOT;
                 let font = self.font(12.5, Weight::Semibold);
                 for (index, (label, description)) in options.iter().enumerate().rev() {
+                    // A left-aligned button title starts at its edge.
                     let title = if description.is_empty() {
-                        label.clone()
+                        format!("   {label}")
                     } else {
-                        format!("{label}  ·  {description}")
+                        format!("   {label}  ·  {description}")
                     };
                     let option = self.pill_button(
                         &title,
