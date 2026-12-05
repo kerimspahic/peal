@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use peal_proto::APPROVAL_WAIT;
 
+use crate::claude::Ask;
 use crate::config::Rule;
 use crate::guard::Lane;
 use crate::store::{AwakeRow, MusicRow, PanelModel, SessionRow, SessionState};
@@ -45,6 +46,8 @@ pub struct RowView {
     /// Running subagents, when there are any.
     pub subagents: Option<String>,
     pub background: Option<String>,
+    /// How full the context is, 0 to 1, and the words for its tooltip.
+    pub context: Option<(f64, String)>,
     pub status: String,
     pub tone: Tone,
     /// The command or question a waiting session needs you for.
@@ -63,6 +66,11 @@ pub struct RowView {
     /// The rule Allow always saves. Never offered where Guard wants a
     /// second look: that would make the look a one-off.
     pub always: Option<String>,
+    /// A question to answer or a plan to approve, in place of Allow and
+    /// Deny.
+    pub ask: Option<Ask>,
+    /// What else Allow always would allow, under the buttons.
+    pub covers: Option<String>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -175,11 +183,12 @@ fn row(session: &SessionRow) -> RowView {
             session.detail.clone(),
         ),
         SessionState::Working => (
-            match &session.detail {
+            match (&session.ruled, &session.detail) {
+                (Some(rule), _) => format!("Working · Allowed by your rule {rule}"),
                 // The age goes first: the command can be long, and the line
                 // is truncated at its end.
-                Some(detail) => format!("Working · {age} · {detail}"),
-                None => format!("Working · {age}"),
+                (None, Some(detail)) => format!("Working · {age} · {detail}"),
+                (None, None) => format!("Working · {age}"),
             },
             Tone::Green,
             None,
@@ -204,6 +213,9 @@ fn row(session: &SessionRow) -> RowView {
             1 => Some("1 subagent".into()),
             n => Some(format!("{n} subagents")),
         },
+        context: session
+            .context
+            .map(|used| context_left(session.model.as_deref(), used)),
         background: (session.background > 0)
             .then(|| format!("{} in background", session.background)),
         status,
@@ -212,18 +224,36 @@ fn row(session: &SessionRow) -> RowView {
         open_label: session.host.as_deref().map(open_label),
         request: session.request,
         compact: session.state == SessionState::Finished,
-        guard: session.guard.as_ref().map(|note| {
-            let lane = note.lane.map_or("Unsorted", Lane::label);
-            match note.rule {
-                Rule::TouchId => format!("{lane} · Touch ID"),
-                _ => lane.to_string(),
-            }
-        }),
+        ask: session.ask.clone(),
+        covers: (session.covers > 0)
+            .then(|| session.guard.as_ref()?.always.clone())
+            .flatten()
+            .map(|rule| match session.covers {
+                1 => format!(
+                    "Always saves {rule} to the project: it also allows 1 other waiting request"
+                ),
+                n => format!(
+                    "Always saves {rule} to the project: it also allows {n} other waiting requests"
+                ),
+            }),
+        // Guard has nothing to say about a question or a plan.
+        guard: session
+            .guard
+            .as_ref()
+            .filter(|_| session.ask.is_none())
+            .map(|note| {
+                let lane = note.lane.map_or("Unsorted", Lane::label);
+                match note.rule {
+                    Rule::TouchId => format!("{lane} · Touch ID"),
+                    _ => lane.to_string(),
+                }
+            }),
         loses: session.guard.as_ref().and_then(|note| note.loses.clone()),
         always: session
             .guard
             .as_ref()
             .filter(|note| note.rule != Rule::TouchId && note.lane != Some(Lane::CantUndo))
+            .filter(|_| session.ask.is_none())
             .and_then(|note| note.always.clone()),
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
@@ -326,6 +356,28 @@ fn clock(time: Duration) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
+/// How full a session's context is, and the tooltip that says so. The
+/// transcript doesn't record the window, so it goes by the model: Opus 5,
+/// Fable and anything marked `[1m]` hold a million tokens, others 200,000,
+/// and a context already past 200,000 must have the larger window.
+pub fn context_left(model: Option<&str>, used: u64) -> (f64, String) {
+    let large =
+        model.is_some_and(|m| m.contains("[1m]") || m.contains("opus-5") || m.contains("fable"));
+    let window: u64 = if large || used > 200_000 {
+        1_000_000
+    } else {
+        200_000
+    };
+    let share = (used as f64 / window as f64).clamp(0.0, 1.0);
+    let tip = format!(
+        "Context {}% used: {}k of {}k tokens",
+        (share * 100.0).round(),
+        used / 1000,
+        window / 1000
+    );
+    (share, tip)
+}
+
 /// Keep awake's state, short: what the panel's structure compares, and the
 /// strip's status line builds on.
 pub fn awake_label(awake: &AwakeRow) -> String {
@@ -394,6 +446,15 @@ pub fn awake_tooltip(awake: Option<&AwakeRow>) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn context_goes_by_the_model_and_what_it_already_holds() {
+        let (share, tip) = context_left(Some("claude-opus-5-5"), 250_000);
+        assert_eq!(share, 0.25);
+        assert_eq!(tip, "Context 25% used: 250k of 1000k tokens");
+        assert_eq!(context_left(Some("claude-haiku-5-5"), 100_000).0, 0.5);
+        assert_eq!(context_left(Some("claude-sonnet-5-5"), 300_000).0, 0.3);
+    }
+
+    #[test]
     fn keep_awake_reads_short_in_the_toolbar() {
         let left = |secs| {
             awake_label(&AwakeRow::Left {
@@ -447,6 +508,10 @@ mod tests {
             model: Some("claude-opus-5-5".into()),
             subagents: 0,
             background: 0,
+            context: None,
+            ask: None,
+            covers: 0,
+            ruled: None,
             approval: None,
             request: None,
             waits: 1,

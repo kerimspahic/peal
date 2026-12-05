@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Activity, Call, Hold, Subagent};
+use crate::claude::{Activity, Ask, Call, Hold, Subagent};
 use crate::config::Rule;
 use crate::guard::Lane;
 
@@ -58,7 +58,12 @@ pub struct SessionEvent {
     pub call: Option<Call>,
     /// `None` keeps the last one.
     pub model: Option<String>,
+    /// Tokens in the main agent's context at its latest reply; `None` keeps
+    /// the last count.
+    pub context: Option<u64>,
     pub subagent: Option<Subagent>,
+    /// A question or plan the notch can answer.
+    pub ask: Option<Ask>,
     /// Background tasks still running, from the events that list them;
     /// `None` keeps the last count.
     pub background: Option<usize>,
@@ -121,6 +126,10 @@ struct Session {
     /// Background tasks running, as the last `Stop` or `SubagentStop` listed
     /// them.
     background: usize,
+    context: Option<u64>,
+    /// Allow always saved a rule that covered this session's request too,
+    /// and when.
+    ruled: Option<(String, Instant)>,
 }
 
 impl Session {
@@ -130,10 +139,12 @@ impl Session {
         model: Option<String>,
         subagent: Option<Subagent>,
         background: Option<usize>,
+        context: Option<u64>,
         now: Instant,
     ) {
         self.model = model.or(self.model.take());
         self.background = background.unwrap_or(self.background);
+        self.context = context.or(self.context);
         match subagent {
             Some(Subagent::Running(id)) => {
                 self.subagents.insert(id, now);
@@ -191,6 +202,7 @@ struct Wait {
     call: Option<Call>,
     detail: Option<String>,
     guard: Option<GuardNote>,
+    ask: Option<Ask>,
     /// Until when the notch can answer it.
     approval: Option<Instant>,
     /// A new request is a new decision: an answer meant for an old one
@@ -223,6 +235,8 @@ pub struct SessionRow {
     pub subagents: usize,
     /// Background tasks, such as a shell command or a monitor, still running.
     pub background: usize,
+    /// Tokens in the main agent's context at its latest reply.
+    pub context: Option<u64>,
     /// How long Allow and Deny still work from the notch.
     pub approval: Option<Duration>,
     /// The request Allow and Deny would answer.
@@ -230,6 +244,13 @@ pub struct SessionRow {
     /// Calls waiting, this one included.
     pub waits: usize,
     pub guard: Option<GuardNote>,
+    /// The question or plan Allow and Deny would answer.
+    pub ask: Option<Ask>,
+    /// Other waiting requests in the project that Allow always's rule would
+    /// also allow.
+    pub covers: usize,
+    /// The rule that let this session go on without a click, lately.
+    pub ruled: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -410,7 +431,13 @@ impl Store {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
                     session.title = event.title.or(session.title.take());
-                    session.hear(event.model, event.subagent, event.background, now);
+                    session.hear(
+                        event.model,
+                        event.subagent,
+                        event.background,
+                        event.context,
+                        now,
+                    );
                 }
                 return None;
             }
@@ -418,7 +445,13 @@ impl Store {
             Activity::Subagent => {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
-                    session.hear(event.model, event.subagent, event.background, now);
+                    session.hear(
+                        event.model,
+                        event.subagent,
+                        event.background,
+                        event.context,
+                        now,
+                    );
                 }
                 return None;
             }
@@ -436,7 +469,13 @@ impl Store {
                 .filter(|s| s.state == SessionState::Finished)
         {
             finished.last_event = now;
-            finished.hear(event.model, event.subagent, event.background, now);
+            finished.hear(
+                event.model,
+                event.subagent,
+                event.background,
+                event.context,
+                now,
+            );
             return None;
         }
         let approval = match event.hold {
@@ -458,6 +497,7 @@ impl Store {
                         call: event.call,
                         detail: event.detail,
                         guard: event.guard,
+                        ask: event.ask,
                         approval,
                         request: self.requests,
                     });
@@ -465,7 +505,13 @@ impl Store {
                 }
                 waiting.last_event = now;
                 waiting.title = event.title.or(waiting.title.take());
-                waiting.hear(event.model, event.subagent, event.background, now);
+                waiting.hear(
+                    event.model,
+                    event.subagent,
+                    event.background,
+                    event.context,
+                    now,
+                );
                 return held;
             }
         }
@@ -488,6 +534,8 @@ impl Store {
             .unwrap_or_default();
         let model = previous.as_mut().and_then(|p| p.model.take());
         let background = previous.as_ref().map_or(0, |p| p.background);
+        let context = previous.as_ref().and_then(|p| p.context);
+        let ruled = previous.as_ref().and_then(|p| p.ruled.clone());
         let since = match &previous {
             Some(p) if p.state == state => p.since,
             _ => now,
@@ -498,6 +546,7 @@ impl Store {
                 call: event.call,
                 detail: event.detail.clone(),
                 guard: event.guard,
+                ask: event.ask,
                 approval,
                 request: self.requests,
             }]
@@ -523,10 +572,18 @@ impl Store {
                 model,
                 subagents,
                 background,
+                context,
+                ruled,
             },
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
-        session.hear(event.model, event.subagent, event.background, now);
+        session.hear(
+            event.model,
+            event.subagent,
+            event.background,
+            event.context,
+            now,
+        );
         approval.map(|_| self.requests)
     }
 
@@ -579,6 +636,30 @@ impl Store {
             .get(id)
             .and_then(|s| s.wait(request))
             .is_some_and(|wait| wait.approval_left(now).is_some())
+    }
+
+    /// Allow always is about to answer this request: every other session in
+    /// the project whose request the saved rule also covers is marked, so
+    /// its row can say what let it go on.
+    pub fn note_always(&mut self, id: &str, request: u64, now: Instant) {
+        let Some((folder, rule)) = self.sessions.get(id).and_then(|s| {
+            let rule = s.wait(request)?.guard.as_ref()?.always.clone()?;
+            Some((s.folder.clone(), rule))
+        }) else {
+            return;
+        };
+        for (other, session) in self.sessions.iter_mut() {
+            let covered = other != id
+                && session.folder == folder
+                && session
+                    .waits
+                    .iter()
+                    .filter_map(|wait| wait.call.as_ref())
+                    .any(|call| rule_covers(&rule, call));
+            if covered {
+                session.ruled = Some((rule.clone(), now));
+            }
+        }
     }
 
     /// Allow or Deny was pressed. The session carries on, as it will once
@@ -752,6 +833,23 @@ impl Store {
         })
     }
 
+    /// How many other sessions in the project wait on a request this rule
+    /// covers.
+    fn covered(&self, id: &str, folder: &str, rule: &str) -> usize {
+        self.sessions
+            .iter()
+            .filter(|(other, s)| {
+                *other != id
+                    && s.folder == folder
+                    && s.state == SessionState::Waiting
+                    && s.waits
+                        .iter()
+                        .filter_map(|wait| wait.call.as_ref())
+                        .any(|call| rule_covers(rule, call))
+            })
+            .count()
+    }
+
     /// The panel was opened: whatever has finished has been seen.
     pub fn saw_panel(&mut self, now: Instant) {
         self.seen = Some(now);
@@ -778,6 +876,7 @@ impl Store {
                 model: s.model.clone(),
                 subagents: s.subagents(now),
                 background: s.background,
+                context: s.context,
                 approval: s.front(now).and_then(|wait| wait.approval_left(now)),
                 request: s
                     .front(now)
@@ -785,6 +884,17 @@ impl Store {
                     .map(|wait| wait.request),
                 waits: s.waits.len(),
                 guard: s.front(now).and_then(|wait| wait.guard.clone()),
+                ask: s.front(now).and_then(|wait| wait.ask.clone()),
+                covers: s
+                    .front(now)
+                    .and_then(|wait| wait.guard.as_ref()?.always.as_deref())
+                    .map_or(0, |rule| self.covered(id, &s.folder, rule)),
+                ruled: s
+                    .ruled
+                    .as_ref()
+                    .filter(|(_, at)| now.duration_since(*at) < RULED_SHOWN)
+                    .filter(|_| s.state != SessionState::Waiting)
+                    .map(|(rule, _)| rule.clone()),
             })
             .collect();
         let rank = |state| match state {
@@ -883,6 +993,27 @@ impl Store {
         if self.awake(now).is_none() {
             self.awake = None;
         }
+    }
+}
+
+/// How long a row says a rule, not a click, let it go on.
+const RULED_SHOWN: Duration = Duration::from_secs(60);
+
+/// Whether the rule Allow always saves, as its label names it, covers this
+/// call too: `npm test:*` any `npm test` command, `npm test` that command
+/// alone, `WebFetch` the whole tool. A folder to trust, or several rules at
+/// once, isn't guessed at.
+fn rule_covers(rule: &str, call: &Call) -> bool {
+    if rule.ends_with('/') || rule.contains(" +") {
+        return false;
+    }
+    let command = call.input["command"].as_str().map(str::trim);
+    match (rule.strip_suffix(":*"), command) {
+        (Some(prefix), Some(command)) => {
+            call.tool == "Bash" && (command == prefix || command.starts_with(&format!("{prefix} ")))
+        }
+        (None, Some(command)) if call.tool == "Bash" => command == rule,
+        _ => call.tool == rule,
     }
 }
 
@@ -1608,6 +1739,56 @@ mod tests {
         assert!(store.lid_wanted(t0));
         store.set_power(battery(LID_FLOOR));
         assert!(!store.lid_wanted(t0));
+    }
+
+    #[test]
+    fn allow_always_names_what_else_it_covers_and_what_it_let_go() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let waiting = |id: &str, command: &str, always: Option<&str>| SessionEvent {
+            hold: Hold::Request { answerable: true },
+            call: bash(command, None),
+            guard: always.map(|rule| GuardNote {
+                lane: None,
+                loses: None,
+                rule: Rule::Ask,
+                always: Some(rule.into()),
+            }),
+            ..event(id, "/p/web")
+        };
+        store.apply(
+            waiting("a", "npm test -- cart", Some("npm test:*")),
+            Activity::Waiting,
+            t0,
+        );
+        store.apply(
+            waiting("b", "npm test -- auth", None),
+            Activity::Waiting,
+            t0,
+        );
+        store.apply(waiting("c", "rm -rf build", None), Activity::Waiting, t0);
+        let row = |store: &Store, id: &str| {
+            store
+                .panel(t0)
+                .sessions
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+        };
+        assert_eq!(row(&store, "a").covers, 1);
+
+        let request = row(&store, "a").request.unwrap();
+        store.note_always("a", request, t0);
+        assert!(store.answer("a", request, t0));
+        // Still waiting: nothing let it go yet, so the row says nothing.
+        assert_eq!(row(&store, "b").ruled, None);
+        store.apply(
+            tool("b", Hold::ToolEnd, bash("npm test -- auth", None)),
+            Activity::Working,
+            t0,
+        );
+        assert_eq!(row(&store, "b").ruled.as_deref(), Some("npm test:*"));
+        assert_eq!(row(&store, "c").ruled, None);
     }
 
     #[test]

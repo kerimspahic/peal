@@ -109,18 +109,66 @@ pub enum Hold {
 pub fn hold(payload: &Value) -> Hold {
     let field = |key: &str| payload.get(key).and_then(Value::as_str);
     match (field("hook_event_name"), field("notification_type")) {
-        // Allowing these needs `updatedInput` with the user's answers, which
-        // only the editor can collect.
+        // A question or a plan is answered from the notch when it can show
+        // it whole: one single-choice question, or a plan.
         (Some("PermissionRequest"), _) => Hold::Request {
-            answerable: !matches!(
-                field("tool_name"),
-                Some("AskUserQuestion" | "ExitPlanMode") | None
-            ),
+            answerable: match field("tool_name") {
+                Some("AskUserQuestion" | "ExitPlanMode") => ask(payload).is_some(),
+                Some(_) => true,
+                None => false,
+            },
         },
         (Some("Notification"), Some("permission_prompt")) => Hold::Reminder,
         (Some("PreToolUse"), _) => Hold::ToolStart,
         (Some("PostToolUse"), _) => Hold::ToolEnd,
         _ => Hold::Release,
+    }
+}
+
+/// What a question or a plan puts to you, when the notch can answer it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ask {
+    /// One question that takes one answer, with its options' labels and
+    /// descriptions.
+    Question {
+        question: String,
+        options: Vec<(String, String)>,
+    },
+    /// A plan to approve or send back, as Claude wrote it.
+    Plan(String),
+}
+
+/// The question or plan in a `PermissionRequest`. Several questions, or one
+/// that takes several answers, stay with the editor.
+pub fn ask(payload: &Value) -> Option<Ask> {
+    let input = &payload["tool_input"];
+    match payload["tool_name"].as_str()? {
+        "AskUserQuestion" => {
+            let questions = input["questions"].as_array()?;
+            let [only] = questions.as_slice() else {
+                return None;
+            };
+            if only["multiSelect"] == true {
+                return None;
+            }
+            let options: Vec<(String, String)> = only["options"]
+                .as_array()?
+                .iter()
+                .filter_map(|option| {
+                    let label = option["label"].as_str()?.to_string();
+                    let description = option["description"].as_str().unwrap_or_default();
+                    Some((label, description.to_string()))
+                })
+                .collect();
+            (!options.is_empty()).then(|| Ask::Question {
+                question: only["question"].as_str().unwrap_or_default().to_string(),
+                options,
+            })
+        }
+        "ExitPlanMode" => input["plan"]
+            .as_str()
+            .map(|plan| Ask::Plan(plan.trim().to_string())),
+        _ => None,
     }
 }
 
@@ -207,7 +255,11 @@ pub fn call(payload: &Value) -> Option<Call> {
 pub fn alert(payload: &Value) -> Option<Alert> {
     let field = |key: &str| payload.get(key).and_then(Value::as_str);
     let (kind, detail) = match field("hook_event_name")? {
-        "PermissionRequest" => (Kind::Approval, Some(approval_summary(payload)?)),
+        "PermissionRequest" => match field("tool_name")? {
+            "AskUserQuestion" => (Kind::Question, first_question(payload)),
+            "ExitPlanMode" => (Kind::Question, Some("Plan ready for review".into())),
+            _ => (Kind::Approval, Some(approval_summary(payload)?)),
+        },
         "PreToolUse" => match field("tool_name")? {
             "AskUserQuestion" => (Kind::Question, first_question(payload)),
             "ExitPlanMode" => (Kind::Question, Some("Plan ready for review".into())),
@@ -495,8 +547,32 @@ mod tests {
     fn only_tool_permission_requests_are_answerable_and_tool_events_are_told_apart() {
         let bash = hook("PermissionRequest", json!({"tool_name": "Bash"}));
         assert_eq!(hold(&bash), Hold::Request { answerable: true });
-        let ask = hook("PermissionRequest", json!({"tool_name": "AskUserQuestion"}));
-        assert_eq!(hold(&ask), Hold::Request { answerable: false });
+        let bare = hook("PermissionRequest", json!({"tool_name": "AskUserQuestion"}));
+        assert_eq!(hold(&bare), Hold::Request { answerable: false });
+        let one = hook(
+            "PermissionRequest",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [
+                {"question": "Which colour?", "multiSelect": false,
+                 "options": [{"label": "Red", "description": "Warm"}, {"label": "Blue"}]}
+            ]}}),
+        );
+        assert_eq!(hold(&one), Hold::Request { answerable: true });
+        assert_eq!(
+            ask(&one),
+            Some(Ask::Question {
+                question: "Which colour?".into(),
+                options: vec![
+                    ("Red".into(), "Warm".into()),
+                    ("Blue".into(), String::new())
+                ],
+            })
+        );
+        let plan = hook(
+            "PermissionRequest",
+            json!({"tool_name": "ExitPlanMode", "tool_input": {"plan": "# Plan\n1. Do it\n"}}),
+        );
+        assert_eq!(hold(&plan), Hold::Request { answerable: true });
+        assert_eq!(ask(&plan), Some(Ask::Plan("# Plan\n1. Do it".into())));
         let reminder = hook(
             "Notification",
             json!({"notification_type": "permission_prompt"}),

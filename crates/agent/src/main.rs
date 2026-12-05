@@ -470,6 +470,9 @@ pub fn notch_event(event: notch::Event) {
 }
 
 fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
+    if decision == Decision::AllowAlways {
+        app.store.note_always(session, request, Instant::now());
+    }
     if !app.store.answer(session, request, Instant::now()) {
         return;
     }
@@ -873,13 +876,25 @@ fn prepare(message: Message) -> Prepared {
         );
 
     let session = activity.filter(|_| !id.is_empty()).map(|activity| {
+        let ask = (field("hook_event_name") == Some("PermissionRequest"))
+            .then(|| claude::ask(&payload))
+            .flatten();
         let detail = match &alert {
+            // The question itself, or the plan, in place of the tool's input.
+            _ if ask.is_some() => match &ask {
+                Some(claude::Ask::Question { question, .. }) => Some(question.clone()),
+                Some(claude::Ask::Plan(plan)) => Some(plan.clone()),
+                None => None,
+            },
             Some(alert) => alert.detail.clone(),
             None if field("hook_event_name") == Some("PreToolUse") => {
                 claude::tool_summary(&payload)
             }
             None => None,
         };
+        let reply = field("transcript_path")
+            .and_then(|path| std::fs::File::open(path).ok())
+            .and_then(transcript::latest);
         let event = SessionEvent {
             id: id.into(),
             folder: folder.clone(),
@@ -891,11 +906,12 @@ fn prepare(message: Message) -> Prepared {
             call: claude::call(&payload),
             // The payload's is the model the session started on; the
             // transcript's is the one answering now.
-            model: field("transcript_path")
-                .and_then(|path| std::fs::File::open(path).ok())
-                .and_then(transcript::model)
+            context: reply.as_ref().and_then(|reply| reply.context),
+            model: reply
+                .map(|reply| reply.model)
                 .or_else(|| field("model").map(String::from)),
             subagent: claude::subagent(&payload),
+            ask,
             background: claude::background(&payload),
             idle_prompt: field("notification_type") == Some("idle_prompt"),
             guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {

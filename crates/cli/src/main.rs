@@ -39,7 +39,7 @@ fn main() -> ExitCode {
         // weren't installed. Only an answer from the notch prints anything.
         Some("hook") => {
             if let Ok(Some((decision, payload))) = hook() {
-                println!("{}", decision_output(decision, always_suggestion(&payload)));
+                println!("{}", decision_output(decision, &payload));
             }
             ExitCode::SUCCESS
         }
@@ -138,14 +138,43 @@ fn parse_reply(line: &str) -> Option<Decision> {
 
 /// What Claude Code reads from a `PermissionRequest` hook's stdout. Allow
 /// always hands back the suggestion it was offered, which Claude Code saves.
-fn decision_output(decision: Decision, always: Option<&serde_json::Value>) -> String {
-    let decision = match (decision, always) {
-        (Decision::AllowAlways, Some(rule)) => serde_json::json!({
+/// A question and a plan only go ahead with their input handed back: a
+/// question's with the answers added to it.
+fn decision_output(decision: Decision, payload: &serde_json::Value) -> String {
+    let input = &payload["tool_input"];
+    let interactive = matches!(
+        payload["tool_name"].as_str(),
+        Some("AskUserQuestion" | "ExitPlanMode")
+    );
+    let decision = match decision {
+        Decision::AllowAlways if always_suggestion(payload).is_some() => serde_json::json!({
             "behavior": "allow",
-            "updatedPermissions": [rule],
+            "updatedPermissions": [always_suggestion(payload)],
         }),
-        (Decision::Allow | Decision::AllowAlways, _) => serde_json::json!({ "behavior": "allow" }),
-        (Decision::Deny, _) => serde_json::json!({
+        Decision::Allow | Decision::AllowAlways if interactive => serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": input,
+        }),
+        Decision::Allow | Decision::AllowAlways => serde_json::json!({ "behavior": "allow" }),
+        Decision::Answer(answers) => {
+            let mut updated = input.clone();
+            updated["answers"] = serde_json::json!(answers);
+            serde_json::json!({ "behavior": "allow", "updatedInput": updated })
+        }
+        Decision::AllowAcceptEdits => serde_json::json!({
+            "behavior": "allow",
+            "updatedInput": input,
+            "updatedPermissions": [{
+                "type": "setMode",
+                "mode": "acceptEdits",
+                "destination": "session",
+            }],
+        }),
+        Decision::KeepPlanning => serde_json::json!({
+            "behavior": "deny",
+            "message": "Not approved from the notch in Peal. Keep planning, and ask what should change.",
+        }),
+        Decision::Deny => serde_json::json!({
             "behavior": "deny",
             "message": "Denied from the notch in Peal",
         }),
@@ -241,7 +270,8 @@ mod tests {
     #[test]
     fn decisions_print_as_permission_request_output() {
         let allow: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Allow, None)).unwrap();
+            serde_json::from_str(&decision_output(Decision::Allow, &serde_json::json!({})))
+                .unwrap();
         assert_eq!(
             allow,
             serde_json::json!({ "hookSpecificOutput": {
@@ -250,9 +280,47 @@ mod tests {
             } })
         );
         let deny: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::Deny, None)).unwrap();
+            serde_json::from_str(&decision_output(Decision::Deny, &serde_json::json!({}))).unwrap();
         assert_eq!(deny["hookSpecificOutput"]["decision"]["behavior"], "deny");
         assert!(deny["hookSpecificOutput"]["decision"]["message"].is_string());
+    }
+
+    #[test]
+    fn questions_and_plans_go_ahead_with_their_input_handed_back() {
+        let question = serde_json::json!({
+            "tool_name": "AskUserQuestion",
+            "tool_input": { "questions": [{ "question": "Which colour?" }] },
+        });
+        let answers = [("Which colour?".to_string(), "Blue".to_string())].into();
+        let answered: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::Answer(answers), &question)).unwrap();
+        let decision = &answered["hookSpecificOutput"]["decision"];
+        assert_eq!(decision["behavior"], "allow");
+        assert_eq!(decision["updatedInput"]["answers"]["Which colour?"], "Blue");
+        assert_eq!(
+            decision["updatedInput"]["questions"][0]["question"],
+            "Which colour?"
+        );
+
+        let plan = serde_json::json!({
+            "tool_name": "ExitPlanMode",
+            "tool_input": { "plan": "# Plan" },
+        });
+        let approved: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::Allow, &plan)).unwrap();
+        assert_eq!(
+            approved["hookSpecificOutput"]["decision"]["updatedInput"]["plan"],
+            "# Plan"
+        );
+        let edits: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::AllowAcceptEdits, &plan)).unwrap();
+        assert_eq!(
+            edits["hookSpecificOutput"]["decision"]["updatedPermissions"][0]["mode"],
+            "acceptEdits"
+        );
+        let back: serde_json::Value =
+            serde_json::from_str(&decision_output(Decision::KeepPlanning, &plan)).unwrap();
+        assert_eq!(back["hookSpecificOutput"]["decision"]["behavior"], "deny");
     }
 
     #[test]
@@ -263,14 +331,20 @@ mod tests {
             "destination": "localSettings",
             "rules": [{ "toolName": "Bash", "ruleContent": "npm test" }],
         });
-        let always: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::AllowAlways, Some(&rule))).unwrap();
+        let always: serde_json::Value = serde_json::from_str(&decision_output(
+            Decision::AllowAlways,
+            &serde_json::json!({ "permission_suggestions": [rule.clone()] }),
+        ))
+        .unwrap();
         assert_eq!(
             always["hookSpecificOutput"]["decision"],
             serde_json::json!({ "behavior": "allow", "updatedPermissions": [rule] })
         );
-        let no_rule: serde_json::Value =
-            serde_json::from_str(&decision_output(Decision::AllowAlways, None)).unwrap();
+        let no_rule: serde_json::Value = serde_json::from_str(&decision_output(
+            Decision::AllowAlways,
+            &serde_json::json!({}),
+        ))
+        .unwrap();
         assert_eq!(
             no_rule["hookSpecificOutput"]["decision"],
             serde_json::json!({ "behavior": "allow" })
