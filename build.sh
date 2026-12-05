@@ -46,8 +46,12 @@ if [ -f Design/icon.png ]; then
 fi
 
 # Inner executables are signed before the bundle that seals them.
-codesign --force --sign - "$app/Contents/MacOS/peal"
-codesign --force --sign - "$app"
+# Releases are signed with Peal's own certificate (PEAL_SIGN_IDENTITY, set
+# by the release workflow), so macOS keeps its permissions across updates;
+# local builds stay ad-hoc.
+identity=${PEAL_SIGN_IDENTITY:--}
+codesign --force --sign "$identity" "$app/Contents/MacOS/peal"
+codesign --force --sign "$identity" "$app"
 
 case "${1:-}" in
 release)
