@@ -280,6 +280,31 @@ Focus directly.
 Code session runs in (`__CFBundleIdentifier`) is the frontmost app, its arrival
 is skipped. Matching the window would need Screen Recording.
 
+**The shelf holds paths, not copies.** A file dragged in stays where it was, so
+a 2 GB video costs nothing and pinning never goes stale. Only what arrives
+without a file of its own, such as image data or a file promise, is saved,
+each in a folder of its own under `Shelf/` so it keeps its name. That copy is
+deleted with its item. Dragging out offers Copy only: offered Move, Finder
+would take the file from where it was. The sliver is the one thing allowed
+below the notch, and it only shows while something is in transit. With "Opens
+when you: Shortcut" the bare notch ignores the mouse, and a window that ignores
+the mouse takes no drops; a global monitor for drags in other apps lets it
+listen while one is under way. The monitor only flips a flag on the drag's
+first move and on mouse-up, so it costs nothing at rest.
+
+**Wake me lets Touch ID through.** Holding back everything but one session is
+the point, but a Can't undo request sitting unseen loses work. So a request in a
+lane set to Touch ID still drops down. Held arrivals are counted, not queued:
+once wake me ends, the wings and rows already show what happened.
+
+**Slow commands come from zsh, not from watching processes.** `preexec` and
+`precmd` know the command, its exit code and its terminal, with no
+permission prompt; watching processes would need more of all three. The
+threshold has a 30 s floor in the shell script, so a fast command never starts
+a process. The agent applies the real threshold and the skip list, so changing
+either in settings needs no new shell. A command is shown only when its
+terminal app isn't in front, the same rule as "Stay quiet when it's in front".
+
 ## Architecture
 
 ```
@@ -409,6 +434,12 @@ Measured on the first build (a skeleton that only receives messages): the CLI is
 about 380 KB and links no frameworks; a notify round trip takes about 4 ms; the
 idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 
+Measured again at 0.7, on an M-series MacBook Pro: the idle agent's footprint
+is 18 MB, and 20 MB with two sessions working and four files on the shelf. CPU
+reads 0.0% with no idle wake-ups in both cases. A `peal hook` round trip
+takes about 3 ms including the process launch, and costs the agent about
+0.1 ms of CPU. The CLI is 550 KB.
+
 ### Performance budget
 
 | | Target | How it's checked |
@@ -419,6 +450,10 @@ idle agent has an 8.5 MB footprint, 0.0% CPU and no idle wake-ups.
 | Animation | no main-thread work per frame | Core Animation in Instruments |
 
 ## Open
+
+**A wake-up left by the Guard settings page.** After the Guard page has been
+shown, the idle agent wakes about once every 10 seconds until it quits. 0.6.0
+does the same, so it predates 0.7. Not yet traced.
 
 **Approvals in the VS Code extension.** The race above was verified in the
 terminal. The extension runs the same engine, so it should behave the same.

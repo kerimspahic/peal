@@ -50,6 +50,24 @@ pub enum Message {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         entrypoint: Option<String>,
     },
+    /// A terminal command that ran long, from the shell hook
+    /// `peal install-shell` adds.
+    Command(CommandDone),
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub struct CommandDone {
+    pub command: String,
+    pub code: i32,
+    pub seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The terminal's device, so its tab can be brought back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<String>,
+    /// The terminal app's bundle ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]

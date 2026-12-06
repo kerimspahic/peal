@@ -19,6 +19,7 @@ use crate::banner::{Activate, Banner, Image, Sound};
 const BUNDLE_KEY: &str = "activateBundle";
 const FOLDER_KEY: &str = "activateFolder";
 const SESSION_KEY: &str = "activateSession";
+const TTY_KEY: &str = "activateTty";
 
 define_class!(
     #[unsafe(super(NSObject))]
@@ -41,6 +42,7 @@ define_class!(
                     bundle_id,
                     folder: string_for(&info, FOLDER_KEY),
                     session: string_for(&info, SESSION_KEY),
+                    tty: string_for(&info, TTY_KEY),
                 });
             }
             completion.call(());
@@ -112,6 +114,10 @@ pub fn post(banner: &Banner) {
         if let Some(session) = &target.session {
             keys.push(NSString::from_str(SESSION_KEY));
             values.push(NSString::from_str(session));
+        }
+        if let Some(tty) = &target.tty {
+            keys.push(NSString::from_str(TTY_KEY));
+            values.push(NSString::from_str(tty));
         }
         let keys: Vec<&NSString> = keys.iter().map(|k| &**k).collect();
         let info = NSDictionary::from_retained_objects(&keys, &values);
@@ -188,6 +194,11 @@ pub fn activate(target: &Activate) {
                 eprintln!("peal-agent: could not open {}: {err}", target.bundle_id);
             }
         };
+        if let Some(tty) = &target.tty
+            && select_tab(&target.bundle_id, tty)
+        {
+            return;
+        }
         // Terminals would open a new window for a folder, so they're only
         // brought forward.
         let editor = crate::vscode::Editor::for_bundle(&target.bundle_id);
@@ -209,6 +220,50 @@ pub fn activate(target: &Activate) {
             open(Some(&link));
         }
     });
+}
+
+/// Terminal's or iTerm's tab on this device, brought to the front. False
+/// for any other app, or if the tab has gone.
+fn select_tab(bundle_id: &str, tty: &str) -> bool {
+    let tty = tty.replace(['"', '\\'], "");
+    let script = match bundle_id {
+        "com.apple.Terminal" => format!(
+            r#"tell application id "com.apple.Terminal"
+  repeat with w in windows
+    repeat with t in tabs of w
+      if tty of t is "{tty}" then
+        set selected of t to true
+        set index of w to 1
+        activate
+        return "found"
+      end if
+    end repeat
+  end repeat
+end tell"#
+        ),
+        "com.googlecode.iterm2" => format!(
+            r#"tell application id "com.googlecode.iterm2"
+  repeat with w in windows
+    repeat with t in tabs of w
+      repeat with s in sessions of t
+        if tty of s is "{tty}" then
+          select w
+          select t
+          select s
+          activate
+          return "found"
+        end if
+      end repeat
+    end repeat
+  end repeat
+end tell"#
+        ),
+        _ => return false,
+    };
+    Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "found")
 }
 
 /// Long enough for VS Code to bring the window forward, Space switch

@@ -432,3 +432,134 @@ mod tests {
         );
     }
 }
+
+/// Marks Peal's two lines in `~/.zshrc`.
+const SHELL_MARK: &str = "# Peal: slow commands arrive in the notch";
+
+/// The zsh hook: preexec notes the time, precmd sends a command that ran
+/// at least 30 s (the shortest setting; Peal applies the one you chose) to
+/// Peal, in the background, so the prompt never waits on it.
+fn shell_script(exe: &str) -> String {
+    let exe = exe.replace('\'', r"'\''");
+    format!(
+        r#"# Written by `peal install-shell`, which rewrites it: edits here are lost.
+zmodload zsh/datetime 2>/dev/null || return 0
+typeset -g _peal_start _peal_command
+_peal_preexec() {{ _peal_command=$1; _peal_start=$EPOCHREALTIME }}
+_peal_precmd() {{
+  local code=$?
+  [[ -n $_peal_start ]] || return 0
+  local seconds=$(( EPOCHREALTIME - _peal_start ))
+  _peal_start=
+  (( seconds >= 30 )) || return 0
+  '{exe}' command --code $code --seconds $seconds --cwd "$PWD" --tty "$TTY" -- "$_peal_command" &>/dev/null &!
+}}
+autoload -Uz add-zsh-hook
+add-zsh-hook preexec _peal_preexec
+add-zsh-hook precmd _peal_precmd
+"#
+    )
+}
+
+fn home() -> io::Result<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("HOME is not set"))
+}
+
+/// `~/.config/peal/shell.zsh`, sourced by two lines added to `~/.zshrc`.
+pub fn shell() -> io::Result<()> {
+    let exe = fs::canonicalize(std::env::current_exe()?)?;
+    let home = home()?;
+    let script = home.join(".config/peal/shell.zsh");
+    fs::create_dir_all(script.parent().expect("has a parent"))?;
+    fs::write(&script, shell_script(&exe.to_string_lossy()))?;
+    let zshrc = zshrc(&home);
+    let text = fs::read_to_string(&zshrc).unwrap_or_default();
+    if text.contains(SHELL_MARK) {
+        println!(
+            "Already in {}; {} rewritten",
+            zshrc.display(),
+            script.display()
+        );
+    } else {
+        let mut text = text;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&shell_lines());
+        fs::write(&zshrc, text)?;
+        println!("Added two lines to {}", zshrc.display());
+    }
+    println!("New terminal windows report slow commands to Peal.");
+    Ok(())
+}
+
+/// Where zsh reads its settings: `$ZDOTDIR/.zshrc` when that is set.
+fn zshrc(home: &Path) -> PathBuf {
+    std::env::var_os("ZDOTDIR")
+        .filter(|dir| !dir.is_empty())
+        .map_or_else(
+            || home.join(".zshrc"),
+            |dir| PathBuf::from(dir).join(".zshrc"),
+        )
+}
+
+fn shell_lines() -> String {
+    format!(
+        "{SHELL_MARK} (peal uninstall-shell removes it)\n[[ -r ~/.config/peal/shell.zsh ]] && source ~/.config/peal/shell.zsh\n"
+    )
+}
+
+pub fn unshell() -> io::Result<()> {
+    let home = home()?;
+    let zshrc = zshrc(&home);
+    let text = fs::read_to_string(&zshrc).unwrap_or_default();
+    let kept = remove_shell_lines(&text);
+    if kept == text {
+        println!("No Peal lines in {}", zshrc.display());
+    } else {
+        fs::write(&zshrc, kept)?;
+        println!("Removed Peal's lines from {}", zshrc.display());
+    }
+    let _ = fs::remove_file(home.join(".config/peal/shell.zsh"));
+    Ok(())
+}
+
+/// The marked line and the one after it, which sources the script.
+fn remove_shell_lines(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        if line.starts_with(SHELL_MARK) {
+            // Only the line Peal wrote after it, not one edited in since.
+            let mut rest = lines.clone();
+            if rest
+                .next()
+                .is_some_and(|next| next.contains(".config/peal/shell.zsh"))
+            {
+                lines.next();
+            }
+            continue;
+        }
+        kept.push(line);
+    }
+    kept.concat()
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    #[test]
+    fn the_shell_lines_come_out_as_they_went_in() {
+        let before = "export PATH=$HOME/bin:$PATH\nalias g=git\n";
+        let with = format!("{before}{}", shell_lines());
+        assert_eq!(remove_shell_lines(&with), before);
+        assert_eq!(remove_shell_lines(before), before);
+        assert!(
+            shell_script("/Applications/Pe'al.app/peal")
+                .contains(r"'/Applications/Pe'\''al.app/peal' command")
+        );
+    }
+}

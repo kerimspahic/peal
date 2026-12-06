@@ -249,6 +249,26 @@ pub fn background(payload: &Value) -> Option<usize> {
     )
 }
 
+/// A call as a row's line names it: what it works on, or the tool.
+pub fn call_summary(call: &Call) -> String {
+    argument(&call.tool, &call.input).unwrap_or_else(|| call.tool.clone())
+}
+
+/// A subagent's type, from any event of its own that names it.
+pub fn helper_kind(payload: &Value) -> Option<String> {
+    payload.get("agent_id")?;
+    payload["agent_type"].as_str().map(String::from)
+}
+
+/// The call a subagent is starting.
+pub fn helper_call(payload: &Value) -> Option<String> {
+    payload.get("agent_id")?;
+    if payload["hook_event_name"] != "PreToolUse" {
+        return None;
+    }
+    tool_summary(payload)
+}
+
 pub fn call(payload: &Value) -> Option<Call> {
     Some(Call {
         agent: payload["agent_id"].as_str().map(String::from),

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use peal_proto::Notify;
+use peal_proto::{CommandDone, Notify};
 
 use crate::claude::{Alert, Kind};
 
@@ -45,6 +45,8 @@ pub enum Origin {
     Spotify,
     /// `peal notify`.
     Script,
+    /// A slow terminal command that ended.
+    Command,
     /// Peal's own word about the account, such as usage near a limit: its
     /// own switches decide it, not a source's.
     Peal,
@@ -74,6 +76,8 @@ pub struct Activate {
     /// A session in the VS Code extension's own panel, whose tab can be
     /// brought up by ID once its window is in front.
     pub session: Option<String>,
+    /// A terminal's device: the tab in Terminal or iTerm that runs it.
+    pub tty: Option<String>,
 }
 
 impl Banner {
@@ -135,9 +139,62 @@ impl Banner {
                 bundle_id,
                 folder: (!folder.is_empty()).then(|| folder.to_string()),
                 session: in_extension.then(|| alert.session_id.clone()),
+                tty: None,
             }),
             passive: false,
         }
+    }
+}
+
+impl Banner {
+    /// A slow command that ended: the command, whether it passed and how
+    /// long it took, and the project it ran in. A click brings its
+    /// terminal tab back.
+    pub fn from_command(done: CommandDone, sound_on_pass: bool) -> Self {
+        let passed = done.code == 0;
+        let length = length(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
+        let command = done
+            .command
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        Self {
+            thread: "command".into(),
+            origin: Origin::Command,
+            title: command,
+            subtitle: Some(if passed {
+                format!("Passed · {length}")
+            } else {
+                format!("Failed · exit {} · {length}", done.code)
+            }),
+            body: done.cwd.as_deref().map(crate::store::project_name),
+            sound: match (passed, sound_on_pass) {
+                (true, true) => Sound::Named("Glass"),
+                (true, false) => Sound::Silent,
+                (false, _) => Sound::Named("Basso"),
+            },
+            image: Some(Image::Glyph(Glyph::Default)),
+            activate: done.host.map(|bundle_id| Activate {
+                bundle_id,
+                folder: done.cwd,
+                session: None,
+                tty: done.tty,
+            }),
+            passive: false,
+        }
+    }
+}
+
+/// `45 s`, `2 min 14 s`, `1 h 3 min`.
+fn length(time: Duration) -> String {
+    let secs = time.as_secs();
+    match secs {
+        0..60 => format!("{secs} s"),
+        60..3600 if secs.is_multiple_of(60) => format!("{} min", secs / 60),
+        60..3600 => format!("{} min {} s", secs / 60, secs % 60),
+        _ => format!("{} h {} min", secs / 3600, secs % 3600 / 60),
     }
 }
 
@@ -178,6 +235,42 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_command_says_how_it_went_and_brings_its_tab_back() {
+        let done = |code| CommandDone {
+            command: "cargo build --release\n".into(),
+            code,
+            seconds: 134.6,
+            cwd: Some("/Users/me/Projects/web".into()),
+            tty: Some("/dev/ttys004".into()),
+            host: Some("com.apple.Terminal".into()),
+        };
+        let passed = Banner::from_command(done(0), true);
+        assert_eq!(passed.title, "cargo build --release");
+        assert_eq!(passed.line(), "Passed · 2 min 14 s · web");
+        assert_eq!(passed.sound, Sound::Named("Glass"));
+        assert_eq!(
+            passed.activate.and_then(|a| a.tty).as_deref(),
+            Some("/dev/ttys004")
+        );
+        let failed = Banner::from_command(done(2), false);
+        assert_eq!(failed.line(), "Failed · exit 2 · 2 min 14 s · web");
+        assert_eq!(failed.sound, Sound::Named("Basso"));
+        assert_eq!(Banner::from_command(done(0), false).sound, Sound::Silent);
+        assert_eq!(length(Duration::from_secs(45)), "45 s");
+        assert_eq!(length(Duration::from_secs(300)), "5 min");
+        assert_eq!(length(Duration::from_secs(3780)), "1 h 3 min");
+        // Past what a Duration holds, from a garbled message: no panic.
+        let absurd = CommandDone {
+            seconds: 1e300,
+            ..done(1)
+        };
+        assert_eq!(
+            Banner::from_command(absurd, true).title,
+            "cargo build --release"
+        );
+    }
+
+    #[test]
     fn claude_banner_puts_the_session_first() {
         let banner = Banner::from_alert(
             alert(Kind::Approval),
@@ -198,6 +291,7 @@ mod tests {
                 bundle_id: "com.microsoft.VSCode".into(),
                 folder: Some("/Users/me/Projects/peal".into()),
                 session: None,
+                tty: None,
             })
         );
     }

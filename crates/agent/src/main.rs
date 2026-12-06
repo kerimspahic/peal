@@ -13,6 +13,7 @@ mod notifier;
 mod panel_view;
 mod pill;
 mod power;
+mod shelf;
 mod socket;
 mod space;
 mod spotify;
@@ -174,6 +175,7 @@ fn main() {
         });
     });
     watch_screens(mtm);
+    notch::watch_drags();
     hotkey::register();
 
     notifier::start();
@@ -432,6 +434,7 @@ fn watch_screens(mtm: MainThreadMarker) {
 fn refresh(app: &mut App) {
     let now = Instant::now();
     app.store.prune(now);
+    app.store.wake_over(now);
     // The store decides what is still held; a hook it let go of, answered
     // elsewhere, timed out or ended, is released here and nowhere else.
     app.held
@@ -604,6 +607,7 @@ pub fn notch_event(event: notch::Event) {
                         bundle_id: "com.microsoft.VSCode".into(),
                         folder: Some(run.dir.clone()),
                         session: Some(run.session.clone()),
+                        tty: None,
                     }),
                     notch::RunAct::Reveal => dispatch::reveal(run),
                 }
@@ -654,6 +658,10 @@ pub fn notch_event(event: notch::Event) {
                 refresh(app);
             }),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
+            Some(notch::Effect::Wake(session)) => with_app(|app| {
+                app.store.set_wake(session);
+                refresh(app);
+            }),
             Some(notch::Effect::FetchUsage) => with_app(|app| {
                 let quiet = app
                     .usage_asked
@@ -803,6 +811,15 @@ pub fn announce(banner: Banner) {
 }
 
 fn announce_in(app: &mut App, mut banner: Banner) {
+    // Wake me: only its session's news comes through, and a request that
+    // needs Touch ID, which would lose work if it sat unseen.
+    let session = banner.thread.strip_prefix("claude-");
+    let touch_id = banner.origin == banner::Origin::Claude(claude::Kind::Approval)
+        && session.is_some_and(|id| app.store.needs_touch_id(id, Instant::now()));
+    if app.config.enabled(banner.origin) && !touch_id && app.store.hush(session) {
+        refresh(app);
+        return;
+    }
     let in_front = banner.activate.as_ref().is_some_and(|target| {
         NSWorkspace::sharedWorkspace()
             .frontmostApplication()
@@ -839,6 +856,26 @@ fn announce_in(app: &mut App, mut banner: Banner) {
         }
         Route::Nothing => {}
     }
+}
+
+/// Interrupted with ⌃C: you were there to stop it.
+const INTERRUPTED: i32 = 130;
+
+/// A slow terminal command ended. News only when it ran long enough, isn't
+/// one you live in (an editor, ssh), and its terminal isn't in front.
+fn command_done(app: &mut App, done: peal_proto::CommandDone) {
+    if done.code == INTERRUPTED || !app.config.commands.reports(&done.command, done.seconds) {
+        return;
+    }
+    let front = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|front| front.bundleIdentifier())
+        .map(|id| id.to_string());
+    if done.host.is_some() && front == done.host {
+        return;
+    }
+    let banner = Banner::from_command(done, app.config.commands.sound_on_pass);
+    announce_in(app, banner);
 }
 
 /// A click on a pill takes you to what it announced. Every other pill goes
@@ -899,6 +936,10 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 /// permission request the notch can answer keeps this thread, and its hook,
 /// waiting for Allow or Deny; every other connection closes on return.
 fn on_message(message: Message, connection: socket::Connection) {
+    if let Message::Command(done) = message {
+        DispatchQueue::main().exec_async(move || with_app(|app| command_done(app, done)));
+        return;
+    }
     let prepared = prepare(message);
     let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
     let session_id = prepared.session.as_ref().map(|(event, _)| event.id.clone());
@@ -966,6 +1007,7 @@ fn on_message(message: Message, connection: socket::Connection) {
                     // Guard allows this lane unasked: no drop-down, no sound.
                     if allow_now {
                         announce.store(false, Ordering::Relaxed);
+                        app.store.note_guarded(&id, held);
                         self::answer(app, &id, held, Decision::Allow);
                     }
                 }
@@ -1078,6 +1120,12 @@ fn prepare(message: Message) -> Prepared {
             project_dir,
             entrypoint,
         } => (payload, host, project_dir, entrypoint),
+        Message::Command(_) => {
+            return Prepared {
+                session: None,
+                banner: None,
+            };
+        }
     };
     let field = |key: &str| payload.get(key).and_then(|v| v.as_str());
     let folder = claude::session_folder(project_dir.as_deref(), field("cwd").unwrap_or_default());
@@ -1134,9 +1182,12 @@ fn prepare(message: Message) -> Prepared {
                 .map(|reply| reply.model)
                 .or_else(|| field("model").map(String::from)),
             subagent: claude::subagent(&payload),
+            helper_kind: claude::helper_kind(&payload),
+            helper_call: claude::helper_call(&payload),
             ask,
             background: claude::background(&payload),
             idle_prompt: field("notification_type") == Some("idle_prompt"),
+            prompt: field("hook_event_name") == Some("UserPromptSubmit"),
             step: claude::step(&payload),
             plan: claude::plan(&payload),
             guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {

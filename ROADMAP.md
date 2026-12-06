@@ -48,7 +48,12 @@ Past the phases, each release adds to what's built:
   session runs with Claude Code's own sign-in; an opened row shows the
   session's last five calls and its plan; Allow all for sessions waiting on
   the same call; a click while the notch opens is kept.
-- **Next:** slow commands and wake me when done.
+- **0.7:** the shelf, a sliver under the notch holding up to four files on
+  their way somewhere, with a Shelf tab for pinned ones; wake me when done
+  (⌃⌥W), which holds everything else back until one session finishes or
+  needs you; slow commands from zsh (`peal install-shell`) when their
+  terminal isn't in front; one line per helper from the helpers chip; an
+  optional line per row saying what Guard allowed this turn.
 
 ## 0. Skeleton (done)
 

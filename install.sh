@@ -73,6 +73,7 @@ install() {
 uninstall() {
 	if [ -x "$app/Contents/MacOS/peal" ]; then
 		"$app/Contents/MacOS/peal" uninstall-hooks
+		"$app/Contents/MacOS/peal" uninstall-shell || true
 	fi
 	pkill -x peal-agent 2>/dev/null || true
 	# Keep awake's lid-closed mode: put sleep back and take its sudo rule out.
