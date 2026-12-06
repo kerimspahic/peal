@@ -244,8 +244,9 @@ pub fn alert(payload: &Value) -> Option<Alert> {
 pub fn always_label(payload: &Value) -> Option<String> {
     let suggestion = peal_proto::always_suggestion(payload)?;
     if let Some(dir) = suggestion["directories"][0].as_str() {
-        let name = dir.trim_end_matches('/').rsplit('/').next().unwrap_or(dir);
-        return Some(format!("{name}/"));
+        let dir = dir.trim_end_matches(crate::home::SEPARATORS);
+        let name = dir.rsplit(crate::home::SEPARATORS).next().unwrap_or(dir);
+        return Some(format!("{name}{}", std::path::MAIN_SEPARATOR));
     }
     let rules = suggestion["rules"].as_array()?;
     let first = &rules[0];
@@ -322,7 +323,10 @@ fn first_line(text: &str) -> Option<String> {
 }
 
 fn file_name(path: &str) -> String {
-    path.rsplit('/').next().unwrap_or(path).to_string()
+    path.rsplit(crate::home::SEPARATORS)
+        .next()
+        .unwrap_or(path)
+        .to_string()
 }
 
 /// The folder a session belongs to: where it was started, which is the
@@ -373,9 +377,23 @@ mod tests {
         assert_eq!(
             label(json!([{ "type": "addDirectories", "destination": "session",
                 "directories": ["/Users/me/Work/shop-api/"] }])),
-            Some("shop-api/".into())
+            Some(format!("shop-api{}", std::path::MAIN_SEPARATOR))
         );
         assert_eq!(label(json!([])), None);
+        #[cfg(windows)]
+        assert_eq!(
+            label(json!([{ "type": "addDirectories", "destination": "session",
+                "directories": [r"C:\Users\me\Work\shop-api"] }])),
+            Some(r"shop-api\".into())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_is_named_by_its_file() {
+        let payload = json!({ "tool_name": "Write",
+            "tool_input": { "file_path": r"C:\Users\me\Work\shop-api\made.txt" } });
+        assert_eq!(tool_summary(&payload), Some("Write: made.txt".into()));
     }
 
     fn hook(event: &str, extra: Value) -> Value {
