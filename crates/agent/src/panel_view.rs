@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::Ask;
+use crate::claude::{Ask, TodoState};
 use crate::config::Rule;
 use crate::guard::Lane;
-use crate::store::{AwakeRow, MusicRow, PanelModel, SessionRow, SessionState};
+use crate::store::{Alike, AwakeRow, MusicRow, PanelModel, SessionRow, SessionState};
+use crate::usage::UsageView;
 
 /// Full rows, for sessions waiting or working. Finished ones are compact,
 /// up to `MAX_COMPACT`, and anything past both is counted.
@@ -81,6 +82,40 @@ pub struct RowView {
     pub covers: Option<String>,
     /// Started from the notch.
     pub run: Option<RunView>,
+    /// The to-do list, when the session keeps one.
+    pub plan: Option<PlanView>,
+    /// The latest calls, newest first: how long ago, the tool, and on what.
+    pub trail: Vec<(String, String, String)>,
+    /// Opened to show its trail and plan.
+    pub expanded: bool,
+}
+
+impl RowView {
+    /// A click on the row opens it, when it has something to show.
+    pub fn expandable(&self) -> bool {
+        !self.compact && (!self.trail.is_empty() || self.plan.is_some())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanView {
+    /// `3 of 5`.
+    pub progress: String,
+    /// Of the steps done, 0 to 1.
+    pub fraction: f64,
+    pub steps: Vec<(String, TodoState)>,
+}
+
+/// One Allow for several sessions waiting on the same call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AlikeView {
+    pub heading: String,
+    /// The command, path or input, without the tool's name.
+    pub detail: String,
+    /// Whose they are: `web, shop and docs · each in its own folder`.
+    pub whose: String,
+    pub button: String,
+    pub members: Vec<(String, u64)>,
 }
 
 /// Allow and Deny, with how long the notch can still answer.
@@ -116,14 +151,28 @@ pub struct PanelView {
     pub selected: Option<usize>,
     /// Keep awake's label, so the toolbar redraws as it changes.
     pub awake: Option<String>,
+    pub alike: Option<AlikeView>,
+    pub usage: Option<UsageView>,
 }
 
 /// The keyboard follows a session, not a row: rows reorder and leave as
 /// requests are answered elsewhere, and Return must never land on a
 /// request you didn't pick.
-pub fn view(model: &PanelModel, tab: Tab, selected: Option<&str>) -> PanelView {
+pub fn view(
+    model: &PanelModel,
+    tab: Tab,
+    selected: Option<&str>,
+    expanded: Option<&str>,
+) -> PanelView {
     let shown = shown(model);
-    let rows: Vec<RowView> = shown.iter().map(|s| row(s)).collect();
+    let rows: Vec<RowView> = shown
+        .iter()
+        .map(|s| {
+            let mut row = row(s);
+            row.expanded = expanded == Some(s.id.as_str()) && row.expandable();
+            row
+        })
+        .collect();
     PanelView {
         tab,
         selected: selected
@@ -133,6 +182,51 @@ pub fn view(model: &PanelModel, tab: Tab, selected: Option<&str>) -> PanelView {
         rows,
         music: model.music.as_ref().map(music),
         awake: model.awake.as_ref().map(awake_label),
+        alike: model.alike.as_ref().map(alike),
+        usage: model.usage.clone(),
+    }
+}
+
+fn alike(alike: &Alike) -> AlikeView {
+    let n = alike.members.len();
+    let what = match alike.tool.as_str() {
+        "Bash" => "run the same command".to_string(),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => "edit the same file".to_string(),
+        "Read" => "read the same file".to_string(),
+        "WebFetch" => "fetch the same page".to_string(),
+        tool => format!("make the same {tool} call"),
+    };
+    let detail = alike
+        .detail
+        .strip_prefix(&format!("{}: ", alike.tool))
+        .unwrap_or(&alike.detail)
+        .to_string();
+    let mut projects = alike.projects.clone();
+    projects.dedup();
+    let names = match projects.as_slice() {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let whose = if alike.same_folder {
+        format!("All in {names}")
+    } else {
+        format!("{names} · each in its own folder")
+    };
+    AlikeView {
+        heading: format!("{n} sessions ask to {what}"),
+        detail,
+        whose,
+        button: format!("Allow all {n}"),
+        members: alike.members.clone(),
+    }
+}
+
+/// A step's age in the trail: seconds would rebuild the panel every second.
+fn step_age(age: Duration) -> String {
+    match self::age(age).as_str() {
+        "just now" => "now".into(),
+        age => age.into(),
     }
 }
 
@@ -193,8 +287,8 @@ fn row(session: &SessionRow) -> RowView {
             session.detail.clone(),
         ),
         SessionState::Working => (
-            match (&session.ruled, &session.detail) {
-                (Some(rule), _) => format!("Working · allowed by {rule}"),
+            match (&session.allowed, &session.detail) {
+                (Some(note), _) => format!("Working · {note}"),
                 // The age goes first: the command can be long, and the line
                 // is truncated at its end.
                 (None, Some(detail)) => format!("Working · {age} · {detail}"),
@@ -290,6 +384,31 @@ fn row(session: &SessionRow) -> RowView {
             fraction: (left.as_secs_f64() / APPROVAL_WAIT.as_secs_f64()).clamp(0.0, 1.0),
             seconds: left.as_secs_f64(),
         }),
+        plan: (!session.plan.is_empty()).then(|| {
+            let done = session
+                .plan
+                .iter()
+                .filter(|(_, state)| *state == TodoState::Done)
+                .count();
+            let total = session.plan.len();
+            PlanView {
+                progress: format!("{done} of {total}"),
+                fraction: done as f64 / total as f64,
+                steps: session.plan.clone(),
+            }
+        }),
+        trail: session
+            .trail
+            .iter()
+            .map(|step| {
+                (
+                    step_age(step.age),
+                    step.tool.clone(),
+                    step.argument.clone().unwrap_or_default(),
+                )
+            })
+            .collect(),
+        expanded: false,
     }
 }
 
@@ -528,7 +647,9 @@ mod tests {
             context: None,
             ask: None,
             covers: 0,
-            ruled: None,
+            allowed: None,
+            trail: Vec::new(),
+            plan: Vec::new(),
             run: None,
             approval: None,
             request: None,
@@ -620,7 +741,7 @@ mod tests {
             music: None,
             ..Default::default()
         };
-        let v = view(&model, Tab::Claude, None);
+        let v = view(&model, Tab::Claude, None, None);
         assert_eq!(v.rows.len(), MAX_ROWS);
         assert_eq!(v.more, 2);
     }
@@ -634,7 +755,7 @@ mod tests {
             music: None,
             ..Default::default()
         };
-        let v = view(&model, Tab::Claude, None);
+        let v = view(&model, Tab::Claude, None, None);
         assert_eq!(v.rows.len(), MAX_ROWS + MAX_COMPACT);
         assert!(v.rows[..MAX_ROWS].iter().all(|r| !r.compact));
         assert!(v.rows[MAX_ROWS..].iter().all(|r| r.compact));
@@ -669,8 +790,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(first_selection(&model).as_deref(), Some("held"));
-        assert_eq!(view(&model, Tab::Claude, Some("held")).selected, Some(1));
-        assert_eq!(view(&model, Tab::Music, Some("held")).selected, None);
+        assert_eq!(
+            view(&model, Tab::Claude, Some("held"), None).selected,
+            Some(1)
+        );
+        assert_eq!(view(&model, Tab::Music, Some("held"), None).selected, None);
         assert_eq!(first_selection(&PanelModel::default()), None);
         assert_eq!(step(&model, "plain", false).as_deref(), Some("held"));
         assert_eq!(step(&model, "held", false).as_deref(), Some("held"));
@@ -690,7 +814,7 @@ mod tests {
             music: None,
             ..Default::default()
         };
-        assert_eq!(view(&both, Tab::Claude, Some("ls")).selected, Some(0));
+        assert_eq!(view(&both, Tab::Claude, Some("ls"), None).selected, Some(0));
         // `ls` was answered in the terminal: nothing is selected, rather
         // than `rm` sliding up under the keyboard.
         let only_rm = PanelModel {
@@ -698,7 +822,7 @@ mod tests {
             music: None,
             ..Default::default()
         };
-        assert_eq!(view(&only_rm, Tab::Claude, Some("ls")).selected, None);
+        assert_eq!(view(&only_rm, Tab::Claude, Some("ls"), None).selected, None);
     }
 
     #[test]
@@ -730,6 +854,76 @@ mod tests {
             art: None,
         });
         assert_eq!(paused.remaining, None);
+    }
+
+    #[test]
+    fn an_opened_row_shows_its_plan_and_trail_and_only_one_opens() {
+        let mut s = session(SessionState::Working, 240);
+        s.plan = vec![
+            ("Reproduce".into(), TodoState::Done),
+            ("Find the rounding".into(), TodoState::Done),
+            ("Fix it".into(), TodoState::Doing),
+            ("Add a test".into(), TodoState::Pending),
+            ("Run the suite".into(), TodoState::Pending),
+        ];
+        s.trail = vec![
+            crate::store::TrailStep {
+                tool: "Bash".into(),
+                argument: Some("npm test".into()),
+                age: Duration::from_secs(5),
+            },
+            crate::store::TrailStep {
+                tool: "Edit".into(),
+                argument: Some("total.ts".into()),
+                age: Duration::from_secs(130),
+            },
+        ];
+        let other = with_id("b", session(SessionState::Working, 0));
+        let model = PanelModel {
+            sessions: vec![s, other],
+            ..Default::default()
+        };
+        let v = view(&model, Tab::Claude, None, Some("a"));
+        let plan = v.rows[0].plan.as_ref().unwrap();
+        assert_eq!(plan.progress, "2 of 5");
+        assert!((plan.fraction - 0.4).abs() < 1e-9);
+        assert_eq!(
+            v.rows[0].trail,
+            vec![
+                ("now".into(), "Bash".into(), "npm test".into()),
+                ("2 min".into(), "Edit".into(), "total.ts".into()),
+            ]
+        );
+        assert!(v.rows[0].expanded);
+        // Nothing to show: the click opens the session instead.
+        assert!(!v.rows[1].expandable());
+        assert!(!view(&model, Tab::Claude, None, Some("b")).rows[1].expanded);
+    }
+
+    #[test]
+    fn sessions_alike_get_one_allow_that_names_them() {
+        let alike = Alike {
+            tool: "Bash".into(),
+            detail: "Bash: npm test".into(),
+            members: vec![("w".into(), 1), ("s".into(), 2), ("d".into(), 3)],
+            projects: vec!["web".into(), "shop".into(), "docs".into()],
+            same_folder: false,
+        };
+        let v = self::alike(&alike);
+        assert_eq!(v.heading, "3 sessions ask to run the same command");
+        assert_eq!(v.detail, "npm test");
+        assert_eq!(v.whose, "web, shop and docs · each in its own folder");
+        assert_eq!(v.button, "Allow all 3");
+        let pair = Alike {
+            tool: "Edit".into(),
+            detail: "Edit: ~/p/a.rs".into(),
+            members: vec![("a".into(), 1), ("b".into(), 2)],
+            projects: vec!["peal".into(), "peal".into()],
+            same_folder: true,
+        };
+        let v = self::alike(&pair);
+        assert_eq!(v.heading, "2 sessions ask to edit the same file");
+        assert_eq!(v.whose, "All in peal");
     }
 
     #[test]

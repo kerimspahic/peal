@@ -45,6 +45,9 @@ pub enum Origin {
     Spotify,
     /// `peal notify`.
     Script,
+    /// Peal's own word about the account, such as usage near a limit: its
+    /// own switches decide it, not a source's.
+    Peal,
 }
 
 #[derive(Debug, PartialEq)]

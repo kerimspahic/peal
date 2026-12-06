@@ -1,13 +1,13 @@
 //! Everything live, reduced to what the notch shows. Pure: no AppKit, and
 //! time is passed in, so every state in the brief is a unit test.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Activity, Ask, Call, Hold, Subagent};
+use crate::claude::{Activity, Ask, Call, Hold, Subagent, TodoState};
 use crate::config::Rule;
 use crate::dispatch::Run;
 use crate::guard::Lane;
@@ -73,6 +73,28 @@ pub struct SessionEvent {
     /// The idle prompt, sent a minute after a turn ends, and after an
     /// interrupt, which skips `Stop`.
     pub idle_prompt: bool,
+    /// A tool the main agent started, and what on, for the trail.
+    pub step: Option<(String, Option<String>)>,
+    /// The main agent's to-do list, when it wrote one.
+    pub plan: Option<Vec<(String, TodoState)>>,
+}
+
+/// How many of a session's calls its trail keeps.
+const TRAIL: usize = 5;
+
+#[derive(Debug, Clone, PartialEq)]
+struct Step {
+    tool: String,
+    argument: Option<String>,
+    at: Instant,
+}
+
+/// A step of the trail, as the panel shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrailStep {
+    pub tool: String,
+    pub argument: Option<String>,
+    pub age: Duration,
 }
 
 /// Guard's lane for a request (`None` when it can't tell), what running it
@@ -128,9 +150,12 @@ struct Session {
     /// them.
     background: usize,
     context: Option<(u64, u64)>,
-    /// Allow always saved a rule that covered this session's request too,
-    /// and when.
-    ruled: Option<(String, Instant)>,
+    /// What let it go on without its own click, such as `allowed by npm
+    /// test:*`, and when.
+    allowed: Option<(String, Instant)>,
+    /// The main agent's latest calls, newest first.
+    trail: VecDeque<Step>,
+    plan: Vec<(String, TodoState)>,
 }
 
 impl Session {
@@ -251,8 +276,12 @@ pub struct SessionRow {
     /// Other waiting requests in the project that Allow always's rule would
     /// also allow.
     pub covers: usize,
-    /// The rule that let this session go on without a click, lately.
-    pub ruled: Option<String>,
+    /// What let this session go on without its own click, lately.
+    pub allowed: Option<String>,
+    /// The main agent's latest calls, newest first.
+    pub trail: Vec<TrailStep>,
+    /// Its to-do list, empty when it keeps none.
+    pub plan: Vec<(String, TodoState)>,
     /// Started from the notch: the run it is.
     pub run: Option<Run>,
 }
@@ -347,6 +376,24 @@ pub struct PanelModel {
     pub power: Power,
     /// Dispatched runs, newest first.
     pub runs: Vec<Run>,
+    /// Sessions waiting on the same call, which one Allow can answer.
+    pub alike: Option<Alike>,
+    /// The account's usage, set by the owner: it runs on the wall clock.
+    pub usage: Option<crate::usage::UsageView>,
+}
+
+/// Two or more sessions waiting on the same tool with the same input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alike {
+    pub tool: String,
+    /// What Allow would approve, as each row shows it.
+    pub detail: String,
+    /// Each session and the request Allow would answer, in row order.
+    pub members: Vec<(String, u64)>,
+    /// Their projects, in the same order.
+    pub projects: Vec<String>,
+    /// All in one folder.
+    pub same_folder: bool,
 }
 
 /// Whether keep awake holds with the lid closed too. macOS sleeps on a
@@ -422,6 +469,32 @@ pub struct Store {
 impl Store {
     /// The new request the notch can answer, if the event made one.
     pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) -> Option<u64> {
+        let id = event.id.clone();
+        let step = event.step.clone();
+        let plan = event.plan.clone();
+        let held = self.apply_state(event, activity, now);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            if let Some((tool, argument)) = step {
+                session.trail.push_front(Step {
+                    tool,
+                    argument,
+                    at: now,
+                });
+                session.trail.truncate(TRAIL);
+            }
+            if let Some(plan) = plan {
+                session.plan = plan;
+            }
+        }
+        held
+    }
+
+    fn apply_state(
+        &mut self,
+        event: SessionEvent,
+        activity: Activity,
+        now: Instant,
+    ) -> Option<u64> {
         if event.id.is_empty() {
             return None;
         }
@@ -555,7 +628,15 @@ impl Store {
         let model = previous.as_mut().and_then(|p| p.model.take());
         let background = previous.as_ref().map_or(0, |p| p.background);
         let context = previous.as_ref().and_then(|p| p.context);
-        let ruled = previous.as_ref().and_then(|p| p.ruled.clone());
+        let allowed = previous.as_ref().and_then(|p| p.allowed.clone());
+        let trail = previous
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.trail))
+            .unwrap_or_default();
+        let plan = previous
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.plan))
+            .unwrap_or_default();
         let since = match &previous {
             Some(p) if p.state == state => p.since,
             _ => now,
@@ -593,7 +674,9 @@ impl Store {
                 subagents,
                 background,
                 context,
-                ruled,
+                allowed,
+                trail,
+                plan,
             },
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
@@ -677,7 +760,21 @@ impl Store {
                     .filter_map(|wait| wait.call.as_ref())
                     .any(|call| rule_covers(&rule, call));
             if covered {
-                session.ruled = Some((rule.clone(), now));
+                session.allowed = Some((format!("allowed by {rule}"), now));
+            }
+        }
+    }
+
+    /// Allow all is about to answer these sessions' requests: each row says
+    /// it went on with the others.
+    pub fn note_alike(&mut self, ids: &[String], now: Instant) {
+        let note = match ids.len().saturating_sub(1) {
+            1 => "allowed with 1 other".to_string(),
+            n => format!("allowed with {n} others"),
+        };
+        for id in ids {
+            if let Some(session) = self.sessions.get_mut(id) {
+                session.allowed = Some((note.clone(), now));
             }
         }
     }
@@ -914,12 +1011,22 @@ impl Store {
                     .and_then(|wait| wait.guard.as_ref()?.always.as_deref())
                     .map_or(0, |rule| self.covered(id, &s.folder, rule)),
                 run: self.runs.iter().find(|run| run.session == *id).cloned(),
-                ruled: s
-                    .ruled
+                allowed: s
+                    .allowed
                     .as_ref()
-                    .filter(|(_, at)| now.duration_since(*at) < RULED_SHOWN)
+                    .filter(|(_, at)| now.duration_since(*at) < ALLOWED_SHOWN)
                     .filter(|_| s.state != SessionState::Waiting)
-                    .map(|(rule, _)| rule.clone()),
+                    .map(|(note, _)| note.clone()),
+                trail: s
+                    .trail
+                    .iter()
+                    .map(|step| TrailStep {
+                        tool: step.tool.clone(),
+                        argument: step.argument.clone(),
+                        age: now.duration_since(step.at),
+                    })
+                    .collect(),
+                plan: s.plan.clone(),
             })
             .collect();
         let rank = |state| match state {
@@ -960,6 +1067,7 @@ impl Store {
             KeepAwake::Sessions => AwakeRow::Sessions,
             KeepAwake::Always => AwakeRow::Always,
         });
+        let alike = self.alike(&sessions, now);
         PanelModel {
             sessions,
             music,
@@ -968,7 +1076,57 @@ impl Store {
             lid_ready: self.lid_ready,
             power: self.power,
             runs: self.runs.clone(),
+            alike,
+            usage: None,
         }
+    }
+
+    /// The largest set of sessions whose answerable request is the same
+    /// tool with the same input, if two or more are. A question or a plan
+    /// needs its own answer, and a request Guard wants Touch ID for gets its
+    /// own look, so neither joins one.
+    fn alike(&self, rows: &[SessionRow], now: Instant) -> Option<Alike> {
+        let fronts: Vec<(&SessionRow, &Wait)> = rows
+            .iter()
+            .filter(|row| row.state == SessionState::Waiting)
+            .filter_map(|row| Some((row, self.sessions.get(&row.id)?.front(now)?)))
+            .filter(|(_, wait)| {
+                wait.approval_left(now).is_some()
+                    && wait.ask.is_none()
+                    && wait.call.is_some()
+                    && wait.guard.as_ref().is_none_or(|g| g.rule != Rule::TouchId)
+            })
+            .collect();
+        let mut best: Option<Vec<&(&SessionRow, &Wait)>> = None;
+        for (at, (_, wait)) in fronts.iter().enumerate() {
+            let call = wait.call.as_ref()?;
+            // Each set is found once, from its first row.
+            let earlier = fronts[..at]
+                .iter()
+                .any(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_work(call)));
+            if earlier {
+                continue;
+            }
+            let group: Vec<_> = fronts[at..]
+                .iter()
+                .filter(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_work(call)))
+                .collect();
+            if group.len() > best.as_ref().map_or(1, Vec::len) {
+                best = Some(group);
+            }
+        }
+        let group = best?;
+        let (first, wait) = group[0];
+        Some(Alike {
+            tool: wait.call.as_ref()?.tool.clone(),
+            detail: first.detail.clone().unwrap_or_default(),
+            members: group
+                .iter()
+                .map(|(row, wait)| (row.id.clone(), wait.request))
+                .collect(),
+            projects: group.iter().map(|(row, _)| row.project.clone()).collect(),
+            same_folder: group.iter().all(|(row, _)| row.folder == first.folder),
+        })
     }
 
     /// When the model will next change with no new event, so the caller can
@@ -1022,8 +1180,8 @@ impl Store {
     }
 }
 
-/// How long a row says a rule, not a click, let it go on.
-const RULED_SHOWN: Duration = Duration::from_secs(60);
+/// How long a row says what, other than its own click, let it go on.
+const ALLOWED_SHOWN: Duration = Duration::from_secs(60);
 
 /// Whether the rule Allow always saves, as its label names it, covers this
 /// call too: `npm test:*` any `npm test` command, `npm test` that command
@@ -1444,6 +1602,15 @@ mod tests {
         }
     }
 
+    impl SessionEvent {
+        fn with_folder(self, folder: &str) -> Self {
+            Self {
+                folder: folder.into(),
+                ..self
+            }
+        }
+    }
+
     fn request(id: &str, store: &Store) -> u64 {
         store.sessions[id].waits[0].request
     }
@@ -1807,14 +1974,115 @@ mod tests {
         store.note_always("a", request, t0);
         assert!(store.answer("a", request, t0));
         // Still waiting: nothing let it go yet, so the row says nothing.
-        assert_eq!(row(&store, "b").ruled, None);
+        assert_eq!(row(&store, "b").allowed, None);
         store.apply(
             tool("b", Hold::ToolEnd, bash("npm test -- auth", None)),
             Activity::Working,
             t0,
         );
-        assert_eq!(row(&store, "b").ruled.as_deref(), Some("npm test:*"));
-        assert_eq!(row(&store, "c").ruled, None);
+        assert_eq!(
+            row(&store, "b").allowed.as_deref(),
+            Some("allowed by npm test:*")
+        );
+        assert_eq!(row(&store, "c").allowed, None);
+    }
+
+    #[test]
+    fn the_trail_keeps_the_last_five_calls_and_the_plan_its_latest_list() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        for (n, command) in ["a", "b", "c", "d", "e", "f"].into_iter().enumerate() {
+            let step = SessionEvent {
+                step: Some(("Bash".into(), Some(command.into()))),
+                ..tool("a", Hold::ToolStart, bash(command, None))
+            };
+            store.apply(step, Activity::Working, t0 + Duration::from_secs(n as u64));
+        }
+        let todos = |states: &[TodoState]| SessionEvent {
+            plan: Some(
+                states
+                    .iter()
+                    .enumerate()
+                    .map(|(n, state)| (format!("Step {n}"), *state))
+                    .collect(),
+            ),
+            ..event("a", "/p/peal")
+        };
+        store.apply(
+            todos(&[TodoState::Done, TodoState::Doing]),
+            Activity::Working,
+            t0,
+        );
+        // A request and its answer replace the session's state, not its trail.
+        store.apply(held("a"), Activity::Waiting, t0);
+        let now = t0 + Duration::from_secs(10);
+        let row = &store.panel(now).sessions[0];
+        let commands: Vec<_> = row.trail.iter().map(|s| s.argument.as_deref()).collect();
+        assert_eq!(
+            commands,
+            [Some("f"), Some("e"), Some("d"), Some("c"), Some("b")]
+        );
+        assert_eq!(row.trail[0].age, Duration::from_secs(5));
+        assert_eq!(row.plan.len(), 2);
+        store.apply(todos(&[]), Activity::Working, now);
+        assert!(store.panel(now).sessions[0].plan.is_empty());
+        store.apply(event("a", "/p/peal"), Activity::Ended, now);
+        store.apply(event("a", "/p/peal"), Activity::Started, now);
+        assert!(store.panel(now).sessions.is_empty());
+    }
+
+    #[test]
+    fn sessions_waiting_on_the_same_call_are_alike() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let ask = |id: &str, folder: &str, command: &str, agent: Option<&str>| SessionEvent {
+            detail: Some(format!("Bash: {command}")),
+            ..tool(id, Hold::Request { answerable: true }, bash(command, agent)).with_folder(folder)
+        };
+        store.apply(ask("w", "/p/web", "npm test", None), Activity::Waiting, t0);
+        assert_eq!(store.panel(t0).alike, None);
+        store.apply(
+            ask("s", "/p/shop", "npm test", Some("a1")),
+            Activity::Waiting,
+            t0,
+        );
+        store.apply(
+            ask("l", "/p/web", "npm run lint", None),
+            Activity::Waiting,
+            t0,
+        );
+        let touch = SessionEvent {
+            guard: Some(GuardNote {
+                lane: None,
+                loses: None,
+                rule: Rule::TouchId,
+                always: None,
+            }),
+            ..ask("t", "/p/docs", "npm test", None)
+        };
+        store.apply(touch, Activity::Waiting, t0);
+        let alike = store.panel(t0).alike.unwrap();
+        assert_eq!(alike.tool, "Bash");
+        assert_eq!(alike.detail, "Bash: npm test");
+        let ids: Vec<&str> = alike.members.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"w") && ids.contains(&"s"));
+        assert!(!alike.same_folder);
+
+        store.note_alike(&["w".into(), "s".into()], t0);
+        for (id, request) in &alike.members {
+            assert!(store.answer(id, *request, t0));
+        }
+        let row = |id: &str| {
+            store
+                .panel(t0)
+                .sessions
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+        };
+        assert_eq!(row("w").allowed.as_deref(), Some("allowed with 1 other"));
+        assert_eq!(store.panel(t0).alike, None);
     }
 
     #[test]

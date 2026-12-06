@@ -19,13 +19,14 @@ use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
     NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightBold,
-    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
-    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
-    NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen, NSScrollView,
-    NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSound, NSStringDrawing,
-    NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSControlStateValueOn, NSEvent, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
+    NSGlassEffectView, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView,
+    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen,
+    NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSound,
+    NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -45,14 +46,15 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
-use crate::claude::{Ask, Kind};
+use crate::claude::{Ask, Kind, TodoState};
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
-use crate::panel_view::{self, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
+use crate::panel_view::{self, AlikeView, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
 use crate::store::{
     AwakeRow, KeepAwake, Left, Lid, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
 };
 use crate::theme::{self, Fill, Paint, Palette};
+use crate::usage::UsageView;
 
 /// The concave flare where the shape meets the menu bar.
 const EAR: CGFloat = 6.0;
@@ -108,7 +110,7 @@ const CLOSE_DELAY: Duration = Duration::from_millis(350);
 /// what the click did.
 const SHRUNK_CLOSE_DELAY: Duration = Duration::from_millis(1600);
 const CANVAS_WIDTH: CGFloat = PANEL_WIDTH + 2.0 * EAR;
-const CANVAS_HEIGHT: CGFloat = 720.0;
+const CANVAS_HEIGHT: CGFloat = 800.0;
 /// Comfortably wider than the rim Liquid Glass draws at its own edge.
 const GLASS_OVERHANG: CGFloat = 40.0;
 /// The most lines a row's command or question wraps to, room permitting.
@@ -172,6 +174,8 @@ pub enum Event {
     ArrivalDone(u64),
     Tick(u64),
     Action(Action),
+    /// A click while the panel was still opening, where the window had it.
+    HeldClick(CGPoint),
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +185,11 @@ pub enum Action {
     Close,
     /// The session the button was drawn for.
     OpenSession(String),
+    /// A click on a session's row, outside its buttons.
+    Row(String),
+    /// One Allow for every session in the set, and the request each had.
+    AllowAll(Vec<(String, u64)>),
+    UsageMenu,
     /// The session and request the button was drawn for, captured at the
     /// click: the panel can be rebuilt before the click is handled.
     Allow(String, u64),
@@ -244,6 +253,8 @@ pub enum Effect {
         request: u64,
         decision: Decision,
     },
+    /// Plain Allow for each of these sessions and requests.
+    AnswerAll(Vec<(String, u64)>),
     Configure(Change),
     RevealConfig,
     Quit,
@@ -293,6 +304,10 @@ thread_local! {
     /// become key would take the keyboard from your app on every click.
     static KEYABLE: Cell<bool> = const { Cell::new(false) };
     static TOKENS: Cell<u64> = const { Cell::new(0) };
+    /// Until when the panel is growing open: its content is still springing
+    /// up from smaller, so where a click lands isn't yet where it looks. A
+    /// deadline, so a landing that never reports can't swallow clicks.
+    static OPENING: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// A row's buttons carry the session (and request) they were drawn for in
@@ -348,6 +363,18 @@ define_class!(
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
             crate::notch_event(Event::Key(KEY_ESCAPE));
+        }
+
+        /// A click while the panel opens is held, and done once it has
+        /// landed, on what was under the cursor as it looked then.
+        #[unsafe(method(sendEvent:))]
+        fn send_event(&self, event: &NSEvent) {
+            let opening = OPENING.get().is_some_and(|until| Instant::now() < until);
+            if opening && event.r#type() == NSEventType::LeftMouseDown {
+                crate::notch_event(Event::HeldClick(event.locationInWindow()));
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), sendEvent: event] };
         }
 
         #[unsafe(method(resignKeyWindow))]
@@ -424,8 +451,9 @@ define_class!(
 );
 
 define_class!(
-    /// A session row: a click anywhere outside its buttons opens the session.
-    /// Its identifier is the session's ID.
+    /// A session row: a click anywhere outside its buttons opens the row, or
+    /// the session when the row has nothing more to show. Its identifier is
+    /// the session's ID.
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PealRowView"]
@@ -438,7 +466,7 @@ define_class!(
         fn mouse_down(&self, _event: &NSEvent) {
             let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
             if let Some(id) = id {
-                crate::notch_event(Event::Action(Action::OpenSession(id.to_string())));
+                crate::notch_event(Event::Action(Action::Row(id.to_string())));
             }
         }
 
@@ -482,6 +510,26 @@ define_class!(
             if let Some((session, Some(request))) = drawn_for(sender) {
                 crate::notch_event(Event::Action(Action::Allow(session, request)));
             }
+        }
+        #[unsafe(method(allowAll:))]
+        fn allow_all(&self, sender: &NSButton) {
+            let mark: Option<Retained<NSString>> = unsafe { msg_send![sender, identifier] };
+            let Some(mark) = mark else {
+                return;
+            };
+            let members = mark
+                .to_string()
+                .split('\u{1e}')
+                .filter_map(|member| {
+                    let (session, request) = member.split_once('\u{1f}')?;
+                    Some((session.to_string(), request.parse().ok()?))
+                })
+                .collect();
+            crate::notch_event(Event::Action(Action::AllowAll(members)));
+        }
+        #[unsafe(method(usageMenu:))]
+        fn usage_menu(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::UsageMenu));
         }
         #[unsafe(method(allowAlways:))]
         fn allow_always(&self, sender: &NSButton) {
@@ -813,6 +861,13 @@ pub struct Notch {
     settings_page: usize,
     /// A newer release, and whether it is being installed.
     update: Option<(String, bool)>,
+    /// The session whose row is open on its trail and plan.
+    expanded: Option<String>,
+    /// The usage strip shows under the tabs.
+    usage_strip: bool,
+    /// Where a click made while the panel opened was aimed, in the clip's
+    /// coordinates once laid out.
+    held_click: Option<CGPoint>,
 }
 
 impl Notch {
@@ -1003,6 +1058,9 @@ impl Notch {
             config: Config::default(),
             settings_page: 0,
             update: None,
+            expanded: None,
+            usage_strip: false,
+            held_click: None,
         };
         let path = notch.path(body);
         notch.shape.setPath(Some(&path));
@@ -1154,8 +1212,55 @@ impl Notch {
             }
             Event::Tick(tick) => self.update_elapsed(tick),
             Event::Action(action) => return self.act(action),
+            Event::HeldClick(point) => self.hold_click(point),
         }
         None
+    }
+
+    /// The content springs up from smaller about the notch, so the view
+    /// under the cursor now is not the one drawn there. The click is taken
+    /// back through the scale it was drawn at, to where that view sits once
+    /// the panel lands.
+    fn hold_click(&mut self, point: CGPoint) {
+        let Some(layer) = self.content.as_ref().and_then(|(view, _)| view.layer()) else {
+            return;
+        };
+        // SAFETY: read on the main thread, for this one turn.
+        let drawn = unsafe { layer.presentationLayer() }.unwrap_or(layer);
+        let t = drawn.transform();
+        let seen = self.clip.convertPoint_fromView(point, None);
+        // About the layer's position, as Core Animation applies it.
+        let at = drawn.position();
+        let scale = |m: CGFloat| if m.abs() < 0.01 { 1.0 } else { m };
+        self.held_click = Some(CGPoint::new(
+            at.x + (seen.x - at.x - t.m41) / scale(t.m11),
+            at.y + (seen.y - at.y - t.m42) / scale(t.m22),
+        ));
+    }
+
+    /// The held click, done on what is there now that the panel has landed.
+    fn release_click(&mut self) {
+        let Some(point) = self.held_click.take() else {
+            return;
+        };
+        let Some((content, _)) = self.content.as_ref().filter(|_| self.is_open()) else {
+            return;
+        };
+        let mut hit = content.hitTest(point);
+        while let Some(view) = hit {
+            if view.isKindOfClass(NSButton::class()) {
+                let _: () = unsafe { msg_send![&*view, performClick: None::<&AnyObject>] };
+                return;
+            }
+            if view.isKindOfClass(PealRowView::class()) {
+                let id: Option<Retained<NSString>> = unsafe { msg_send![&*view, identifier] };
+                if let Some(id) = id {
+                    crate::notch_event(Event::Action(Action::Row(id.to_string())));
+                }
+                return;
+            }
+            hit = unsafe { view.superview() };
+        }
     }
 
     /// A new event drops down for a few seconds, then folds into its wing.
@@ -1252,6 +1357,8 @@ impl Notch {
             self.place_window(self.body);
             self.panel
                 .setIgnoresMouseEvents(self.ignores_mouse(self.is_idle(self.body)));
+            OPENING.set(None);
+            self.release_click();
         }
     }
 
@@ -1515,6 +1622,37 @@ impl Notch {
                     session: row.in_extension.then_some(row.id),
                 }));
             }
+            Action::Row(id) => {
+                let expandable = self
+                    .shown
+                    .as_ref()
+                    .and_then(|view| view.rows.iter().find(|row| row.id == id))
+                    .is_some_and(RowView::expandable);
+                if !expandable {
+                    return self.act(Action::OpenSession(id));
+                }
+                // One row open at a time: opening another closes this one.
+                self.expanded = if self.expanded.as_deref() == Some(id.as_str()) {
+                    None
+                } else {
+                    Some(id)
+                };
+                self.redraw_open();
+            }
+            Action::AllowAll(members) => {
+                // Only the requests still on screen; the rest were answered
+                // elsewhere meanwhile.
+                let members: Vec<(String, u64)> = members
+                    .into_iter()
+                    .filter(|(id, request)| self.answer(id, *request, Decision::Allow).is_some())
+                    .collect();
+                return (!members.is_empty()).then_some(Effect::AnswerAll(members));
+            }
+            Action::UsageMenu => {
+                self.usage_strip = !self.usage_strip;
+                self.awake_strip = false;
+                self.redraw_open();
+            }
             Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
             Action::AllowAlways(id, request) => {
                 return self.answer(&id, request, Decision::AllowAlways);
@@ -1623,6 +1761,7 @@ impl Notch {
             }
             Action::AwakeMenu => {
                 self.awake_strip = !self.awake_strip;
+                self.usage_strip = false;
                 self.redraw_open();
             }
             Action::KeepAwake(choice) => {
@@ -1723,6 +1862,8 @@ impl Notch {
     }
 
     fn show_closed(&mut self) {
+        OPENING.set(None);
+        self.held_click = None;
         self.set_content(None);
         self.elapsed = None;
         match self.model.clone() {
@@ -1779,7 +1920,12 @@ impl Notch {
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
-        let view = panel_view::view(&self.panel_model, tab, self.selection().as_deref());
+        let view = panel_view::view(
+            &self.panel_model,
+            tab,
+            self.selection().as_deref(),
+            self.expanded.as_deref(),
+        );
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
             return;
         }
@@ -1841,6 +1987,10 @@ impl Notch {
             content.as_ref().map(|(_, mode)| *mode),
             Some(Mode::Open(_) | Mode::Settings)
         );
+        let was_open = matches!(old_mode, Some(Mode::Open(_) | Mode::Settings));
+        if open && !was_open {
+            OPENING.set(Some(Instant::now() + Duration::from_secs(1)));
+        }
         self.show_backdrop(open && self.palette.glass);
         let Some((new, mode)) = content else {
             return;
@@ -2577,10 +2727,13 @@ impl Notch {
             false,
             CGPoint::new(next, y),
         ));
-        self.toolbar(&content, left, width);
+        self.toolbar(&content, left, width, view.usage.as_ref());
         y -= 10.0;
         if self.awake_strip {
             y = self.awake_strip(&content, left, width, y);
+        }
+        if let Some(usage) = view.usage.as_ref().filter(|_| self.usage_strip) {
+            y = self.usage_strip(&content, usage, left, width, y);
         }
 
         self.elapsed = None;
@@ -3099,7 +3252,7 @@ impl Notch {
     /// nothing else once the wings have made way: the counts the right wing
     /// showed on the left, keep awake, settings and close on the right. The
     /// tabs get the row below to themselves.
-    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat) {
+    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat, usage: Option<&UsageView>) {
         let p = self.palette;
         let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
         let awake = self.panel_model.awake.as_ref();
@@ -3122,6 +3275,8 @@ impl Notch {
             rect(left + width - 98.0, y, 30.0, 28.0),
         );
         cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
+        // The usage gauge sits left of the cup, and of its time left.
+        let mut gauge_x = left + width - 132.0;
         // The time left, small and grey against the cup: there when you
         // look for it, never louder than the counts.
         if let Some(short) = awake.and_then(panel_view::awake_short) {
@@ -3137,8 +3292,25 @@ impl Notch {
             );
             label.setAlignment(NSTextAlignment::Right);
             content.addSubview(&label);
+            gauge_x -= text_w + 2.0;
         }
         content.addSubview(&cup);
+        if let Some(usage) = usage {
+            let frame = rect(gauge_x, y, 30.0, 28.0);
+            let gauge = if self.usage_strip {
+                self.box_view(frame, p.raised, 7.0)
+            } else {
+                let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+                view.setWantsLayer(true);
+                view
+            };
+            gauge.addSubview(&self.dial(usage, 2.2, 1.6, false, rect(6.0, 5.0, 18.0, 18.0)));
+            let button = self.new_button("", sel!(usageMenu:), rect(0.0, 0.0, 30.0, 28.0));
+            button.setTransparent(true);
+            button.setToolTip(Some(&NSString::from_str(&usage.tooltip)));
+            gauge.addSubview(&button);
+            content.addSubview(&gauge);
+        }
         content.addSubview(&self.symbol_button(
             "gearshape",
             "Settings",
@@ -3330,6 +3502,18 @@ impl Notch {
             ));
             return (y, too_long, scrolled);
         }
+        if let Some(alike) = view
+            .alike
+            .as_ref()
+            .filter(|alike| alike.detail.chars().count() <= DETAIL_CHARS)
+        {
+            let strip = self.alike_strip(alike, rect(left, y, width, 0.0));
+            if opening {
+                rise(&strip, CONTENT_DELAY);
+            }
+            y = strip.frame().origin.y - 8.0;
+            content.addSubview(&strip);
+        }
         // Every row at one line of detail, then whatever the canvas has left
         // shared among the rows with a detail.
         let one_line: CGFloat = view
@@ -3341,6 +3525,7 @@ impl Notch {
                 }
                 ROW_HEAD
                     + 8.0
+                    + expansion_height(row)
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
                     + approval_height(row)
                     + run_bar_height(row)
@@ -3388,7 +3573,7 @@ impl Notch {
                     scrolled.push((key, scroll.clone()));
                 }
             }
-            height += approval_height(row) + run_bar_height(row);
+            height += approval_height(row) + run_bar_height(row) + expansion_height(row);
             if row.loses.is_some() {
                 height += LOSES_LINE;
             }
@@ -3523,7 +3708,8 @@ impl Notch {
         frame: CGRect,
     ) -> Retained<NSView> {
         let p = self.palette;
-        let view = self.row_box(frame, row.open_label.map(|_| row.id.as_str()));
+        let clickable = row.open_label.is_some() || row.expandable();
+        let view = self.row_box(frame, clickable.then_some(row.id.as_str()));
         if let Some(layer) = view.layer() {
             if selected {
                 layer.setBorderWidth(1.5);
@@ -3572,7 +3758,20 @@ impl Notch {
         }
 
         let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
-        let text_w = w - 56.0 - 14.0 - button_width;
+        // Says a click opens the row, and that it's open.
+        let chevron_width = if row.expandable() { 18.0 } else { 0.0 };
+        let text_w = w - 56.0 - 14.0 - button_width - chevron_width;
+        if row.expandable() {
+            let chevron = self.label(
+                if row.expanded { "⌄" } else { "›" },
+                13.0,
+                Weight::Semibold,
+                p.done,
+                rect(56.0 + text_w + 2.0, h - (ROW_HEAD + 17.0) / 2.0, 14.0, 17.0),
+            );
+            chevron.setAlignment(NSTextAlignment::Center);
+            view.addSubview(&chevron);
+        }
         self.name_line(&view, row, rect(56.0, h - 30.0, text_w, 17.0));
         // The status shares the title's line, flush right. It gets up to
         // half the line and is cut at its end; the title takes the rest.
@@ -3760,6 +3959,19 @@ impl Notch {
             );
             code.addSubview(&detail.view);
             view.addSubview(&code);
+        }
+        if row.expanded {
+            let height = expansion_height(row);
+            self.expansion(
+                &view,
+                row,
+                rect(
+                    56.0,
+                    h - ROW_HEAD - height + 4.0,
+                    w - 56.0 - 14.0,
+                    height - 4.0,
+                ),
+            );
         }
         // The whole row opens the session; this is the visible way in.
         if let Some(open) = row.open_label {
@@ -3951,6 +4163,11 @@ impl Notch {
             .iter()
             .map(|model| (model.as_str(), model_mark))
             .chain(
+                row.plan
+                    .iter()
+                    .map(|plan| (plan.progress.as_str(), ChipMark::Progress(plan.fraction))),
+            )
+            .chain(
                 row.subagents
                     .iter()
                     .map(|n| (n.as_str(), ChipMark::Working)),
@@ -3971,6 +4188,7 @@ impl Notch {
                     ChipMark::None => 0.0,
                     ChipMark::Working => DOT + 5.0,
                     ChipMark::Context(..) => CONTEXT_RING + 5.0,
+                    ChipMark::Progress(_) => PROGRESS_BAR + 5.0,
                 };
                 (text, mark, 7.0 + room + text_width(text, &font) + 7.0)
             })
@@ -4021,6 +4239,16 @@ impl Notch {
                     ));
                     chip.setToolTip(Some(&NSString::from_str(tip)));
                     text_x += CONTEXT_RING + 5.0;
+                }
+                ChipMark::Progress(fraction) => {
+                    let bar_y = (CHIP_HEIGHT - 4.0) / 2.0;
+                    chip.addSubview(&self.bar(
+                        fraction,
+                        p.working,
+                        rect(8.0, bar_y, PROGRESS_BAR, 4.0),
+                    ));
+                    chip.setToolTip(Some(ns_string!("Steps of its to-do list done")));
+                    text_x += PROGRESS_BAR + 5.0;
                 }
             }
             chip.addSubview(&self.label(
@@ -4541,6 +4769,27 @@ impl Notch {
         focus.setFrameOrigin(CGPoint::new(right, right_y));
         content.addSubview(&focus);
         left_y -= sounds_height;
+        left_y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Usage left", rect(left + 4.0, left_y, column, 14.0)));
+        left_y -= 8.0;
+        let usage = self.switch_group(
+            &[
+                (
+                    Switch::SessionWarning,
+                    "Near the session limit",
+                    "One arrival at 90%",
+                ),
+                (
+                    Switch::WeekWarning,
+                    "Near the week limit",
+                    "At 75%, 90%, and a fast pace",
+                ),
+            ],
+            column,
+        );
+        left_y -= usage.frame().size.height;
+        usage.setFrameOrigin(CGPoint::new(left, left_y));
+        content.addSubview(&usage);
         y = left_y.min(right_y);
 
         y -= 16.0 + 20.0;
@@ -4937,6 +5186,365 @@ impl Notch {
         view
     }
 
+    /// A short bar filled to `fraction` over a faint track of its colour.
+    fn bar(&self, fraction: f64, color: u32, frame: CGRect) -> Retained<NSView> {
+        let radius = frame.size.height / 2.0;
+        let track = self.box_view(
+            frame,
+            Fill {
+                rgb: color,
+                alpha: 0.25,
+            },
+            radius,
+        );
+        let filled = frame.size.width * fraction.clamp(0.0, 1.0);
+        if filled > 0.0 {
+            track.addSubview(&self.box_view(
+                rect(0.0, 0.0, filled.max(frame.size.height), frame.size.height),
+                color,
+                radius,
+            ));
+        }
+        track
+    }
+
+    /// The ring's colour and the hand's. The ring turns clay near the
+    /// session's limit; the hand runs from white to red as the week is
+    /// used. Old numbers are grey.
+    fn dial_colors(&self, usage: &UsageView) -> (u32, u32) {
+        let p = self.palette;
+        if usage.stale {
+            return (p.done, p.done);
+        }
+        let ring = if usage.session_over {
+            p.done
+        } else if usage.session >= crate::usage::HOT {
+            p.waiting
+        } else {
+            p.primary
+        };
+        (ring, mix(p.primary, USED_UP, usage.week))
+    }
+
+    /// The usage dial: the ring is the five-hour session, filling clockwise
+    /// from the top; the hand is the week, from twelve at its reset to a full
+    /// turn when it's used up.
+    fn dial(
+        &self,
+        usage: &UsageView,
+        line: CGFloat,
+        hand: CGFloat,
+        marks: bool,
+        frame: CGRect,
+    ) -> Retained<NSView> {
+        let p = self.palette;
+        let (ring, hand_color) = self.dial_colors(usage);
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        let root = CALayer::new();
+        view.setLayer(Some(&root));
+        view.setWantsLayer(true);
+        let size = frame.size.width;
+        let half = size / 2.0;
+        let radius = half - line / 2.0;
+        let stroke = |path: &CGMutablePath, color: Fill, width: CGFloat, end: f64| {
+            let shape = CAShapeLayer::new();
+            shape.setFrame(rect(0.0, 0.0, size, size));
+            shape.setPath(Some(path));
+            shape.setFillColor(None);
+            shape.setStrokeColor(Some(&cg(color)));
+            shape.setLineWidth(width);
+            shape.setLineCap(unsafe { kCALineCapRound });
+            shape.setStrokeEnd(end);
+            root.addSublayer(&shape);
+        };
+        let none = std::ptr::null();
+        let circle = CGMutablePath::new();
+        // From the top, clockwise; bottom-up coordinates, so the top is π/2.
+        unsafe {
+            CGMutablePath::add_arc(
+                Some(&circle),
+                none,
+                half,
+                half,
+                radius,
+                std::f64::consts::FRAC_PI_2,
+                std::f64::consts::FRAC_PI_2 - std::f64::consts::TAU,
+                true,
+            )
+        };
+        stroke(
+            &circle,
+            Fill {
+                rgb: p.primary,
+                alpha: 0.16,
+            },
+            line,
+            1.0,
+        );
+        if usage.session > 0.0 {
+            stroke(&circle, Fill::from(ring), line, usage.session);
+        }
+        if marks {
+            let ticks = CGMutablePath::new();
+            let (outer, inner) = (radius - line / 2.0 - 3.0, radius - line / 2.0 - 8.0);
+            for quarter in 0..4 {
+                let angle = quarter as f64 * std::f64::consts::FRAC_PI_2;
+                let (sin, cos) = angle.sin_cos();
+                unsafe {
+                    CGMutablePath::move_to_point(
+                        Some(&ticks),
+                        none,
+                        half + outer * sin,
+                        half + outer * cos,
+                    );
+                    CGMutablePath::add_line_to_point(
+                        Some(&ticks),
+                        none,
+                        half + inner * sin,
+                        half + inner * cos,
+                    );
+                }
+            }
+            stroke(&ticks, Fill::from(p.done), 2.0, 1.0);
+        }
+        let angle = std::f64::consts::TAU * usage.week;
+        let length = radius - line / 2.0 - if marks { 10.0 } else { 1.5 };
+        let needle = CGMutablePath::new();
+        unsafe {
+            CGMutablePath::move_to_point(Some(&needle), none, half, half);
+            CGMutablePath::add_line_to_point(
+                Some(&needle),
+                none,
+                half + length * angle.sin(),
+                half + length * angle.cos(),
+            );
+        }
+        stroke(&needle, Fill::from(hand_color), hand, 1.0);
+        view
+    }
+
+    /// The gauge's strip under the tabs: the dial large, then the session
+    /// and the week, each used and when it resets, and how old it all is.
+    fn usage_strip(
+        &self,
+        content: &NSView,
+        usage: &UsageView,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        const HEIGHT: CGFloat = 132.0;
+        const DIAL: CGFloat = 84.0;
+        let p = self.palette;
+        let top = y - 4.0;
+        let strip = self.box_view(rect(left, top - HEIGHT, width, HEIGHT), p.row, p.row_radius);
+        strip.addSubview(&self.dial(
+            usage,
+            8.0,
+            5.0,
+            true,
+            rect(12.0, HEIGHT - 12.0 - DIAL, DIAL, DIAL),
+        ));
+        let (ring, hand) = self.dial_colors(usage);
+        let grey = |color: u32| if usage.stale { p.done } else { color };
+        let column_x = 12.0 + DIAL + 18.0;
+        let column_w = (width - column_x - 12.0 - 16.0) / 2.0;
+        let columns = [
+            (
+                "This session · the ring",
+                &usage.session_pct,
+                usage.session,
+                &usage.session_reset,
+                ring,
+                if usage.session >= crate::usage::HOT && !usage.session_over {
+                    p.waiting_text
+                } else {
+                    grey(p.primary)
+                },
+            ),
+            (
+                "This week · the hand",
+                &usage.week_pct,
+                usage.week,
+                &usage.week_reset,
+                hand,
+                hand,
+            ),
+        ];
+        let big = self.font(20.0, Weight::Semibold);
+        for (i, (heading, pct, share, reset, color, text)) in columns.into_iter().enumerate() {
+            let x = column_x + i as CGFloat * (column_w + 16.0);
+            strip.addSubview(&self.box_view(rect(x, HEIGHT - 26.0 + 3.0, 8.0, 8.0), color, 4.0));
+            strip.addSubview(&self.heading(
+                heading,
+                rect(x + 12.0, HEIGHT - 26.0, column_w - 12.0, 14.0),
+            ));
+            let pct_w = text_width(pct, &big) + 6.0;
+            let number = self.label(
+                pct,
+                20.0,
+                Weight::Semibold,
+                text,
+                rect(x - 2.0, HEIGHT - 60.0, pct_w, 26.0),
+            );
+            strip.addSubview(&number);
+            strip.addSubview(&self.label(
+                "used",
+                11.5,
+                Weight::Regular,
+                p.secondary,
+                rect(x + pct_w, HEIGHT - 57.0, 40.0, 15.0),
+            ));
+            strip.addSubview(&self.bar(share, color, rect(x, HEIGHT - 72.0, column_w, 6.0)));
+            strip.addSubview(&self.label(
+                reset,
+                11.5,
+                Weight::Regular,
+                p.secondary,
+                rect(x - 2.0, HEIGHT - 94.0, column_w + 4.0, 15.0),
+            ));
+        }
+        strip.addSubview(&self.label(
+            &usage.freshness,
+            11.0,
+            Weight::Regular,
+            p.done,
+            rect(column_x - 2.0, 12.0, width - column_x - 10.0, 14.0),
+        ));
+        content.addSubview(&strip);
+        top - HEIGHT - 10.0
+    }
+
+    /// One Allow for the sessions waiting on the same call: what it is,
+    /// whose they are, and the button. `frame`'s top is where it hangs from.
+    fn alike_strip(&self, alike: &AlikeView, frame: CGRect) -> Retained<NSView> {
+        const HEIGHT: CGFloat = 120.0;
+        let p = self.palette;
+        let w = frame.size.width;
+        let strip = self.box_view(
+            rect(frame.origin.x, frame.origin.y - HEIGHT, w, HEIGHT),
+            p.row,
+            p.row_radius,
+        );
+        strip.addSubview(&self.heading(&alike.heading, rect(14.0, HEIGHT - 26.0, w - 28.0, 14.0)));
+        // One line of it: each row below shows the whole of what it allows.
+        let first = alike.detail.lines().next().unwrap_or_default();
+        let shown = if first.len() < alike.detail.len() {
+            format!("{first} …")
+        } else {
+            first.to_string()
+        };
+        let detail = self.label(
+            &shown,
+            12.0,
+            Weight::Regular,
+            p.code,
+            rect(12.0, HEIGHT - 48.0, w - 24.0, 17.0),
+        );
+        detail.setAttributedStringValue(&self.command(&shown));
+        detail.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        strip.addSubview(&detail);
+        strip.addSubview(&self.label(
+            &alike.whose,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(12.0, HEIGHT - 68.0, w - 24.0, 15.0),
+        ));
+        let button = self.pill_button(
+            &alike.button,
+            sel!(allowAll:),
+            Some(p.allow),
+            p.allow_text,
+            rect(12.0, 12.0, w - 24.0, 32.0),
+        );
+        button.setToolTip(Some(ns_string!(
+            "Allow each once: no rule is saved, and nothing else is let through"
+        )));
+        let members: Vec<String> = alike
+            .members
+            .iter()
+            .map(|(session, request)| format!("{session}\u{1f}{request}"))
+            .collect();
+        let _: () = unsafe {
+            msg_send![&*button, setIdentifier: &*NSString::from_str(&members.join("\u{1e}"))]
+        };
+        strip.addSubview(&button);
+        strip
+    }
+
+    /// An opened row: its plan, with the step being done bright, beside
+    /// its last steps, newest first.
+    fn expansion(&self, view: &NSView, row: &RowView, frame: CGRect) {
+        let p = self.palette;
+        let top = frame.origin.y + frame.size.height;
+        let plan = row.plan.as_ref();
+        let column_w = if plan.is_some() {
+            (frame.size.width - 18.0) / 2.0
+        } else {
+            frame.size.width
+        };
+        let mut x = frame.origin.x;
+        if let Some(plan) = plan {
+            view.addSubview(&self.heading("Plan", rect(x, top - 14.0, column_w, 14.0)));
+            for (i, (step, state)) in plan_window(&plan.steps).iter().enumerate() {
+                let line_y = top - 14.0 - 6.0 - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
+                let dot = rect(x, line_y + 2.0, 12.0, 12.0);
+                match state {
+                    TodoState::Done => view.addSubview(&self.box_view(dot, p.working, 6.0)),
+                    TodoState::Doing => view.addSubview(&self.ring(0.75, 0.0, p.working, dot)),
+                    TodoState::Pending => view.addSubview(&self.ring(0.0, 0.0, p.done, dot)),
+                }
+                view.addSubview(&self.label(
+                    step,
+                    12.0,
+                    Weight::Regular,
+                    if *state == TodoState::Doing {
+                        p.primary
+                    } else {
+                        p.secondary
+                    },
+                    rect(x + 18.0, line_y, column_w - 18.0, 16.0),
+                ));
+            }
+            x += column_w + 18.0;
+        }
+        view.addSubview(&self.heading("Last steps", rect(x, top - 14.0, column_w, 14.0)));
+        for (i, (age, tool, argument)) in row.trail.iter().enumerate() {
+            let line_y = top - 14.0 - 6.0 - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
+            view.addSubview(&self.label(
+                age,
+                12.0,
+                Weight::Regular,
+                p.done,
+                rect(x - 2.0, line_y, 44.0, 16.0),
+            ));
+            view.addSubview(&self.label(
+                tool,
+                12.0,
+                Weight::Semibold,
+                p.primary,
+                rect(x + 42.0, line_y, 64.0, 16.0),
+            ));
+            view.addSubview(&self.label(
+                argument,
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(x + 108.0, line_y, column_w - 108.0, 16.0),
+            ));
+        }
+        if row.trail.is_empty() {
+            view.addSubview(&self.label(
+                "Nothing yet",
+                12.0,
+                Weight::Regular,
+                p.done,
+                rect(x - 2.0, top - 14.0 - 6.0 - TRAIL_LINE + 2.0, column_w, 16.0),
+            ));
+        }
+    }
+
     fn symbol_button(
         &self,
         symbol: &str,
@@ -5131,6 +5739,43 @@ enum ChipMark<'a> {
     Working,
     /// How full the context is, and its tooltip.
     Context(f64, &'a str),
+    /// How far through its to-do list.
+    Progress(f64),
+}
+
+/// The short bar in the plan's chip.
+const PROGRESS_BAR: CGFloat = 16.0;
+/// The plan steps an opened row lists; past them, the window follows the
+/// step being done.
+const PLAN_LINES: usize = 7;
+const TRAIL_LINE: CGFloat = 20.0;
+
+/// The opened part of a row: its plan beside its trail, a heading and a
+/// line per step.
+fn expansion_height(row: &RowView) -> CGFloat {
+    if !row.expanded {
+        return 0.0;
+    }
+    let plan = row
+        .plan
+        .as_ref()
+        .map_or(0, |plan| plan.steps.len().min(PLAN_LINES));
+    let lines = plan.max(row.trail.len()).max(1);
+    8.0 + 14.0 + 6.0 + lines as CGFloat * TRAIL_LINE + 4.0
+}
+
+/// The steps of a plan worth showing: all of them, or a window that keeps
+/// the one being done in view.
+fn plan_window(steps: &[(String, TodoState)]) -> &[(String, TodoState)] {
+    if steps.len() <= PLAN_LINES {
+        return steps;
+    }
+    let doing = steps
+        .iter()
+        .position(|(_, state)| *state != TodoState::Done)
+        .unwrap_or(steps.len() - 1);
+    let start = doing.saturating_sub(2).min(steps.len() - PLAN_LINES);
+    &steps[start..start + PLAN_LINES]
 }
 
 /// The context ring in the model chip.
@@ -5600,6 +6245,19 @@ pub fn without_actions(f: impl FnOnce()) {
 
 pub fn image(path: &Path) -> Option<Retained<NSImage>> {
     NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))
+}
+
+/// The week's hand at 100%: the system's red.
+const USED_UP: u32 = 0xFF453A;
+
+/// From `a` toward `b` by `t`, 0 to 1.
+fn mix(a: u32, b: u32, t: f64) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let (from, to) = (((a >> shift) & 0xFF) as f64, ((b >> shift) & 0xFF) as f64);
+        ((from + (to - from) * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
 }
 
 fn channels(hex: u32) -> (CGFloat, CGFloat, CGFloat) {
