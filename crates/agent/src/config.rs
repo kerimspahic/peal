@@ -43,6 +43,28 @@ pub struct Config {
     pub guard: Guard,
     pub usage: UsageConfig,
     pub commands: CommandsConfig,
+    pub shortcuts: Shortcuts,
+}
+
+/// The global shortcuts, written like `ctrl+opt+p`; empty turns one off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Shortcuts {
+    pub open: String,
+    pub new_session: String,
+    pub wake: String,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            // Not ctrl+opt+space: that switches keyboard layouts once there
+            // are two.
+            open: "ctrl+opt+p".into(),
+            new_session: "ctrl+opt+n".into(),
+            wake: "ctrl+opt+w".into(),
+        }
+    }
 }
 
 /// Slow commands: a terminal command that ran long and ended while its
@@ -258,7 +280,7 @@ pub enum OpenOn {
     #[default]
     Hover,
     Click,
-    /// Only ⌃⌥Space, which opens the notch whatever this says.
+    /// Only the shortcut, which opens the notch whatever this says.
     Shortcut,
 }
 

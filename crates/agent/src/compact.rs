@@ -1,7 +1,9 @@
-//! Where Claude Code compacts a session: the auto-compact window, per
-//! model. A number set with `/autocompact` (or by hand) in the settings
-//! wins; otherwise ("auto", or nothing set) it's the window Claude Code
-//! serves for the model, else the model's whole context.
+//! Where Claude Code compacts a session: 33k tokens short of the
+//! auto-compact window, as its own threshold has it (room for a 20k reply
+//! plus a 13k buffer). The window: a number set with `/autocompact` (or by
+//! hand) in the settings wins, up to the model's whole context; otherwise
+//! ("auto", or nothing set) it's the window Claude Code serves for the
+//! model, else the model's whole context.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -14,8 +16,13 @@ const SERVED_FOR: Duration = Duration::from_secs(60);
 
 static SERVED: Mutex<Option<(Instant, Value)>> = Mutex::new(None);
 
+/// What Claude Code keeps free below the window: the most a reply may
+/// write, capped at 20k, which every current model reaches.
+const REPLY_ROOM: u64 = 20_000;
+const BUFFER: u64 = 13_000;
+
 /// The tokens at which a session on `model`, started in `folder`, compacts.
-pub fn window(model: &str, folder: &str) -> u64 {
+pub fn point(model: &str, folder: &str) -> u64 {
     let model = canonical(model);
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -26,15 +33,44 @@ pub fn window(model: &str, folder: &str) -> u64 {
         Path::new(folder).join(".claude/settings.local.json"),
     ];
     // The project's files win over the user's, the local one over both.
-    let set = files
+    let settings: Vec<Value> = files
         .iter()
         .rev()
         .filter_map(|file| std::fs::read(file).ok())
         .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .find_map(|settings| configured(&settings, &model));
-    match set {
-        Some(Setting::Tokens(tokens)) => tokens,
-        Some(Setting::Auto) | None => served(&home, &model).unwrap_or_else(|| whole(&model)),
+        .collect();
+    let set = settings
+        .iter()
+        .find_map(|settings| configured(settings, &model));
+    let env = |name: &str| {
+        settings
+            .iter()
+            .find_map(|settings| settings["env"][name].as_str().map(String::from))
+            .or_else(|| std::env::var(name).ok())
+            .and_then(|value| value.trim().parse::<f64>().ok())
+    };
+    let whole = whole(&model);
+    let window = match env("CLAUDE_CODE_AUTO_COMPACT_WINDOW") {
+        Some(tokens) if tokens > 0.0 => (tokens as u64).min(whole),
+        _ => match set {
+            Some(Setting::Tokens(tokens)) => tokens.min(whole),
+            Some(Setting::Auto) | None => served(&home, &model)
+                .filter(|_| whole == 1_000_000)
+                .filter(|served| (300_000..=1_000_000).contains(served))
+                .unwrap_or(whole),
+        },
+    };
+    threshold(window, env("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"))
+}
+
+/// Claude Code's own threshold for a window, with its percentage override.
+fn threshold(window: u64, percent: Option<f64>) -> u64 {
+    let point = window.saturating_sub(REPLY_ROOM + BUFFER);
+    match percent {
+        Some(percent) if percent > 0.0 && percent <= 100.0 => {
+            point.min((window.saturating_sub(REPLY_ROOM) as f64 * percent / 100.0).floor() as u64)
+        }
+        _ => point,
     }
 }
 
@@ -154,5 +190,22 @@ mod tests {
             assert_eq!(whole(model), 1_000_000, "{model}");
         }
         assert_eq!(whole("claude-haiku-4-5"), 200_000);
+    }
+}
+
+#[cfg(test)]
+mod point_tests {
+    use super::*;
+
+    #[test]
+    fn compaction_comes_33k_short_of_the_window_as_claude_code_has_it() {
+        // Seen in transcripts: auto compactions at 366.5k to 367.8k on 400k.
+        assert_eq!(threshold(400_000, None), 367_000);
+        assert_eq!(threshold(1_000_000, None), 967_000);
+        assert_eq!(threshold(200_000, None), 167_000);
+        assert_eq!(threshold(400_000, Some(50.0)), 190_000);
+        assert_eq!(threshold(400_000, Some(95.0)), 361_000);
+        assert_eq!(threshold(400_000, Some(0.0)), 367_000);
+        assert_eq!(threshold(400_000, Some(150.0)), 367_000);
     }
 }

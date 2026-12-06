@@ -57,8 +57,13 @@ impl Shelf {
         if let Some(dir) = path.parent() {
             let _ = fs::create_dir_all(dir);
         }
+        // Written aside and renamed over, so a quit mid-write can't leave a
+        // file that loads as an empty shelf.
         if let Ok(json) = serde_json::to_vec_pretty(self) {
-            let _ = fs::write(path, json);
+            let aside = path.with_extension("json.new");
+            if fs::write(&aside, json).is_ok() {
+                let _ = fs::rename(&aside, &path);
+            }
         }
     }
 
@@ -144,11 +149,13 @@ impl Shelf {
         let Ok(entries) = fs::read_dir(&shelf) else {
             return;
         };
-        let held: Vec<&Path> = self
+        // The drop's own folder, however deep a promised file landed in it.
+        let held: Vec<PathBuf> = self
             .items
             .iter()
             .filter(|item| item.kept)
-            .filter_map(|item| item.path.parent())
+            .filter_map(|item| item.path.strip_prefix(&shelf).ok()?.components().next())
+            .map(|first| shelf.join(first))
             .collect();
         for dir in entries.flatten().map(|entry| entry.path()) {
             let old = fs::metadata(&dir)
@@ -156,7 +163,7 @@ impl Shelf {
                 .ok()
                 .and_then(|at| at.elapsed().ok())
                 .is_some_and(|age| age > SWEEP_AFTER);
-            if old && dir.is_dir() && !held.contains(&dir.as_path()) {
+            if old && dir.is_dir() && !held.contains(&dir) {
                 let _ = fs::remove_dir_all(&dir);
             }
         }
@@ -179,9 +186,18 @@ impl Shelf {
     }
 
     /// Drops items whose file was moved or deleted since. True if any went.
+    /// Only a file known to be gone from a folder that is still there: one
+    /// that can't be looked at just now (a volume not mounted yet after
+    /// waking, a folder the system won't open) stays.
     pub fn prune(&mut self) -> bool {
         let before = self.items.len();
-        self.items.retain(|item| item.path.exists());
+        self.items.retain(|item| {
+            let folder_here = item
+                .path
+                .parent()
+                .is_some_and(|folder| folder.try_exists().unwrap_or(false));
+            !(folder_here && matches!(item.path.try_exists(), Ok(false)))
+        });
         self.items.len() != before
     }
 }
@@ -204,6 +220,40 @@ pub fn kept_dir() -> Option<PathBuf> {
     let dir = support()?.join("Shelf").join(nanos.to_string());
     fs::create_dir_all(&dir).ok()?;
     Some(dir)
+}
+
+/// A file in a temporary folder (a screenshot's thumbnail, an app's drag
+/// export) is gone once its app tidies up, so the shelf keeps its own: a
+/// hard link where it can, which costs nothing, else a copy. True with the
+/// path when Peal now holds it.
+pub fn hold_temporary(path: PathBuf) -> (PathBuf, bool) {
+    let temporary = [
+        "/private/var/folders/",
+        "/var/folders/",
+        "/private/tmp/",
+        "/tmp/",
+    ]
+    .iter()
+    .any(|dir| path.starts_with(dir));
+    if !temporary {
+        return (path, false);
+    }
+    hold_in(path, kept_dir)
+}
+
+fn hold_in(path: PathBuf, dir: impl FnOnce() -> Option<PathBuf>) -> (PathBuf, bool) {
+    let Some(name) = path.file_name().filter(|_| path.is_file()) else {
+        return (path, false);
+    };
+    let Some(kept) = dir().map(|dir| dir.join(name)) else {
+        return (path, false);
+    };
+    if fs::hard_link(&path, &kept).is_ok() || fs::copy(&path, &kept).is_ok() {
+        (kept, true)
+    } else {
+        forget(&kept);
+        (path, false)
+    }
 }
 
 /// Deletes a file Peal saved, and the folder it was saved in once empty.
@@ -260,6 +310,41 @@ pub fn is_picture(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_that_cant_be_looked_at_stays_and_a_deleted_one_goes() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, paths) = files(2);
+        let mut shelf = Shelf::default();
+        shelf.add(paths[0].clone(), false);
+        shelf.add(paths[1].clone(), false);
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o000)).unwrap();
+        let pruned = shelf.prune();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!pruned);
+        assert_eq!(shelf.transit().count(), 2);
+        fs::remove_file(&paths[1]).unwrap();
+        assert!(shelf.prune());
+        assert_eq!(shelf.transit().count(), 1);
+    }
+
+    #[test]
+    fn a_temporary_file_is_held_by_the_shelf_and_outlives_its_app_tidying_up() {
+        let (from, paths) = files(1);
+        let into = from.0.join("kept");
+        fs::create_dir(&into).unwrap();
+        let (held, kept) = hold_in(paths[0].clone(), || Some(into.clone()));
+        assert!(kept);
+        assert_eq!(held, into.join("f0.txt"));
+        fs::remove_file(&paths[0]).unwrap();
+        assert_eq!(fs::read_to_string(&held).unwrap(), "x");
+        assert_eq!(
+            hold_in(into.clone(), || Some(from.0.clone())),
+            (into, false)
+        );
+        let elsewhere = PathBuf::from("/Users/me/Desktop/a.png");
+        assert_eq!(hold_temporary(elsewhere.clone()), (elsewhere, false));
+    }
 
     fn files(n: usize) -> (tempdir::Dir, Vec<PathBuf>) {
         let dir = tempdir::Dir::new();
