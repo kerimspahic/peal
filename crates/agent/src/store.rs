@@ -390,10 +390,9 @@ pub struct Alike {
     pub detail: String,
     /// Each session and the request Allow would answer, in row order.
     pub members: Vec<(String, u64)>,
-    /// Their projects, in the same order.
-    pub projects: Vec<String>,
-    /// All in one folder.
-    pub same_folder: bool,
+    /// Each folder they run in, by its project's name, and how many of
+    /// them run there, in row order.
+    pub folders: Vec<(String, usize)>,
 }
 
 /// Whether keep awake holds with the lid closed too. macOS sleeps on a
@@ -1117,6 +1116,16 @@ impl Store {
         }
         let group = best?;
         let (first, wait) = group[0];
+        let mut folders: Vec<(&str, String, usize)> = Vec::new();
+        for (row, _) in &group {
+            match folders
+                .iter_mut()
+                .find(|(folder, ..)| *folder == row.folder)
+            {
+                Some((.., count)) => *count += 1,
+                None => folders.push((&row.folder, row.project.clone(), 1)),
+            }
+        }
         Some(Alike {
             tool: wait.call.as_ref()?.tool.clone(),
             detail: first.detail.clone().unwrap_or_default(),
@@ -1124,8 +1133,10 @@ impl Store {
                 .iter()
                 .map(|(row, wait)| (row.id.clone(), wait.request))
                 .collect(),
-            projects: group.iter().map(|(row, _)| row.project.clone()).collect(),
-            same_folder: group.iter().all(|(row, _)| row.folder == first.folder),
+            folders: folders
+                .into_iter()
+                .map(|(_, project, count)| (project, count))
+                .collect(),
         })
     }
 
@@ -2067,7 +2078,8 @@ mod tests {
         let ids: Vec<&str> = alike.members.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids.len(), 2);
         assert!(ids.contains(&"w") && ids.contains(&"s"));
-        assert!(!alike.same_folder);
+        assert_eq!(alike.folders.len(), 2);
+        assert!(alike.folders.iter().all(|(_, count)| *count == 1));
 
         store.note_alike(&["w".into(), "s".into()], t0);
         for (id, request) in &alike.members {

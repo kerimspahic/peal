@@ -57,6 +57,8 @@ pub struct Palette {
     pub working: u32,
     pub working_text: u32,
     pub done: u32,
+    /// What the week's hand turns as the week runs out.
+    pub used_up: u32,
     pub allow: Paint,
     pub allow_text: u32,
     /// `None` draws Allow and Deny as pills.
@@ -81,6 +83,7 @@ const HARDWARE: Palette = Palette {
     working: 0x30D158,
     working_text: 0xD1D1D6,
     done: 0x8E8E93,
+    used_up: 0xFF453A,
     allow: Paint::Fill(solid(0xF5F5F7)),
     allow_text: 0x000000,
     button_radius: None,
@@ -114,6 +117,7 @@ const MONO: Palette = Palette {
     working: 0xAEAEB2,
     working_text: 0xAEAEB2,
     done: 0x8E8E93,
+    used_up: 0xFFFFFF,
     allow: Paint::Fill(solid(0xFFFFFF)),
     ..HARDWARE
 };
@@ -132,6 +136,7 @@ const TERMINAL: Palette = Palette {
     working: 0x5AF78E,
     working_text: 0x5AF78E,
     done: 0x6B7A70,
+    used_up: 0xFF5555,
     allow: Paint::Fill(solid(0xFFB86C)),
     allow_text: 0x000000,
     button_radius: Some(4.0),

@@ -201,17 +201,23 @@ fn alike(alike: &Alike) -> AlikeView {
         .strip_prefix(&format!("{}: ", alike.tool))
         .unwrap_or(&alike.detail)
         .to_string();
-    let mut projects = alike.projects.clone();
-    projects.dedup();
-    let names = match projects.as_slice() {
+    let list = |names: Vec<String>| match names.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
     };
-    let whose = if alike.same_folder {
-        format!("All in {names}")
-    } else {
-        format!("{names} · each in its own folder")
+    let whose = match alike.folders.as_slice() {
+        [(project, _)] => format!("All in {project}"),
+        folders if folders.iter().all(|(_, count)| *count == 1) => format!(
+            "{} · each in its own folder",
+            list(folders.iter().map(|(project, _)| project.clone()).collect())
+        ),
+        folders => list(
+            folders
+                .iter()
+                .map(|(project, count)| format!("{count} in {project}"))
+                .collect(),
+        ),
     };
     AlikeView {
         heading: format!("{n} sessions ask to {what}"),
@@ -906,8 +912,7 @@ mod tests {
             tool: "Bash".into(),
             detail: "Bash: npm test".into(),
             members: vec![("w".into(), 1), ("s".into(), 2), ("d".into(), 3)],
-            projects: vec!["web".into(), "shop".into(), "docs".into()],
-            same_folder: false,
+            folders: vec![("web".into(), 1), ("shop".into(), 1), ("docs".into(), 1)],
         };
         let v = self::alike(&alike);
         assert_eq!(v.heading, "3 sessions ask to run the same command");
@@ -918,12 +923,16 @@ mod tests {
             tool: "Edit".into(),
             detail: "Edit: ~/p/a.rs".into(),
             members: vec![("a".into(), 1), ("b".into(), 2)],
-            projects: vec!["peal".into(), "peal".into()],
-            same_folder: true,
+            folders: vec![("peal".into(), 2)],
         };
         let v = self::alike(&pair);
         assert_eq!(v.heading, "2 sessions ask to edit the same file");
         assert_eq!(v.whose, "All in peal");
+        let mixed = Alike {
+            folders: vec![("shop".into(), 2), ("api".into(), 1)],
+            ..alike
+        };
+        assert_eq!(self::alike(&mixed).whose, "2 in shop and 1 in api");
     }
 
     #[test]
