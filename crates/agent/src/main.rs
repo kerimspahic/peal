@@ -317,24 +317,23 @@ fn read_usage(after: Duration) {
                     return;
                 }
                 app.usage = usage;
-                if let Some(usage) = usage.filter(|_| app.config.claude.enabled) {
-                    let said = usage::warnings(
+                if let Some(usage) = usage.filter(|_| app.config.claude.enabled)
+                    && let Some(warning) = usage::warning(
                         &usage,
                         usage::Clock::local(),
                         &mut app.usage_warned,
                         app.config.usage.session_warning,
                         app.config.usage.week_warning,
-                    );
-                    for warning in said {
-                        let mut banner = Banner::from_notify(Notify {
-                            source: "claude".into(),
-                            title: warning.title,
-                            subtitle: None,
-                            body: Some(warning.body),
-                        });
-                        banner.origin = banner::Origin::Peal;
-                        announce_in(app, banner);
-                    }
+                    )
+                {
+                    let mut banner = Banner::from_notify(Notify {
+                        source: "claude".into(),
+                        title: warning.title,
+                        subtitle: None,
+                        body: Some(warning.body),
+                    });
+                    banner.origin = banner::Origin::Peal;
+                    announce_in(app, banner);
                 }
                 refresh(app);
             });

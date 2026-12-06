@@ -5209,8 +5209,8 @@ impl Notch {
     }
 
     /// The ring's colour and the hand's. The ring turns clay near the
-    /// session's limit; the hand runs from white to red as the week is
-    /// used. Old numbers are grey.
+    /// session's limit; the hand runs from white to the theme's used-up
+    /// colour as the week is used. Old numbers are grey.
     fn dial_colors(&self, usage: &UsageView) -> (u32, u32) {
         let p = self.palette;
         if usage.stale {
@@ -5223,7 +5223,7 @@ impl Notch {
         } else {
             p.primary
         };
-        (ring, mix(p.primary, USED_UP, usage.week))
+        (ring, mix(p.primary, p.used_up, usage.week))
     }
 
     /// The usage dial: the ring is the five-hour session, filling clockwise
@@ -5372,7 +5372,14 @@ impl Notch {
             ),
         ];
         let big = self.font(20.0, Weight::Semibold);
+        let small = self.font(11.5, Weight::Regular);
         for (i, (heading, pct, share, reset, color, text)) in columns.into_iter().enumerate() {
+            // "· in 3 days" goes first when the line is too long: the day
+            // already says when.
+            let reset = match reset.split_once(" · in ") {
+                Some((when, _)) if text_width(reset, &small) > column_w + 4.0 => when,
+                _ => reset.as_str(),
+            };
             let x = column_x + i as CGFloat * (column_w + 16.0);
             strip.addSubview(&self.box_view(rect(x, HEIGHT - 26.0 + 3.0, 8.0, 8.0), color, 4.0));
             strip.addSubview(&self.heading(
@@ -5510,6 +5517,13 @@ impl Notch {
             x += column_w + 18.0;
         }
         view.addSubview(&self.heading("Last steps", rect(x, top - 14.0, column_w, 14.0)));
+        let bold = self.font(12.0, Weight::Semibold);
+        let tool_w = row
+            .trail
+            .iter()
+            .map(|(_, tool, _)| text_width(tool, &bold) + 4.0)
+            .fold(64.0, CGFloat::max)
+            .min(column_w / 2.0);
         for (i, (age, tool, argument)) in row.trail.iter().enumerate() {
             let line_y = top - 14.0 - 6.0 - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
             view.addSubview(&self.label(
@@ -5524,14 +5538,14 @@ impl Notch {
                 12.0,
                 Weight::Semibold,
                 p.primary,
-                rect(x + 42.0, line_y, 64.0, 16.0),
+                rect(x + 42.0, line_y, tool_w, 16.0),
             ));
             view.addSubview(&self.label(
                 argument,
                 12.0,
                 Weight::Regular,
                 p.secondary,
-                rect(x + 108.0, line_y, column_w - 108.0, 16.0),
+                rect(x + 44.0 + tool_w, line_y, column_w - 44.0 - tool_w, 16.0),
             ));
         }
         if row.trail.is_empty() {
@@ -6246,9 +6260,6 @@ pub fn without_actions(f: impl FnOnce()) {
 pub fn image(path: &Path) -> Option<Retained<NSImage>> {
     NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(path.to_str()?))
 }
-
-/// The week's hand at 100%: the system's red.
-const USED_UP: u32 = 0xFF453A;
 
 /// From `a` toward `b` by `t`, 0 to 1.
 fn mix(a: u32, b: u32, t: f64) -> u32 {
