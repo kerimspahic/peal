@@ -196,7 +196,12 @@ const WHAT: &[&str] = &[
 
 impl Call {
     pub fn same(&self, other: &Call) -> bool {
-        if self.agent != other.agent || self.tool != other.tool {
+        self.agent == other.agent && self.same_work(other)
+    }
+
+    /// The same tool on the same thing, whichever agent asked.
+    pub fn same_work(&self, other: &Call) -> bool {
+        if self.tool != other.tool {
             return false;
         }
         match WHAT.iter().find(|key| self.input.get(**key).is_some()) {
@@ -312,18 +317,75 @@ pub fn always_label(payload: &Value) -> Option<String> {
 
 pub fn tool_summary(payload: &Value) -> Option<String> {
     let tool = payload["tool_name"].as_str()?;
-    let input = &payload["tool_input"];
-    let argument = match tool {
+    Some(match argument(tool, &payload["tool_input"]) {
+        Some(argument) => format!("{tool}: {argument}"),
+        None => tool.to_string(),
+    })
+}
+
+/// What a call works on, short enough for a glance: a command's first
+/// line, a file's name, a URL.
+fn argument(tool: &str, input: &Value) -> Option<String> {
+    match tool {
         "Bash" => input["command"].as_str().and_then(first_line),
         "Edit" | "Write" | "Read" | "MultiEdit" => input["file_path"].as_str().map(file_name),
         "NotebookEdit" => input["notebook_path"].as_str().map(file_name),
         "WebFetch" => input["url"].as_str().map(String::from),
+        "Grep" | "Glob" => input["pattern"].as_str().map(String::from),
+        "WebSearch" => input["query"].as_str().map(String::from),
         _ => None,
+    }
+}
+
+/// One step of a session's trail: a tool the main agent started, and what
+/// on. Subagents' calls would crowd out the session's own, and the plan
+/// shows its to-do list better than the call that wrote it.
+pub fn step(payload: &Value) -> Option<(String, Option<String>)> {
+    if payload["hook_event_name"] != "PreToolUse" || payload.get("agent_id").is_some() {
+        return None;
+    }
+    let tool = payload["tool_name"].as_str()?;
+    if tool == "TodoWrite" {
+        return None;
+    }
+    // An MCP tool is named for its server too: the last part says what it does.
+    let name = match tool.strip_prefix("mcp__") {
+        Some(rest) => rest.rsplit("__").next().unwrap_or(rest),
+        None => tool,
     };
-    Some(match argument {
-        Some(argument) => format!("{tool}: {argument}"),
-        None => tool.to_string(),
-    })
+    Some((name.to_string(), argument(tool, &payload["tool_input"])))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TodoState {
+    Pending,
+    Doing,
+    Done,
+}
+
+/// The main agent's to-do list, as its latest `TodoWrite` left it. An empty
+/// list clears the plan.
+pub fn plan(payload: &Value) -> Option<Vec<(String, TodoState)>> {
+    if payload["hook_event_name"] != "PreToolUse"
+        || payload["tool_name"] != "TodoWrite"
+        || payload.get("agent_id").is_some()
+    {
+        return None;
+    }
+    let todos = payload["tool_input"]["todos"].as_array()?;
+    Some(
+        todos
+            .iter()
+            .filter_map(|todo| {
+                let state = match todo["status"].as_str()? {
+                    "completed" => TodoState::Done,
+                    "in_progress" => TodoState::Doing,
+                    _ => TodoState::Pending,
+                };
+                Some((todo["content"].as_str()?.trim().to_string(), state))
+            })
+            .collect(),
+    )
 }
 
 /// What Allow would approve, in full: the whole command, every line of it,
@@ -611,6 +673,61 @@ mod tests {
         assert_eq!(call(&sub).unwrap().agent.as_deref(), Some("a1"));
         assert_ne!(call(&main), call(&sub));
         assert_eq!(call(&hook("Stop", json!({}))), None);
+    }
+
+    #[test]
+    fn the_trail_takes_the_main_agents_calls_and_not_its_to_do_list() {
+        let pre = |extra: Value| step(&hook("PreToolUse", extra));
+        assert_eq!(
+            pre(json!({"tool_name": "Bash", "tool_input": {"command": "npm test\nnpm run lint"}})),
+            Some(("Bash".into(), Some("npm test".into())))
+        );
+        assert_eq!(
+            pre(json!({"tool_name": "Grep", "tool_input": {"pattern": "toFixed"}})),
+            Some(("Grep".into(), Some("toFixed".into())))
+        );
+        assert_eq!(
+            pre(json!({"tool_name": "mcp__github__create_pr", "tool_input": {}})),
+            Some(("create_pr".into(), None))
+        );
+        assert_eq!(
+            pre(json!({"tool_name": "Bash", "agent_id": "a1", "tool_input": {}})),
+            None
+        );
+        assert_eq!(pre(json!({"tool_name": "TodoWrite"})), None);
+        assert_eq!(
+            step(&hook("PostToolUse", json!({"tool_name": "Bash"}))),
+            None
+        );
+    }
+
+    #[test]
+    fn the_plan_is_the_latest_to_do_list() {
+        let todos = hook(
+            "PreToolUse",
+            json!({"tool_name": "TodoWrite", "tool_input": {"todos": [
+                {"content": "Reproduce the failing test", "status": "completed", "activeForm": "Reproducing"},
+                {"content": "Fix the rounding", "status": "in_progress", "activeForm": "Fixing"},
+                {"content": "Add a test for cents", "status": "pending", "activeForm": "Adding"},
+            ]}}),
+        );
+        assert_eq!(
+            plan(&todos),
+            Some(vec![
+                ("Reproduce the failing test".into(), TodoState::Done),
+                ("Fix the rounding".into(), TodoState::Doing),
+                ("Add a test for cents".into(), TodoState::Pending),
+            ])
+        );
+        let cleared = hook(
+            "PreToolUse",
+            json!({"tool_name": "TodoWrite", "tool_input": {"todos": []}}),
+        );
+        assert_eq!(plan(&cleared), Some(vec![]));
+        assert_eq!(
+            plan(&hook("PreToolUse", json!({"tool_name": "Bash"}))),
+            None
+        );
     }
 
     #[test]

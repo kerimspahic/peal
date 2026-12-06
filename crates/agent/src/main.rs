@@ -22,6 +22,7 @@ mod theme;
 mod touch_id;
 mod transcript;
 mod update;
+mod usage;
 mod vscode;
 mod watch;
 
@@ -80,6 +81,12 @@ struct App {
     /// The battery warnings already given this discharge.
     warned_low: bool,
     warned_floor: bool,
+    /// The account's usage, as Claude Code last cached it.
+    usage: Option<usage::Usage>,
+    usage_watch: Option<watch::Watch>,
+    /// A read of the cache is on its way: changes meanwhile wait for it.
+    usage_reading: bool,
+    usage_warned: usage::Warned,
 }
 
 thread_local! {
@@ -124,7 +131,12 @@ fn main() {
             .collect(),
         warned_low: false,
         warned_floor: false,
+        usage: None,
+        usage_watch: usage::path().map(|path| watch::Watch::new(&path, usage_changed)),
+        usage_reading: false,
+        usage_warned: usage::Warned::default(),
     }));
+    read_usage(Duration::ZERO);
     // A crash or a restart can leave lid-closed sleep off for good; nothing
     // is kept awake yet, so it goes back on.
     let lid_ready = lid::ready();
@@ -274,6 +286,62 @@ fn reveal_config(config: &Config) {
     });
 }
 
+/// Claude Code rewrites its file often while it works, so a change waits a
+/// moment for the next before it's read.
+fn usage_changed() {
+    with_app(|app| {
+        if let Some(watch) = &mut app.usage_watch {
+            watch.rearm();
+        }
+    });
+    read_usage(Duration::from_secs(2));
+}
+
+/// Reads the cache off the main thread, then warns from it if it's new.
+fn read_usage(after: Duration) {
+    let mut busy = false;
+    with_app(|app| {
+        busy = app.usage_reading;
+        app.usage_reading = true;
+    });
+    if busy {
+        return;
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        let usage = usage::read();
+        DispatchQueue::main().exec_async(move || {
+            with_app(|app| {
+                app.usage_reading = false;
+                if usage == app.usage {
+                    return;
+                }
+                app.usage = usage;
+                if let Some(usage) = usage.filter(|_| app.config.claude.enabled) {
+                    let said = usage::warnings(
+                        &usage,
+                        usage::Clock::local(),
+                        &mut app.usage_warned,
+                        app.config.usage.session_warning,
+                        app.config.usage.week_warning,
+                    );
+                    for warning in said {
+                        let mut banner = Banner::from_notify(Notify {
+                            source: "claude".into(),
+                            title: warning.title,
+                            subtitle: None,
+                            body: Some(warning.body),
+                        });
+                        banner.origin = banner::Origin::Peal;
+                        announce_in(app, banner);
+                    }
+                }
+                refresh(app);
+            });
+        });
+    });
+}
+
 /// Displays change (lid closed, monitor plugged in, resolution): rebuild the
 /// notch for whatever screen has one now, and a pill for every other.
 fn watch_screens(mtm: MainThreadMarker) {
@@ -325,7 +393,12 @@ fn refresh(app: &mut App) {
     }
     let open = match &mut app.notch {
         Some(notch) => {
-            notch.render(&app.store.model(now), &app.store.panel(now));
+            let mut panel = app.store.panel(now);
+            panel.usage = app
+                .usage
+                .filter(|_| app.config.claude.enabled)
+                .map(|usage| usage::view(&usage, usage::Clock::local()));
+            notch.render(&app.store.model(now), &panel);
             notch.is_open()
         }
         None => false,
@@ -414,6 +487,14 @@ pub fn notch_event(event: notch::Event) {
                     with_app(|app| answer(app, &session, request, decision));
                 }
             }
+            Some(notch::Effect::AnswerAll(members)) => with_app(|app| {
+                let now = Instant::now();
+                let ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
+                app.store.note_alike(&ids, now);
+                for (session, request) in members {
+                    answer(app, &session, request, Decision::Allow);
+                }
+            }),
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::Dispatch {
                 folder,
@@ -977,6 +1058,8 @@ fn prepare(message: Message) -> Prepared {
             ask,
             background: claude::background(&payload),
             idle_prompt: field("notification_type") == Some("idle_prompt"),
+            step: claude::step(&payload),
+            plan: claude::plan(&payload),
             guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {
                 let home = std::env::var("HOME").unwrap_or_default();
                 let tool = field("tool_name").unwrap_or_default();

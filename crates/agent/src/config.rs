@@ -41,6 +41,26 @@ pub struct Config {
     pub sounds: Sounds,
     pub look: Look,
     pub guard: Guard,
+    pub usage: UsageConfig,
+}
+
+/// The arrivals that say the account's usage is near a limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UsageConfig {
+    /// At 90% of the five-hour session.
+    pub session_warning: bool,
+    /// At 75% and 90% of the week, and when its pace runs ahead.
+    pub week_warning: bool,
+}
+
+impl Default for UsageConfig {
+    fn default() -> Self {
+        Self {
+            session_warning: true,
+            week_warning: true,
+        }
+    }
 }
 
 /// What Allow does for each of Guard's lanes. A request Guard can't place
@@ -273,10 +293,12 @@ pub enum Switch {
     OnlyWhenNeeded,
     Subagents,
     FollowFocus,
+    SessionWarning,
+    WeekWarning,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 8] = [
+    pub const ALL: [Switch; 10] = [
         Switch::Spotify,
         Switch::Claude,
         Switch::Scripts,
@@ -285,6 +307,8 @@ impl Switch {
         Switch::OnlyWhenNeeded,
         Switch::Subagents,
         Switch::FollowFocus,
+        Switch::SessionWarning,
+        Switch::WeekWarning,
     ];
 
     pub fn get(self, config: &Config) -> bool {
@@ -297,6 +321,8 @@ impl Switch {
             Switch::OnlyWhenNeeded => config.claude.only_when_needed,
             Switch::Subagents => config.claude.subagents,
             Switch::FollowFocus => config.notch.follow_focus,
+            Switch::SessionWarning => config.usage.session_warning,
+            Switch::WeekWarning => config.usage.week_warning,
         }
     }
 
@@ -310,6 +336,8 @@ impl Switch {
             Switch::OnlyWhenNeeded => &mut config.claude.only_when_needed,
             Switch::Subagents => &mut config.claude.subagents,
             Switch::FollowFocus => &mut config.notch.follow_focus,
+            Switch::SessionWarning => &mut config.usage.session_warning,
+            Switch::WeekWarning => &mut config.usage.week_warning,
         }
     }
 }
@@ -368,6 +396,7 @@ impl Config {
             Origin::Claude(_) => self.claude.enabled,
             Origin::Spotify => self.spotify.enabled,
             Origin::Script => self.scripts.enabled,
+            Origin::Peal => true,
         }
     }
 
@@ -407,7 +436,7 @@ impl Config {
                 }
                 self.sounds.sound(kind)
             }
-            Origin::Spotify | Origin::Script => sound,
+            Origin::Spotify | Origin::Script | Origin::Peal => sound,
         };
         if drawn && !self.notch.follow_focus {
             Route::Arrival(sound)
