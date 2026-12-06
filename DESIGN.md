@@ -176,7 +176,7 @@ Existing installs need `peal install-hooks` once more to pick that up.
 
 **Keyboard: Return allows, Escape closes, only a click denies.** The mock-up
 shows Deny on Escape. That makes the reflexive "get this out of my way" key
-refuse a tool call, so it only closes the notch. ⌃⌥Space (a Carbon hot key,
+refuse a tool call, so it only closes the notch. ⌃⌥P (a Carbon hot key,
 which needs no permission) opens the Claude tab on the oldest request the
 notch can answer; ↑ and ↓ move between rows. The keyboard is on a session,
 not a row number: rows reorder and leave as requests are answered elsewhere,
@@ -305,6 +305,31 @@ a process. The agent applies the real threshold and the skip list, so changing
 either in settings needs no new shell. A command is shown only when its
 terminal app isn't in front, the same rule as "Stay quiet when it's in front".
 
+**⌃⌥P, not ⌃⌥Space.** ⌃⌥Space is macOS's "next input source" shortcut,
+switched on as soon as a second keyboard layout is, and a Carbon hot key
+quietly takes it from the system. ⌃⌥P sits beside ⌃⌥N and ⌃⌥W and is taken by
+nothing in macOS. All three live in `config.json` and are re-registered when
+it changes, so anyone with a clash picks their own.
+
+**Several questions, one at a time.** A request of up to four questions shows
+one in the row with its options, the way the editor's form steps through
+them, so the row stays the height of one question and the panel its width.
+Picks are kept by request across rebuilds; the answers go back only after the
+last, all together, since Claude Code takes one reply per request.
+
+**The context ring counts as Claude Code does.** Its threshold is the window
+less room for a reply (at most 20k) and a 13k buffer, and it counts the
+latest reply's output tokens along with its input. Checked against nine
+automatic compactions on a 400k window: all came at 366.5k–373.3k, where the
+ring now reads 99.5–101%. Compactions after an hour away come early, from a
+summary written while idle; no ring can predict those.
+
+**Buttons are made with a frame, not sized to fit.** On macOS 26,
+`buttonWithTitle:target:action:` lays the button out through SwiftUI, about
+1 ms a button, and the open panel has dozens. It is also the likely end of
+the 10-second wake-up the Guard page used to leave behind, which 0.8 no
+longer shows.
+
 ## Architecture
 
 ```
@@ -367,7 +392,7 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
   `auxiliaryTopRightArea`. The panel recomputes on
   `NSApplicationDidChangeScreenParametersNotification`.
 - **Input:** tracking areas handle hover. A Carbon `RegisterEventHotKey`
-  (⌃⌥Space) handles the global shortcut and needs no permission. While the
+  (⌃⌥P by default, set in `config.json`) handles the global shortcuts and needs no permission. While the
   shortcut has it open, the panel can become key without activating Peal, so
   arrow keys and Return work while your app stays in front.
 - **Spotify:** an `NSDistributedNotificationCenter` observer on the main thread.
@@ -451,10 +476,6 @@ takes about 3 ms including the process launch, and costs the agent about
 
 ## Open
 
-**A wake-up left by the Guard settings page.** After the Guard page has been
-shown, the idle agent wakes about once every 10 seconds until it quits. 0.6.0
-does the same, so it predates 0.7. Not yet traced.
-
 **Approvals in the VS Code extension.** The race above was verified in the
 terminal. The extension runs the same engine, so it should behave the same.
 Phase 5 is built on that; confirm it in the first real approval.
@@ -463,11 +484,7 @@ Phase 5 is built on that; confirm it in the first real approval.
 should return the keyboard to the app in front. Unverified until a real run;
 if it doesn't, clicking into the app fixes it, and Peal needs another way.
 
-**⌃⌥Space may be taken.** It is the default "next input source" shortcut when
-more than one keyboard layout is enabled. Registration fails quietly and
-logs; the notch still opens on hover and click.
-
-**Hide while sharing the screen.** There is no API that says "the screen is being
+**Hide while sharing the screen** is dropped. There is no API that says "the screen is being
 shared", and recent macOS doesn't reliably respect `sharingType = .none`.
 
 **Level meter.** Reading Spotify's actual audio needs a Core Audio tap and a

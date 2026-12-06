@@ -16,9 +16,9 @@ like: [BRIEF.md](BRIEF.md).
 | 3. The notch, closed | Wings show what's live, over full-screen apps too | built; in daily use |
 | 4. The notch, open | Sessions and the player in a panel; arrivals drop down | built; in daily use |
 | 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
-| 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | built; Focus uses the fallback; needs a real run |
+| 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | done; Focus uses the fallback |
 | 7. Screens without a notch | The pill on external displays | built; needs an external display to check |
-| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | started; repo public, README rewritten |
+| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | performance and install done in 0.8; glyphs and VoiceOver come with 0.9 |
 
 Past the phases, each release adds to what's built:
 
@@ -54,6 +54,16 @@ Past the phases, each release adds to what's built:
   needs you; slow commands from zsh (`peal install-shell`) when their
   terminal isn't in front; one line per helper from the helpers chip; an
   optional line per row saying what Guard allowed this turn.
+- **0.8:** stable, nothing new to learn. Several questions answered from the
+  notch, one at a time; ⌃⌥P opens the notch (⌃⌥Space switches keyboard
+  layouts), and every shortcut is set in `config.json`; the context ring
+  counts to where Claude Code really compacts, 33k short of the window; the
+  open panel redraws in a sixth of the time and a title read takes
+  microseconds; Update says when it worked and why it didn't; the shelf no
+  longer drops files it merely can't see for a moment.
+
+Next: **0.9** is the visual pass, one notch with every feature in its place,
+with VoiceOver and the final glyphs; **1.0** follows it.
 
 ## 0. Skeleton (done)
 
@@ -155,7 +165,8 @@ first answer wins.
 - ~~Answered in the editor first: the next event for that session clears
   waiting, and the held hook is released with no decision.~~
 - ~~A global shortcut opens the notch; arrow keys pick a session and Return
-  allows.~~ ⌃⌥Space. Escape closes; only a click denies.
+  allows.~~ ⌃⌥P since 0.8 (⌃⌥Space before). Escape closes; only a click
+  denies.
 - Not yet checked in a real session: the VS Code extension's race, and whether
   the keyboard goes back to your app when the shortcut's panel closes.
 
@@ -174,9 +185,10 @@ prompt.
 - ~~Follow Focus: try `INFocusStatusCenter`. If it needs an entitlement, banners
   follow Focus on their own and the notch skips arrivals.~~ It needs one, so
   the fallback is built. See DESIGN.md.
-- Not yet checked in a real session: the switches, popups and segmented
+- ~~Not yet checked in a real session: the switches, popups and segmented
   controls in a panel of an app that is never active, and the file watch across
-  editors' saves.
+  editors' saves.~~ Checked in 0.8: choices survive a restart, and the file
+  watch follows both a save in place and a save by rename.
 
 **Done when** every switch on the settings board works and survives a restart.
 
@@ -195,11 +207,14 @@ prompt.
 
 - ~~The Ring icon as `Design/icon.png`~~, and the final Claude and default glyphs.
 - Accessibility: VoiceOver labels on every control, and an announcement for each
-  arrival.
-- Best-effort hiding while the screen is shared.
-- **Performance pass in Instruments:** no main-thread work per frame, memory under
-  30 MB, hook round trip under 10 ms.
-- README hero image and real screenshots.
+  arrival. With 0.9, which rebuilds the panel they belong to.
+- ~~Best-effort hiding while the screen is shared.~~ Dropped: no API says the
+  screen is shared, and `sharingType` isn't respected.
+- ~~**Performance pass:** no main-thread work per frame, memory under
+  30 MB, hook round trip under 10 ms.~~ Done in 0.8: about 18 MB at idle with
+  no wake-ups, a hook in about 2–3 ms (mostly starting the process), an open
+  panel's redraw per tool call 1 ms instead of 6.
+- README hero image and real screenshots, with 0.9's layout.
 - ~~Make the repo public.~~ Done on 2026-11-30.
 - ~~Releases and a one-line install.~~ A `v*` tag builds a universal, ad-hoc
   signed `Peal.zip` into a GitHub release; `install.sh` installs it and the
@@ -207,4 +222,6 @@ prompt.
   notarization are what a Homebrew cask would need; not planned.
 
 **Done when** someone else can run the install line and have it working
-without asking you anything.
+without asking you anything. Checked for 0.8 in an empty home folder, with and
+without Claude Code, and the Intel build under Rosetta; a second Mac is still
+the real test.
