@@ -90,6 +90,7 @@ pub fn banner(playback: &Playback, change: Change, art: Option<PathBuf>) -> Bann
             bundle_id: BUNDLE_ID.into(),
             folder: None,
             session: None,
+            tty: None,
         }),
         passive: false,
     }

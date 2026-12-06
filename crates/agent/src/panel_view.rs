@@ -25,6 +25,8 @@ pub enum Tab {
     Music,
     /// Dispatch: start a session from the notch.
     New,
+    /// Files held at the notch.
+    Shelf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +90,18 @@ pub struct RowView {
     pub trail: Vec<(String, String, String)>,
     /// Opened to show its trail and plan.
     pub expanded: bool,
+    /// Its helpers, oldest first: type, the call it's on, and how long ago.
+    pub helpers: Vec<(String, String, String)>,
+    /// The helpers chip is open, a line per helper under the head.
+    pub helpers_open: bool,
+    /// What Guard allowed this turn by itself, when the trace is on.
+    pub guarded: Option<String>,
+    /// Its main agent is in a turn, so wake me can wait on it.
+    pub mid_turn: bool,
+    /// Wake me: offered on a working row (`Some(false)`), or on (`Some(true)`).
+    pub wake: Option<bool>,
+    /// Another session has wake me: this one waits, dimmed.
+    pub dimmed: bool,
 }
 
 impl RowView {
@@ -153,6 +167,8 @@ pub struct PanelView {
     pub awake: Option<String>,
     pub alike: Option<AlikeView>,
     pub usage: Option<UsageView>,
+    /// Wake me's session by name, and how many arrivals have waited.
+    pub wake: Option<(String, usize)>,
 }
 
 /// The keyboard follows a session, not a row: rows reorder and leave as
@@ -184,6 +200,10 @@ pub fn view(
         awake: model.awake.as_ref().map(awake_label),
         alike: model.alike.as_ref().map(alike),
         usage: model.usage.clone(),
+        wake: model
+            .wake
+            .as_ref()
+            .map(|(_, name, held)| (name.clone(), *held)),
     }
 }
 
@@ -329,8 +349,8 @@ fn row(session: &SessionRow) -> RowView {
         model: session.model.as_deref().map(model_name),
         subagents: match session.subagents {
             0 => None,
-            1 => Some("1 subagent".into()),
-            n => Some(format!("{n} subagents")),
+            1 => Some("1 helper".into()),
+            n => Some(format!("{n} helpers")),
         },
         context: session
             .context
@@ -415,7 +435,64 @@ fn row(session: &SessionRow) -> RowView {
             })
             .collect(),
         expanded: false,
+        helpers: session
+            .helpers
+            .iter()
+            .map(|helper| {
+                (
+                    helper.kind.clone(),
+                    helper.call.clone().unwrap_or_else(|| "Starting".into()),
+                    step_age(helper.age),
+                )
+            })
+            .collect(),
+        helpers_open: false,
+        guarded: guard_trace(&session.guarded),
+        mid_turn: session.mid_turn,
+        wake: None,
+        dimmed: false,
     }
+}
+
+/// What Guard allowed by itself, newest first and grouped by lane:
+/// `Guard allowed 4 · Looks: git status, ls src ×2 · Builds: npm test`.
+pub fn guard_trace(guarded: &[(Lane, String)]) -> Option<String> {
+    if guarded.is_empty() {
+        return None;
+    }
+    let mut lanes: Vec<(Lane, Vec<(&str, usize)>)> = Vec::new();
+    for (lane, what) in guarded.iter().rev() {
+        let at = match lanes.iter().position(|(l, _)| l == lane) {
+            Some(at) => at,
+            None => {
+                lanes.push((*lane, Vec::new()));
+                lanes.len() - 1
+            }
+        };
+        let calls = &mut lanes[at].1;
+        match calls.iter_mut().find(|(call, _)| *call == what) {
+            Some((_, n)) => *n += 1,
+            None => calls.push((what, 1)),
+        }
+    }
+    let lanes: Vec<String> = lanes
+        .into_iter()
+        .map(|(lane, calls)| {
+            let calls: Vec<String> = calls
+                .into_iter()
+                .map(|(call, n)| match n {
+                    1 => call.to_string(),
+                    n => format!("{call} ×{n}"),
+                })
+                .collect();
+            format!("{}: {}", lane.label(), calls.join(", "))
+        })
+        .collect();
+    Some(format!(
+        "Guard allowed {} · {}",
+        guarded.len(),
+        lanes.join(" · ")
+    ))
 }
 
 /// `claude-opus-5-5` as people say it: Opus 5.5. Dated and older IDs too
@@ -657,6 +734,9 @@ mod tests {
             trail: Vec::new(),
             plan: Vec::new(),
             run: None,
+            helpers: Vec::new(),
+            mid_turn: false,
+            guarded: Vec::new(),
             approval: None,
             request: None,
             waits: 1,
@@ -718,9 +798,9 @@ mod tests {
     fn subagents_are_counted_only_while_some_run() {
         let mut s = session(SessionState::Working, 0);
         s.subagents = 1;
-        assert_eq!(row(&s).subagents.as_deref(), Some("1 subagent"));
+        assert_eq!(row(&s).subagents.as_deref(), Some("1 helper"));
         s.subagents = 3;
-        assert_eq!(row(&s).subagents.as_deref(), Some("3 subagents"));
+        assert_eq!(row(&s).subagents.as_deref(), Some("3 helpers"));
         assert_eq!(row(&s).background, None);
         s.background = 2;
         assert_eq!(row(&s).background.as_deref(), Some("2 in background"));
@@ -941,5 +1021,20 @@ mod tests {
         assert_eq!(age(Duration::from_secs(60)), "1 min");
         assert_eq!(age(Duration::from_secs(3599)), "59 min");
         assert_eq!(age(Duration::from_secs(7300)), "2 h");
+    }
+
+    #[test]
+    fn the_guard_trace_groups_by_lane_newest_first() {
+        let guarded = [
+            (Lane::Builds, "npm test".to_string()),
+            (Lane::Looks, "ls src".to_string()),
+            (Lane::Looks, "git status".to_string()),
+            (Lane::Looks, "ls src".to_string()),
+        ];
+        assert_eq!(
+            guard_trace(&guarded).as_deref(),
+            Some("Guard allowed 4 · Looks: ls src ×2, git status · Builds: npm test")
+        );
+        assert_eq!(guard_trace(&[]), None);
     }
 }

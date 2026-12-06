@@ -42,6 +42,80 @@ pub struct Config {
     pub look: Look,
     pub guard: Guard,
     pub usage: UsageConfig,
+    pub commands: CommandsConfig,
+}
+
+/// Slow commands: a terminal command that ran long and ended while its
+/// terminal wasn't in front arrives, passed or failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CommandsConfig {
+    pub enabled: bool,
+    /// Only commands that ran at least this long.
+    pub after_secs: u64,
+    /// A failure always sounds; a pass only with this on.
+    pub sound_on_pass: bool,
+    /// Programs never reported: they run as long as you use them.
+    pub ignore: Vec<String>,
+}
+
+impl Default for CommandsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            after_secs: 30,
+            sound_on_pass: true,
+            ignore: [
+                "vim", "nvim", "vi", "nano", "emacs", "ssh", "less", "more", "man", "top", "htop",
+                "btop", "watch", "tail", "claude", "tmux", "screen",
+            ]
+            .map(String::from)
+            .to_vec(),
+        }
+    }
+}
+
+/// The lengths a slow command can be set to, in seconds.
+pub const SLOW_AFTER: [u64; 3] = [30, 60, 300];
+
+impl CommandsConfig {
+    /// Whether a command that ran this long, and ended unseen, is news.
+    pub fn reports(&self, command: &str, seconds: f64) -> bool {
+        self.enabled && seconds >= self.after_secs as f64 && !self.ignored(command)
+    }
+
+    /// Any program in it is one you live in: `cd app && vim` and
+    /// `git log | less` run as long as you use them too.
+    fn ignored(&self, command: &str) -> bool {
+        command
+            .split(['\n', ';', '|', '&'])
+            .filter_map(program)
+            .any(|program| self.ignore.iter().any(|ignored| ignored == program))
+    }
+}
+
+/// The program a simple command runs: past variables set before it, and
+/// past `sudo`, `env`, `time` and the like with their options.
+fn program(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace();
+    let mut wrapped = false;
+    while let Some(word) = words.next() {
+        if matches!(
+            word,
+            "sudo" | "env" | "time" | "exec" | "nohup" | "command" | "builtin" | "noglob"
+        ) {
+            wrapped = true;
+        } else if word.contains('=') {
+        } else if wrapped && word.starts_with('-') {
+            // `sudo -u me vim`: the option's value isn't the program.
+            if matches!(word, "-u" | "-g" | "-C") {
+                words.next();
+            }
+        } else {
+            return Some(word.rsplit('/').next().unwrap_or(word));
+        }
+    }
+    None
 }
 
 /// The arrivals that say the account's usage is near a limit.
@@ -76,6 +150,8 @@ pub struct Guard {
     pub builds: Rule,
     pub reaches_out: Rule,
     pub cant_undo: Rule,
+    /// A line in the row says what a lane set to Allow let through.
+    pub trace: bool,
 }
 
 impl Default for Guard {
@@ -85,6 +161,7 @@ impl Default for Guard {
             builds: Rule::Ask,
             reaches_out: Rule::Ask,
             cant_undo: Rule::TouchId,
+            trace: false,
         }
     }
 }
@@ -299,10 +376,13 @@ pub enum Switch {
     FollowFocus,
     SessionWarning,
     WeekWarning,
+    GuardTrace,
+    SlowCommands,
+    PassSound,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 10] = [
+    pub const ALL: [Switch; 13] = [
         Switch::Spotify,
         Switch::Claude,
         Switch::Scripts,
@@ -313,6 +393,9 @@ impl Switch {
         Switch::FollowFocus,
         Switch::SessionWarning,
         Switch::WeekWarning,
+        Switch::GuardTrace,
+        Switch::SlowCommands,
+        Switch::PassSound,
     ];
 
     pub fn get(self, config: &Config) -> bool {
@@ -327,6 +410,9 @@ impl Switch {
             Switch::FollowFocus => config.notch.follow_focus,
             Switch::SessionWarning => config.usage.session_warning,
             Switch::WeekWarning => config.usage.week_warning,
+            Switch::GuardTrace => config.guard.trace,
+            Switch::SlowCommands => config.commands.enabled,
+            Switch::PassSound => config.commands.sound_on_pass,
         }
     }
 
@@ -342,6 +428,9 @@ impl Switch {
             Switch::FollowFocus => &mut config.notch.follow_focus,
             Switch::SessionWarning => &mut config.usage.session_warning,
             Switch::WeekWarning => &mut config.usage.week_warning,
+            Switch::GuardTrace => &mut config.guard.trace,
+            Switch::SlowCommands => &mut config.commands.enabled,
+            Switch::PassSound => &mut config.commands.sound_on_pass,
         }
     }
 }
@@ -356,6 +445,8 @@ pub enum Change {
     Theme(Theme),
     Accent(Accent),
     Guard(Lane, Rule),
+    SlowAfter(u64),
+    Ignore(Vec<String>),
 }
 
 /// Which of Peal's own surfaces show an arrival.
@@ -392,6 +483,8 @@ impl Config {
             Change::Theme(theme) => self.look.theme = theme,
             Change::Accent(accent) => self.look.accent = accent,
             Change::Guard(lane, rule) => *self.guard.rule_mut(lane) = rule,
+            Change::SlowAfter(secs) => self.commands.after_secs = secs,
+            Change::Ignore(programs) => self.commands.ignore = programs,
         }
     }
 
@@ -400,6 +493,7 @@ impl Config {
             Origin::Claude(_) => self.claude.enabled,
             Origin::Spotify => self.spotify.enabled,
             Origin::Script => self.scripts.enabled,
+            Origin::Command => self.commands.enabled,
             Origin::Peal => true,
         }
     }
@@ -440,7 +534,7 @@ impl Config {
                 }
                 self.sounds.sound(kind)
             }
-            Origin::Spotify | Origin::Script | Origin::Peal => sound,
+            Origin::Spotify | Origin::Script | Origin::Command | Origin::Peal => sound,
         };
         if drawn && !self.notch.follow_focus {
             Route::Arrival(sound)
@@ -706,6 +800,27 @@ mod tests {
             off.route(Origin::Script, Sound::Default, true, false),
             Route::Nothing
         );
+    }
+
+    #[test]
+    fn a_slow_command_is_news_unless_short_or_one_you_live_in() {
+        let commands = CommandsConfig::default();
+        assert!(commands.reports("cargo build --release", 45.0));
+        assert!(!commands.reports("cargo build --release", 12.0));
+        assert!(!commands.reports("vim notes.md", 900.0));
+        assert!(!commands.reports("sudo /usr/bin/ssh host", 900.0));
+        assert!(!commands.reports("RUST_LOG=debug tail -f log", 900.0));
+        assert!(commands.reports("make test", 30.0));
+        assert!(!commands.reports("cd notes && vim today.md", 900.0));
+        assert!(!commands.reports("git log --stat | less", 900.0));
+        assert!(!commands.reports("sudo -u deploy ssh box", 900.0));
+        assert!(!commands.reports("env TERM=xterm htop", 900.0));
+        assert!(commands.reports("npm test && npm run build", 90.0));
+        let off = CommandsConfig {
+            enabled: false,
+            ..CommandsConfig::default()
+        };
+        assert!(!off.reports("make test", 300.0));
     }
 
     #[test]

@@ -131,6 +131,7 @@ from anywhere.
 |---|---|
 | ⌃⌥Space | Open the notch, with the keyboard on the oldest request |
 | ⌃⌥N | Open the New session tab |
+| ⌃⌥W | Wake me when the session you're on is done, or stop waiting |
 | Return | Allow the selected request |
 | Escape | Close the notch (never denies) |
 
@@ -199,6 +200,53 @@ above the rows names them, says whether they share a folder (the same command
 does different things in different ones), and offers **Allow all**. It never
 covers a question, a plan, or a lane set to Touch ID, and each row it let go
 on says "allowed with" the others for a minute.
+
+### Helpers
+
+A session running subagents shows a chip such as "2 helpers". Click it for one
+line per helper: its type, the call it's on, and how long ago that started.
+
+### Wake me when done
+
+The moon on a working session's row (or ⌃⌥W) waits for that session alone.
+Until it finishes or needs you, every other arrival and sound waits; the
+wings still count them, a moon takes the left wing, and a strip above the rows
+says how many have waited. A request that needs Touch ID still comes through,
+since it would lose work sitting unseen. Click **Stop** in the strip, or press
+⌃⌥W again, to end it early. With several sessions working and none picked,
+⌃⌥W opens the notch so you can pick one with the arrow keys and press ⌃⌥W
+again.
+
+### Slow commands
+
+```sh
+peal install-shell
+```
+
+This adds two marked lines to `~/.zshrc` (or `$ZDOTDIR/.zshrc`). In each new terminal, a command that
+runs 30 seconds or longer tells Peal how it ended when it finishes. Peal shows
+it only when that terminal isn't the front app, as "Passed · 2 min 14 s" or
+"Failed · exit 1 · 48 s". Clicking it brings back the window, and in Terminal
+and iTerm the tab. Ctrl-C isn't reported. Programs you live in, such as an
+editor, `ssh` or `less`, are never reported.
+
+The Commands page in settings sets the threshold (30 s, 1 minute or 5
+minutes), whether a pass makes a sound (a failure always does), and the list
+of programs to skip. `peal uninstall-shell` takes the lines out again.
+
+### The shelf
+
+Drag files onto the notch and a sliver drops below it to hold them. Anything
+Finder can drag works, and so do folders and images dragged from a browser.
+Peal keeps where each file is, not a copy; an image that arrives without a
+file of its own is saved under Peal's support folder, and deleted with its
+item. Up to four wait there across app and Space switches. Each goes once
+it's dragged out and dropped somewhere.
+
+Hover an item for **✕** and **Copy**: Copy puts the file on the clipboard, so
+it pastes as the file, as its path in a text field, or as a picture where
+pictures go. Right-click it to **Pin to Shelf**. Pinned items stay, in the
+panel's **Shelf** tab, until you unpin or remove them.
 
 ### Keep awake
 
@@ -273,6 +321,10 @@ and MCP tools are never sorted. Claude Code's own allow and deny rules come
 first, so only what it would ask you about reaches Guard. A build can run any
 code its scripts contain, so think before setting Builds to Allow.
 
+**Say what Allow let through**, on the Guard page and off by default, adds a
+quiet line to each row for the current turn, such as "Guard allowed 4 · Looks:
+git status, ls src ×2 · Builds: npm test". It clears when the turn ends.
+
 ## How it works
 
 ```
@@ -330,7 +382,20 @@ dotfiles. Every key is optional; these are the defaults.
     "subagent": "Tink"
   },
   "look":    { "theme": "hardware", "accent": "theme" },
-  "guard":   { "looks": "ask", "builds": "ask", "reachesOut": "ask", "cantUndo": "touchId" }
+  "guard":   {
+    "looks": "ask",
+    "builds": "ask",
+    "reachesOut": "ask",
+    "cantUndo": "touchId",
+    "trace": false
+  },
+  "commands": {
+    "enabled": true,
+    "afterSecs": 30,
+    "soundOnPass": true,
+    "ignore": ["vim", "nvim", "vi", "nano", "emacs", "ssh", "less", "more", "man",
+               "top", "htop", "btop", "watch", "tail", "claude", "tmux", "screen"]
+  }
 }
 ```
 
@@ -344,7 +409,11 @@ dotfiles. Every key is optional; these are the defaults.
   early; `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
-  `touchId` (an `allow` there is read as `ask`).
+  `touchId` (an `allow` there is read as `ask`). `trace` adds the line saying
+  what Allow let through this turn.
+- `commands`: slow commands, once `peal install-shell` has run. `afterSecs` is
+  30, 60 or 300; `ignore` lists programs never reported, matched on the first
+  word after `sudo`, `time`, `exec`, `nohup` or `VAR=value`.
 - `theme`: `hardware`, `system`, `mono`, `terminal` or `glass` (macOS 26 and
   later; `hardware` before). The closed notch is black in every theme.
 - `accent`: `theme`, or `system` to give Allow the accent colour from System
@@ -371,7 +440,7 @@ curl -fsSL https://raw.githubusercontent.com/kerimspahic/peal/main/install.sh | 
 ```
 
 This takes Peal's hooks out of `~/.claude/settings.json` (backing it up first),
-quits Peal, removes the lid-closed sudo rule if you installed it (asking for
+takes its lines out of `~/.zshrc`, quits Peal, removes the lid-closed sudo rule if you installed it (asking for
 your password), and deletes the app, the `peal` link, and Peal's config,
 cache and state. Remove Peal from System Settings › General › Login Items if it's still
 listed there.

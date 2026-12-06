@@ -1,4 +1,5 @@
-//! The global shortcuts: ⌃⌥Space opens the notch, ⌃⌥N a new session. Carbon's hot keys are the one system-wide
+//! The global shortcuts: ⌃⌥Space opens the notch, ⌃⌥N a new session, ⌃⌥W
+//! wake me. Carbon's hot keys are the one system-wide
 //! shortcut API that needs no Accessibility permission; AppKit's global event
 //! monitors do.
 
@@ -59,8 +60,10 @@ const HOT_KEY_ID: u32 = u32::from_be_bytes(*b"hkid");
 const SIGNATURE: u32 = u32::from_be_bytes(*b"peal");
 const SPACE: u32 = 49;
 const N: u32 = 45;
+const W: u32 = 13;
 const OPEN: u32 = 1;
 const NEW_SESSION: u32 = 2;
+const WAKE: u32 = 3;
 const CONTROL: u32 = 1 << 12;
 const OPTION: u32 = 1 << 11;
 
@@ -80,7 +83,11 @@ pub fn register() {
             eprintln!("peal-agent: no shortcut handler ({status})");
             return;
         }
-        for (key, id, name) in [(SPACE, OPEN, "⌃⌥Space"), (N, NEW_SESSION, "⌃⌥N")] {
+        for (key, id, name) in [
+            (SPACE, OPEN, "⌃⌥Space"),
+            (N, NEW_SESSION, "⌃⌥N"),
+            (W, WAKE, "⌃⌥W"),
+        ] {
             let id = HotKeyId {
                 signature: SIGNATURE,
                 id,
@@ -115,6 +122,7 @@ extern "C" fn on_pressed(_call: Ref, event: Ref, _data: *mut c_void) -> OsStatus
     }
     crate::notch_event(match id.id {
         NEW_SESSION => crate::notch::Event::NewSession,
+        WAKE => crate::notch::Event::Wake,
         _ => crate::notch::Event::Shortcut,
     });
     0

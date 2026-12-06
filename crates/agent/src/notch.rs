@@ -6,7 +6,8 @@
 //! (the wings, an arrival, or the open panel) so clicks anywhere else reach
 //! the app underneath.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -14,25 +15,29 @@ use std::time::{Duration, Instant};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezelStyle, NSButton, NSColor, NSControl, NSControlSize, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventType, NSFocusRingType, NSFont, NSFontAttributeName,
+    NSBezelStyle, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSColor, NSControl,
+    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSDragOperation,
+    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEvent, NSEventType, NSFilePromiseReceiver, NSFocusRingType, NSFont, NSFontAttributeName,
     NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
     NSGlassEffectView, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSPopUpButton, NSResponder, NSScreen,
-    NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSound,
-    NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWorkspace,
+    NSLineBreakMode, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
+    NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
+    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSMutableAttributedString, NSNumber, NSRange,
-    NSString, NSValue, ns_string,
+    NSArray, NSAttributedString, NSCopying, NSData, NSDictionary, NSMutableAttributedString,
+    NSNumber, NSOperationQueue, NSRange, NSString, NSURL, NSValue, ns_string,
 };
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
@@ -50,6 +55,7 @@ use crate::claude::{Ask, Kind, TodoState};
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
 use crate::panel_view::{self, AlikeView, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
+use crate::shelf::{self, Shelf};
 use crate::store::{
     AwakeRow, KeepAwake, Left, Lid, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
 };
@@ -140,6 +146,16 @@ const CONTENT_DELAY: f64 = 0.06;
 const CONTENT_IN: f64 = 0.26;
 const CONTENT_OUT: f64 = 0.14;
 
+/// A shelf item under the notch, and the room around it in the sliver.
+const TILE_WIDTH: CGFloat = 64.0;
+const TILE_HEIGHT: CGFloat = 48.0;
+const TILE_GAP: CGFloat = 8.0;
+const SLIVER_SIDE: CGFloat = 10.0;
+/// Below the camera's row, so nothing in the sliver is behind the housing.
+const SLIVER_TOP: CGFloat = 6.0;
+const SLIVER_RADIUS: CGFloat = 18.0;
+const SHELF_ROW: CGFloat = 44.0;
+
 const ART_PLACEHOLDER: u32 = 0x23272F;
 const QUESTION: u32 = 0xF2C14E;
 
@@ -176,6 +192,20 @@ pub enum Event {
     Action(Action),
     /// A click while the panel was still opening, where the window had it.
     HeldClick(CGPoint),
+    /// A drag carrying something the shelf can hold is over the notch, or
+    /// has left it.
+    DragOver(bool),
+    /// What a drag left on the notch: each file, and whether Peal saved it.
+    Dropped(Vec<(PathBuf, bool)>),
+    /// A shelf item was dragged out, and whether something took it.
+    DraggedOut(u64, bool),
+    /// ⌃⌥W: wake me on the session the keyboard is on, or the one working,
+    /// or off.
+    Wake,
+    /// Something is being dragged in another app, or the drag has ended.
+    Dragging(bool),
+    /// A little after a drag ended, once any drop on the notch is done.
+    DragSettled,
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +262,19 @@ pub enum Action {
     /// A keep-awake menu item: `off`, `for:<seconds>`, `all`, or
     /// `session:<id>`.
     KeepAwake(String),
+    ShowShelf,
+    ShelfPin(u64, bool),
+    ShelfCopy(u64),
+    ShelfReveal(u64),
+    ShelfRemove(u64),
+    /// A row's helpers chip, opened or closed.
+    ToggleHelpers(String),
+    /// A row's moon: wake me on it, or off.
+    Wake(String),
+    StopWake,
+    SlowAfter(usize),
+    /// The programs never reported, as typed.
+    Ignore(String),
 }
 
 /// What a dispatched run's buttons do.
@@ -274,6 +317,8 @@ pub enum Effect {
     Run(String, RunAct),
     /// The usage strip opened: fresh numbers for it.
     FetchUsage,
+    /// Wake me on this session, or off.
+    Wake(Option<String>),
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -310,6 +355,32 @@ thread_local! {
     /// up from smaller, so where a click lands isn't yet where it looks. A
     /// deadline, so a landing that never reports can't swallow clicks.
     static OPENING: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// A shelf item is being dragged out: the panel it came from stays
+    /// until it lands, and the sliver isn't redrawn under it.
+    static DRAGGING_OUT: Cell<bool> = const { Cell::new(false) };
+    /// Where promised files are written as they arrive.
+    static PROMISES: Retained<NSOperationQueue> = NSOperationQueue::new();
+    /// The mouse button is down and moving in another app.
+    static ANY_DRAG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A window that ignores the mouse takes no drops either, which is what the
+/// bare notch does with "Opens when you: Shortcut". So drags anywhere are
+/// watched, and the notch listens while one is under way. Once per launch:
+/// the monitor outlives a notch rebuilt for a new screen.
+pub fn watch_drags() {
+    let handler = RcBlock::new(|event: std::ptr::NonNull<NSEvent>| {
+        let dragging = unsafe { event.as_ref() }.r#type() == NSEventType::LeftMouseDragged;
+        if dragging != ANY_DRAG.get() {
+            ANY_DRAG.set(dragging);
+            crate::notch_event(Event::Dragging(dragging));
+        }
+    });
+    let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(
+        objc2_app_kit::NSEventMask::LeftMouseDragged | objc2_app_kit::NSEventMask::LeftMouseUp,
+        &handler,
+    );
+    std::mem::forget(monitor);
 }
 
 /// A row's buttons carry the session (and request) they were drawn for in
@@ -432,6 +503,144 @@ define_class!(
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
+        }
+
+        #[unsafe(method(draggingEntered:))]
+        fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            // An item dragged off the shelf and back onto it is not a new one.
+            if from_shelf(info) {
+                return NSDragOperation::None;
+            }
+            crate::notch_event(Event::DragOver(true));
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingUpdated:))]
+        fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
+            if from_shelf(info) {
+                NSDragOperation::None
+            } else {
+                NSDragOperation::Copy
+            }
+        }
+
+        #[unsafe(method(draggingExited:))]
+        fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            crate::notch_event(Event::DragOver(false));
+        }
+
+        // A drop refused, or let go as the sliver resized under it, sends no
+        // `draggingExited:`; without this the slot would stay.
+        #[unsafe(method(draggingEnded:))]
+        fn dragging_ended(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
+            crate::notch_event(Event::DragOver(false));
+        }
+
+        #[unsafe(method(prepareForDragOperation:))]
+        fn prepare_for_drag_operation(&self, _info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            true
+        }
+
+        // The pasteboard is only there until this returns, so it is read now.
+        #[unsafe(method(performDragOperation:))]
+        fn perform_drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+            let dropped = take_drop(&info.draggingPasteboard());
+            crate::notch_event(Event::Dropped(dropped));
+            true
+        }
+    }
+);
+
+define_class!(
+    /// A file on the shelf: dragged out, it goes where it's dropped. Its
+    /// identifier is the item's ID, what can be done with it (`p` pinned,
+    /// `t` may pin or unpin), and its path, split by U+001F.
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PealShelfItem"]
+    struct ShelfItem;
+
+    unsafe impl NSObjectProtocol for ShelfItem {}
+
+    unsafe impl NSDraggingSource for ShelfItem {
+        // Copy only: allowed to move, Finder would take the file away from
+        // where it was.
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn operations(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn ended(&self, _session: &NSDraggingSession, _at: CGPoint, operation: NSDragOperation) {
+            DRAGGING_OUT.set(false);
+            if let Some((id, _, _)) = shelf_item(self) {
+                crate::notch_event(Event::DraggedOut(id, operation != NSDragOperation::None));
+            }
+        }
+    }
+
+    impl ShelfItem {
+        /// Taken here, so a click on an item isn't a click on the notch.
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if !DRAGGING_OUT.get() {
+                drag_out(self, event);
+            }
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
+            true
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            show_on_hover(self, true);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            show_on_hover(self, false);
+        }
+
+        #[unsafe(method(menuForEvent:))]
+        fn menu_for_event(&self, _event: &NSEvent) -> *mut NSMenu {
+            shelf_menu(self).map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        }
+
+        #[unsafe(method(pinItem:))]
+        fn pin_item(&self, _sender: Option<&AnyObject>) {
+            if let Some((id, flags, _)) = shelf_item(self) {
+                crate::notch_event(Event::Action(Action::ShelfPin(id, !flags.contains('p'))));
+            }
+        }
+
+        #[unsafe(method(copyItem:))]
+        fn copy_item(&self, _sender: Option<&AnyObject>) {
+            if let Some((id, _, _)) = shelf_item(self) {
+                crate::notch_event(Event::Action(Action::ShelfCopy(id)));
+            }
+        }
+
+        #[unsafe(method(revealItem:))]
+        fn reveal_item(&self, _sender: Option<&AnyObject>) {
+            if let Some((id, _, _)) = shelf_item(self) {
+                crate::notch_event(Event::Action(Action::ShelfReveal(id)));
+            }
+        }
+
+        #[unsafe(method(removeItem:))]
+        fn remove_item(&self, _sender: Option<&AnyObject>) {
+            if let Some((id, _, _)) = shelf_item(self) {
+                crate::notch_event(Event::Action(Action::ShelfRemove(id)));
+            }
         }
     }
 );
@@ -583,6 +792,34 @@ define_class!(
         #[unsafe(method(showNew:))]
         fn show_new(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::ShowNew));
+        }
+        #[unsafe(method(showShelf:))]
+        fn show_shelf(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowShelf));
+        }
+        #[unsafe(method(toggleHelpers:))]
+        fn toggle_helpers(&self, sender: &NSButton) {
+            if let Some((session, _)) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::ToggleHelpers(session)));
+            }
+        }
+        #[unsafe(method(wakeMe:))]
+        fn wake_me(&self, sender: &NSButton) {
+            if let Some((session, _)) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::Wake(session)));
+            }
+        }
+        #[unsafe(method(stopWake:))]
+        fn stop_wake(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::StopWake));
+        }
+        #[unsafe(method(pickSlowAfter:))]
+        fn pick_slow_after(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::SlowAfter(sender.selectedSegment().max(0) as usize)));
+        }
+        #[unsafe(method(editIgnore:))]
+        fn edit_ignore(&self, sender: &NSTextField) {
+            crate::notch_event(Event::Action(Action::Ignore(sender.stringValue().to_string())));
         }
         #[unsafe(method(dispatchProject:))]
         fn dispatch_project(&self, sender: &NSButton) {
@@ -870,6 +1107,19 @@ pub struct Notch {
     /// Where a click made while the panel opened was aimed, in the clip's
     /// coordinates once laid out.
     held_click: Option<CGPoint>,
+    shelf: Shelf,
+    /// Something the shelf could hold is being dragged over the notch.
+    drop_hover: bool,
+    /// The items the sliver was drawn with, and whether it had a drop slot,
+    /// so a redraw of the wings leaves it alone.
+    sliver_drawn: Option<(Vec<u64>, bool)>,
+    /// The closed notch shows its wings, so redrawing it doesn't bring them
+    /// in again.
+    wings_shown: bool,
+    /// Each item's picture, read once.
+    thumbs: RefCell<HashMap<u64, Retained<NSImage>>>,
+    /// Rows whose helpers chip is open.
+    helpers_open: Vec<String>,
 }
 
 impl Notch {
@@ -926,6 +1176,7 @@ impl Notch {
             )
         };
         canvas.addTrackingArea(&tracking);
+        canvas.registerForDraggedTypes(&droppable());
         panel.contentView()?.addSubview(&canvas);
 
         // Shape and wings live in a layer-hosting view of their own, beneath
@@ -1010,7 +1261,7 @@ impl Notch {
             height,
             radius: 8.0,
         };
-        let notch = Self {
+        let mut notch = Self {
             mtm,
             panel,
             canvas,
@@ -1063,12 +1314,22 @@ impl Notch {
             expanded: None,
             usage_strip: false,
             held_click: None,
+            shelf: Shelf::load(),
+            drop_hover: false,
+            sliver_drawn: None,
+            wings_shown: false,
+            thumbs: RefCell::default(),
+            helpers_open: Vec::new(),
         };
         let path = notch.path(body);
         notch.shape.setPath(Some(&path));
         notch.clip_mask.setPath(Some(&path));
         notch.show_wings(false);
         notch.place_window(body);
+        // Items left in transit when Peal last quit are still there.
+        if notch.shelf.transit().next().is_some() {
+            notch.show_closed();
+        }
         notch.panel.setIgnoresMouseEvents(notch.ignores_mouse(true));
         notch.panel.orderFrontRegardless();
         crate::space::pin(&notch.panel);
@@ -1196,6 +1457,7 @@ impl Notch {
             Event::CloseIfOutside(hover) => {
                 if hover == self.hover
                     && !self.inside
+                    && !DRAGGING_OUT.get()
                     && self.is_open()
                     && self.mode != Mode::Settings
                     && self.mode != Mode::Open(Tab::New)
@@ -1215,8 +1477,118 @@ impl Notch {
             Event::Tick(tick) => self.update_elapsed(tick),
             Event::Action(action) => return self.act(action),
             Event::HeldClick(point) => self.hold_click(point),
+            Event::DragOver(over) => self.drag_over(over),
+            Event::Wake => return self.wake_key(),
+            Event::Dragging(true) => {
+                if self.mode == Mode::Closed {
+                    self.panel.setIgnoresMouseEvents(false);
+                }
+            }
+            Event::Dragging(false) => self.after(Duration::from_millis(500), Event::DragSettled),
+            Event::DragSettled => {
+                if self.mode == Mode::Closed && !ANY_DRAG.get() {
+                    self.panel
+                        .setIgnoresMouseEvents(self.ignores_mouse(self.is_idle(self.body)));
+                }
+            }
+            Event::Dropped(files) => self.dropped(files),
+            Event::DraggedOut(id, landed) => {
+                if landed {
+                    self.shelf.used(id);
+                    self.shelf.save();
+                }
+                self.shelf.sweep();
+                self.shelf_changed();
+                // Dropped somewhere else: the panel it came from has done
+                // its job.
+                if self.is_open() && !self.mouse_in_window() {
+                    self.inside = false;
+                    self.close();
+                }
+            }
         }
         None
+    }
+
+    /// ⌃⌥W stops wake me, or starts it on the session the keyboard is on,
+    /// or on the only one working. With several working and none picked,
+    /// the panel opens for you to pick one with its moon.
+    fn wake_key(&mut self) -> Option<Effect> {
+        if self.panel_model.wake.is_some() {
+            return Some(Effect::Wake(None));
+        }
+        let working: Vec<String> = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.mid_turn)
+            .map(|s| s.id.clone())
+            .collect();
+        let pick = self
+            .selection()
+            .filter(|id| working.contains(id))
+            .or_else(|| (working.len() == 1).then(|| working[0].clone()));
+        if pick.is_none() && !working.is_empty() && !self.keyboard {
+            self.open_for_keyboard();
+        }
+        pick.map(|id| Effect::Wake(Some(id)))
+    }
+
+    /// Over the closed notch, a drag brings down the sliver with a slot for
+    /// it; over the open panel, the Shelf tab.
+    fn drag_over(&mut self, over: bool) {
+        if over == self.drop_hover {
+            return;
+        }
+        self.drop_hover = over;
+        match self.mode {
+            Mode::Closed => self.show_closed(),
+            Mode::Open(Tab::Shelf) => self.show_open(Tab::Shelf, true),
+            Mode::Open(_) if over => self.open(Some(Tab::Shelf)),
+            _ => {}
+        }
+        // A drag sends no mouse events: once it has left, the panel closes
+        // as if the cursor had just gone.
+        if !over && self.is_open() && !self.mouse_in_window() {
+            self.inside = false;
+            self.hover = token();
+            let hover = self.hover;
+            self.after(CLOSE_DELAY, Event::CloseIfOutside(hover));
+        }
+    }
+
+    fn dropped(&mut self, files: Vec<(PathBuf, bool)>) {
+        self.drop_hover = false;
+        let mut added = false;
+        for (path, kept) in files {
+            added |= self.shelf.add(path, kept);
+        }
+        if added {
+            self.shelf.save();
+        } else if self.shelf.has_room() {
+            // Promised files are still on their way, or nothing came.
+        } else {
+            objc2_app_kit::NSBeep();
+        }
+        self.shelf_changed();
+    }
+
+    /// Redraws what shows the shelf.
+    fn shelf_changed(&mut self) {
+        match self.mode {
+            Mode::Closed => self.show_closed(),
+            Mode::Open(Tab::Shelf) => self.show_open(Tab::Shelf, true),
+            _ => {}
+        }
+    }
+
+    fn mouse_in_window(&self) -> bool {
+        let mouse = NSEvent::mouseLocation();
+        let frame = self.panel.frame();
+        mouse.x >= frame.origin.x
+            && mouse.x <= frame.origin.x + frame.size.width
+            && mouse.y >= frame.origin.y
+            && mouse.y <= frame.origin.y + frame.size.height
     }
 
     /// The content springs up from smaller about the notch, so the view
@@ -1622,6 +1994,7 @@ impl Notch {
                     bundle_id: row.host?,
                     folder: Some(row.folder),
                     session: row.in_extension.then_some(row.id),
+                    tty: None,
                 }));
             }
             Action::Row(id) => {
@@ -1684,6 +2057,7 @@ impl Notch {
                     bundle_id: crate::spotify::BUNDLE_ID.into(),
                     folder: None,
                     session: None,
+                    tty: None,
                 }));
             }
             Action::Settings => {
@@ -1706,7 +2080,7 @@ impl Notch {
             }
             Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
             Action::SettingsPage(page) => {
-                self.settings_page = page.min(1);
+                self.settings_page = page.min(2);
                 self.show_settings();
             }
             Action::Guard(lane, choice) => {
@@ -1729,6 +2103,58 @@ impl Notch {
                 return Some(Effect::ReleaseNotes(self.update.as_ref()?.0.clone()));
             }
             Action::ShowNew => self.open_new(),
+            Action::ShowShelf => self.open(Some(Tab::Shelf)),
+            Action::ToggleHelpers(id) => {
+                if let Some(at) = self.helpers_open.iter().position(|open| *open == id) {
+                    self.helpers_open.remove(at);
+                } else {
+                    self.helpers_open.push(id);
+                }
+                self.redraw_open();
+            }
+            Action::Wake(id) => {
+                let on = self
+                    .panel_model
+                    .wake
+                    .as_ref()
+                    .is_some_and(|(woken, _, _)| *woken == id);
+                return Some(Effect::Wake((!on).then_some(id)));
+            }
+            Action::StopWake => return Some(Effect::Wake(None)),
+            Action::SlowAfter(index) => {
+                return self.change(Change::SlowAfter(*config::SLOW_AFTER.get(index)?));
+            }
+            Action::Ignore(typed) => {
+                let programs: Vec<String> = typed
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .filter(|p| !p.is_empty())
+                    .map(String::from)
+                    .collect();
+                if programs == self.config.commands.ignore {
+                    return None;
+                }
+                return self.change(Change::Ignore(programs));
+            }
+            Action::ShelfPin(id, pinned) => {
+                if self.shelf.set_pinned(id, pinned) {
+                    self.shelf.save();
+                }
+                self.shelf_changed();
+            }
+            Action::ShelfCopy(id) => copy_file(&self.shelf.get(id)?.path),
+            Action::ShelfReveal(id) => {
+                let url = NSURL::fileURLWithPath(&NSString::from_str(
+                    &self.shelf.get(id)?.path.to_string_lossy(),
+                ));
+                NSWorkspace::sharedWorkspace()
+                    .activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            }
+            Action::ShelfRemove(id) => {
+                self.shelf.remove(id);
+                self.shelf.save();
+                self.thumbs.borrow_mut().remove(&id);
+                self.shelf_changed();
+            }
             Action::DispatchProject(index) => {
                 self.compose.project = index;
                 self.redraw_new();
@@ -1867,16 +2293,26 @@ impl Notch {
     fn show_closed(&mut self) {
         OPENING.set(None);
         self.held_click = None;
-        self.set_content(None);
+        let sliver_width = self.show_sliver();
         self.elapsed = None;
+        let sliver_height = self.height + SLIVER_TOP + TILE_HEIGHT + SLIVER_SIDE;
+        let with_sliver = move |body: Body| match sliver_width {
+            Some(width) => Body {
+                width: body.width.max(width),
+                height: sliver_height,
+                radius: SLIVER_RADIUS,
+            },
+            None => body,
+        };
         match self.model.clone() {
             NotchModel::Idle => {
                 self.show_wings(false);
-                self.transition(Body {
+                self.wings_shown = false;
+                self.transition(with_sliver(Body {
                     width: self.notch_width,
                     height: self.height,
                     radius: 8.0,
-                });
+                }));
             }
             NotchModel::Wings { left, right } => {
                 let wings = Body {
@@ -1884,7 +2320,8 @@ impl Notch {
                     height: self.height,
                     radius: 10.0,
                 };
-                let appearing = self.body != wings;
+                let appearing = !self.wings_shown;
+                self.wings_shown = true;
                 // Content that appears is laid out where it lands; content
                 // already showing moves and crossfades to its new place.
                 if appearing {
@@ -1915,20 +2352,65 @@ impl Notch {
                         appear(layer, delay, toward);
                     }
                 }
-                self.transition(wings);
+                self.transition(with_sliver(wings));
             }
         }
+    }
+
+    /// The sliver under the closed notch, with the items in transit and,
+    /// while something is dragged over, a slot for it. Its width, if it
+    /// shows. Left as it is when nothing in it changed, so an item isn't
+    /// replaced under the cursor, nor one being dragged out.
+    fn show_sliver(&mut self) -> Option<CGFloat> {
+        if self.shelf.prune() {
+            self.shelf.save();
+        }
+        let ids: Vec<u64> = self.shelf.transit().map(|item| item.id).collect();
+        let slots = ids.len() + usize::from(self.drop_hover);
+        let width = (slots > 0).then(|| {
+            slots as CGFloat * TILE_WIDTH + (slots - 1) as CGFloat * TILE_GAP + 2.0 * SLIVER_SIDE
+        });
+        let key = width.map(|_| (ids, self.drop_hover));
+        let drawn = matches!(self.content, Some((_, Mode::Closed)));
+        if drawn && (key == self.sliver_drawn || DRAGGING_OUT.get()) {
+            return width;
+        }
+        let view = key.as_ref().map(|(ids, slot)| self.sliver_view(ids, *slot));
+        self.set_content(view.map(|view| (view, Mode::Closed)));
+        self.sliver_drawn = key;
+        width
+    }
+
+    fn sliver_view(&self, ids: &[u64], slot: bool) -> Retained<NSView> {
+        let content = self.blank_canvas();
+        let slots = ids.len() + usize::from(slot);
+        let total = slots as CGFloat * TILE_WIDTH + (slots - 1) as CGFloat * TILE_GAP;
+        let mut x = (CANVAS_WIDTH - total) / 2.0;
+        let y = CANVAS_HEIGHT - self.height - SLIVER_TOP - TILE_HEIGHT;
+        for item in ids.iter().filter_map(|id| self.shelf.get(*id)) {
+            content.addSubview(&self.shelf_tile(item, rect(x, y, TILE_WIDTH, TILE_HEIGHT)));
+            x += TILE_WIDTH + TILE_GAP;
+        }
+        if slot {
+            let full = !self.shelf.has_room();
+            content.addSubview(&self.drop_slot(
+                if full { "Full" } else { "Drop" },
+                rect(x, y, TILE_WIDTH, TILE_HEIGHT),
+            ));
+        }
+        content
     }
 
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
-        let view = panel_view::view(
+        let mut view = panel_view::view(
             &self.panel_model,
             tab,
             self.selection().as_deref(),
             self.expanded.as_deref(),
         );
+        self.dress_rows(&mut view);
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
             return;
         }
@@ -1953,13 +2435,37 @@ impl Notch {
         });
     }
 
+    /// What only the notch knows about each row: whether its helpers are
+    /// open, whether the Guard trace is on, and wake me.
+    fn dress_rows(&self, view: &mut PanelView) {
+        let wake = self.panel_model.wake.as_ref().map(|(id, _, _)| id.as_str());
+        for row in &mut view.rows {
+            row.helpers_open = !row.helpers.is_empty() && self.helpers_open.contains(&row.id);
+            if !row.helpers.is_empty()
+                && let Some(chip) = &mut row.subagents
+            {
+                chip.push_str(if row.helpers_open { " ⌃" } else { " ⌄" });
+            }
+            if !self.config.guard.trace || row.compact {
+                row.guarded = None;
+            }
+            row.wake = match wake {
+                Some(woken) if woken == row.id => Some(true),
+                _ if !row.compact && row.mid_turn && row.approval.is_none() => Some(false),
+                _ => None,
+            };
+            // What got through the wait, a request for Touch ID, isn't dimmed.
+            row.dimmed = wake.is_some_and(|woken| woken != row.id) && row.approval.is_none();
+        }
+    }
+
     fn show_settings(&mut self) {
         self.mode = Mode::Settings;
         self.selected = None;
-        let (content, height) = if self.settings_page == 1 {
-            self.guard_view()
-        } else {
-            self.settings_view()
+        let (content, height) = match self.settings_page {
+            1 => self.guard_view(),
+            2 => self.commands_view(),
+            _ => self.settings_view(),
         };
         self.set_content(Some((content, Mode::Settings)));
         self.show_wings(false);
@@ -1998,12 +2504,16 @@ impl Notch {
         let Some((new, mode)) = content else {
             return;
         };
+        if mode != Mode::Closed {
+            self.wings_shown = false;
+        }
         new.setWantsLayer(true);
         self.clip.addSubview(&new);
         if !redraw {
             // Out of the notch when opening; a gentler settle when the panel
             // is already open and only what it shows changes.
-            let scale = if old_mode.is_none() { 0.92 } else { 0.98 };
+            let from_notch = matches!(old_mode, None | Some(Mode::Closed));
+            let scale = if from_notch { 0.92 } else { 0.98 };
             fade_in(&new, scale);
         }
         self.content = Some((new, mode));
@@ -2311,6 +2821,7 @@ impl Notch {
             Left::Art(None) | Left::ArtAndMeter { art: None, .. } => None,
             Left::Claude { .. } => self.claude_glyph.clone(),
             Left::Awake => self.steaming_cup(),
+            Left::Asleep => self.wing_symbol("moon.fill", "Waking you when it's done"),
         };
         unsafe {
             self.icon
@@ -2321,7 +2832,7 @@ impl Notch {
         // A clay ring while it needs you; otherwise a hairline, so dark art
         // doesn't vanish into the black. The cup is a glyph, not a picture:
         // no tile behind it.
-        if matches!(left, Left::Awake) {
+        if matches!(left, Left::Awake | Left::Asleep) {
             self.icon.setBackgroundColor(None);
             self.icon.setBorderWidth(0.0);
             unsafe { self.icon.setContentsGravity(kCAGravityResizeAspect) };
@@ -2343,9 +2854,13 @@ impl Notch {
         } else {
             "cup.and.saucer.fill"
         };
+        self.wing_symbol(name, "Keeping awake")
+    }
+
+    fn wing_symbol(&self, name: &str, description: &str) -> Option<Retained<NSImage>> {
         let symbol = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(name),
-            Some(ns_string!("Keeping awake")),
+            Some(&NSString::from_str(description)),
         )?;
         let color = NSImageSymbolConfiguration::configurationWithHierarchicalColor(&ns_color(
             self.palette.primary,
@@ -2722,10 +3237,20 @@ impl Notch {
         );
         let next = next + music.frame().size.width + 4.0;
         content.addSubview(&music);
-        content.addSubview(&self.tab(
+        let new = self.tab(
             "New session",
             sel!(showNew:),
             view.tab == Tab::New,
+            None,
+            false,
+            CGPoint::new(next, y),
+        );
+        let next = next + new.frame().size.width + 4.0;
+        content.addSubview(&new);
+        content.addSubview(&self.tab(
+            "Shelf",
+            sel!(showShelf:),
+            view.tab == Tab::Shelf,
             None,
             false,
             CGPoint::new(next, y),
@@ -2737,6 +3262,9 @@ impl Notch {
         }
         if let Some(usage) = view.usage.as_ref().filter(|_| self.usage_strip) {
             y = self.usage_strip(&content, usage, left, width, y);
+        }
+        if let Some((name, held)) = view.wake.as_ref().filter(|_| view.tab == Tab::Claude) {
+            y = self.wake_strip(&content, name, *held, left, width, y);
         }
 
         self.elapsed = None;
@@ -2755,8 +3283,275 @@ impl Notch {
             }
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
             Tab::New => self.new_tab(&content, left, width, y),
+            Tab::Shelf => self.shelf_tab(&content, left, width, y),
         };
         (content, CANVAS_HEIGHT - y + 16.0)
+    }
+
+    /// Every item on the shelf: those in transit, then the pinned ones,
+    /// which stay until unpinned or removed.
+    fn shelf_tab(
+        &mut self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        if self.shelf.prune() {
+            self.shelf.save();
+        }
+        let mut y = y - 4.0;
+        if self.drop_hover {
+            let full = !self.shelf.has_room();
+            let text = if full {
+                "The shelf is full: use or remove an item first"
+            } else {
+                "Drop to hold it here"
+            };
+            y -= SHELF_ROW;
+            content.addSubview(&self.drop_slot(text, rect(left, y, width, SHELF_ROW)));
+            y -= 8.0;
+        }
+        if self.shelf.is_empty() && !self.drop_hover {
+            y -= 26.0;
+            content.addSubview(&self.label(
+                "Drag a file onto the notch to hold it here.",
+                13.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left + 4.0, y, width - 8.0, 18.0),
+            ));
+            y -= 18.0;
+            content.addSubview(&self.label(
+                "It goes once dragged out. Pin it to keep it.",
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(left + 4.0, y, width - 8.0, 16.0),
+            ));
+            return y - 4.0;
+        }
+        let transit: Vec<shelf::Item> = self.shelf.transit().cloned().collect();
+        let pinned: Vec<shelf::Item> = self.shelf.pinned().cloned().collect();
+        for (heading, items) in [("In transit", transit), ("Pinned", pinned)] {
+            if items.is_empty() {
+                continue;
+            }
+            y -= 18.0;
+            content.addSubview(&self.heading(heading, rect(left + 4.0, y, width - 8.0, 14.0)));
+            y -= 4.0;
+            for item in &items {
+                y -= SHELF_ROW;
+                content.addSubview(&self.shelf_row(item, rect(left, y, width, SHELF_ROW)));
+                y -= 4.0;
+            }
+            y -= 4.0;
+        }
+        y
+    }
+
+    /// An item in the sliver: its picture, with remove and copy on hover.
+    fn shelf_tile(&self, item: &shelf::Item, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let tile = self.shelf_item(item, frame);
+        self.fill_view(&tile, p.raised, 9.0);
+        let thumb = self.image_view(
+            Some(&self.thumbnail(item)),
+            rect(6.0, 6.0, TILE_WIDTH - 12.0, TILE_HEIGHT - 12.0),
+            5.0,
+        );
+        if !shelf::is_picture(&item.path)
+            && let Some(layer) = thumb.layer()
+        {
+            layer.setBackgroundColor(None);
+            layer.setBorderWidth(0.0);
+        }
+        tile.addSubview(&thumb);
+        let name = item
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        tile.setToolTip(Some(&NSString::from_str(&name)));
+        for (symbol, description, action, x) in [
+            ("xmark", "Remove", sel!(removeItem:), 3.0),
+            ("doc.on.doc", "Copy", sel!(copyItem:), TILE_WIDTH - 21.0),
+        ] {
+            let button = self.item_button(&tile, symbol, description, action);
+            button.setFrame(rect(x, TILE_HEIGHT - 21.0, 18.0, 18.0));
+            if let Some(layer) = button.layer() {
+                layer.setBackgroundColor(Some(&rgb(0x3A3A3C)));
+                layer.setCornerRadius(9.0);
+            }
+            button.setHidden(true);
+            let _: () = unsafe { msg_send![&*button, setIdentifier: ns_string!("hover")] };
+            tile.addSubview(&button);
+        }
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&tile),
+                None,
+            )
+        };
+        tile.addTrackingArea(&tracking);
+        Retained::into_super(tile)
+    }
+
+    /// An item in the Shelf tab: its picture, name and kind, and what can be
+    /// done with it.
+    fn shelf_row(&self, item: &shelf::Item, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let row = self.shelf_item(item, frame);
+        self.fill_view(&row, p.row, p.row_radius);
+        let height = frame.size.height;
+        let thumb = self.image_view(Some(&self.thumbnail(item)), rect(8.0, 6.0, 32.0, 32.0), 6.0);
+        if !shelf::is_picture(&item.path)
+            && let Some(layer) = thumb.layer()
+        {
+            layer.setBackgroundColor(None);
+            layer.setBorderWidth(0.0);
+        }
+        row.addSubview(&thumb);
+        let buttons: [(&str, &str, Sel, bool); 4] = [
+            if item.pinned {
+                ("pin.slash", "Unpin", sel!(pinItem:), self.shelf.has_room())
+            } else {
+                ("pin", "Pin", sel!(pinItem:), self.shelf.can_pin())
+            },
+            ("doc.on.doc", "Copy", sel!(copyItem:), true),
+            ("folder", "Show in Finder", sel!(revealItem:), true),
+            ("xmark", "Remove", sel!(removeItem:), true),
+        ];
+        let mut x = frame.size.width - 8.0;
+        for (symbol, description, action, enabled) in buttons.into_iter().rev() {
+            x -= 28.0;
+            let button = self.item_button(&row, symbol, description, action);
+            button.setFrame(rect(x, (height - 26.0) / 2.0, 28.0, 26.0));
+            button.setEnabled(enabled);
+            button.setToolTip(Some(&NSString::from_str(description)));
+            row.addSubview(&button);
+        }
+        let text_x = 50.0;
+        let text_w = x - text_x - 8.0;
+        let name = item
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let title = self.label(
+            &name,
+            13.0,
+            Weight::Semibold,
+            p.primary,
+            rect(text_x, height / 2.0, text_w, 17.0),
+        );
+        title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        row.addSubview(&title);
+        row.addSubview(&self.label(
+            &shelf::describe(&item.path),
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(text_x, height / 2.0 - 16.0, text_w, 14.0),
+        ));
+        Retained::into_super(row)
+    }
+
+    fn shelf_item(&self, item: &shelf::Item, frame: CGRect) -> Retained<ShelfItem> {
+        let view: Retained<ShelfItem> =
+            unsafe { msg_send![ShelfItem::alloc(self.mtm), initWithFrame: frame] };
+        let mut flags = String::new();
+        if item.pinned {
+            flags.push('p');
+        }
+        if (item.pinned && self.shelf.has_room()) || (!item.pinned && self.shelf.can_pin()) {
+            flags.push('t');
+        }
+        let mark = format!("{}\u{1f}{flags}\u{1f}{}", item.id, item.path.display());
+        let _: () = unsafe { msg_send![&*view, setIdentifier: &*NSString::from_str(&mark)] };
+        view
+    }
+
+    /// A button aimed at the item it sits on.
+    fn item_button(
+        &self,
+        item: &ShelfItem,
+        symbol: &str,
+        description: &str,
+        action: Sel,
+    ) -> Retained<PealButton> {
+        let target: &AnyObject = item;
+        let button: Retained<PealButton> = unsafe {
+            msg_send![
+                PealButton::class(),
+                buttonWithTitle: ns_string!(""),
+                target: Some(target),
+                action: Some(action)
+            ]
+        };
+        button.setBordered(false);
+        button.setWantsLayer(true);
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            Some(&NSString::from_str(description)),
+        );
+        if let Some(image) = &image {
+            let config =
+                NSImageSymbolConfiguration::configurationWithPointSize_weight(10.0, unsafe {
+                    NSFontWeightSemibold
+                });
+            button.setImage(image.imageWithSymbolConfiguration(&config).as_deref());
+        }
+        button.setContentTintColor(Some(&ns_color(self.palette.primary)));
+        button
+    }
+
+    /// Where a drag can be dropped: an outline, lit while the drag is over.
+    fn drop_slot(&self, text: &str, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let slot = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        slot.setWantsLayer(true);
+        if let Some(layer) = slot.layer() {
+            layer.setCornerRadius(9.0);
+            layer.setBorderWidth(2.0);
+            layer.setBorderColor(Some(&rgb(p.primary)));
+            layer.setBackgroundColor(Some(&cg(p.raised)));
+        }
+        let label = self.label(
+            text,
+            11.0,
+            Weight::Semibold,
+            p.primary,
+            rect(
+                0.0,
+                (frame.size.height - 15.0) / 2.0,
+                frame.size.width,
+                15.0,
+            ),
+        );
+        label.setAlignment(NSTextAlignment::Center);
+        slot.addSubview(&label);
+        slot
+    }
+
+    /// A picture as itself, anything else as Finder shows it.
+    fn thumbnail(&self, item: &shelf::Item) -> Retained<NSImage> {
+        if let Some(image) = self.thumbs.borrow().get(&item.id) {
+            return image.clone();
+        }
+        let path = NSString::from_str(&item.path.to_string_lossy());
+        let image = shelf::is_picture(&item.path)
+            .then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &path))
+            .flatten()
+            .unwrap_or_else(|| NSWorkspace::sharedWorkspace().iconForFile(&path));
+        self.thumbs.borrow_mut().insert(item.id, image.clone());
+        image
     }
 
     /// Dispatch's form, in one box like a row: which project, what to do,
@@ -3086,6 +3881,65 @@ impl Notch {
     /// Keep awake's choices, in a strip under the tabs: the cup opens it
     /// and a pick closes it. A menu would be a window of its own, and the
     /// panel closes behind it on hover.
+    /// Wake me is on: whose news comes through, how many arrivals have
+    /// waited, and a way to stop.
+    fn wake_strip(
+        &self,
+        content: &NSView,
+        name: &str,
+        held: usize,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        const HEIGHT: CGFloat = 44.0;
+        let p = self.palette;
+        let top = y - 4.0;
+        let strip = self.box_view(rect(left, top - HEIGHT, width, HEIGHT), p.row, p.row_radius);
+        if let (Some(border), Some(layer)) = (p.row_border, strip.layer()) {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&cg(border)));
+        }
+        let moon = self.symbol_button(
+            "moon.fill",
+            "Wake me",
+            sel!(stopWake:),
+            p.primary,
+            rect(10.0, (HEIGHT - 26.0) / 2.0, 26.0, 26.0),
+        );
+        strip.addSubview(&moon);
+        let stop_w = 64.0;
+        let text_w = width - 44.0 - stop_w - 22.0;
+        strip.addSubview(&self.label(
+            &format!("Waking you when {name} is done"),
+            13.0,
+            Weight::Semibold,
+            p.primary,
+            rect(42.0, 22.0, text_w, 17.0),
+        ));
+        let note = match held {
+            0 => "Everything else waits, unless it needs Touch ID".to_string(),
+            1 => "1 arrival has waited · Touch ID still comes through".to_string(),
+            n => format!("{n} arrivals have waited · Touch ID still comes through"),
+        };
+        strip.addSubview(&self.label(
+            &note,
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(42.0, 6.0, text_w, 14.0),
+        ));
+        strip.addSubview(&self.pill_button(
+            "Stop",
+            sel!(stopWake:),
+            Some(p.raised.into()),
+            p.primary,
+            rect(width - 10.0 - stop_w, (HEIGHT - 28.0) / 2.0, stop_w, 28.0),
+        ));
+        content.addSubview(&strip);
+        top - HEIGHT - 4.0
+    }
+
     fn awake_strip(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
         const CAPTION: CGFloat = 22.0;
         const CHIPS: CGFloat = 36.0;
@@ -3528,6 +4382,7 @@ impl Notch {
                 }
                 ROW_HEAD
                     + 8.0
+                    + head_extra(row)
                     + expansion_height(row)
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
                     + approval_height(row)
@@ -3576,7 +4431,10 @@ impl Notch {
                     scrolled.push((key, scroll.clone()));
                 }
             }
-            height += approval_height(row) + run_bar_height(row) + expansion_height(row);
+            height += approval_height(row)
+                + run_bar_height(row)
+                + expansion_height(row)
+                + head_extra(row);
             if row.loses.is_some() {
                 height += LOSES_LINE;
             }
@@ -3723,6 +4581,9 @@ impl Notch {
             }
         }
         let (w, h) = (frame.size.width, frame.size.height);
+        if row.dimmed {
+            view.setAlphaValue(0.55);
+        }
         if row.compact {
             self.compact_row(&view, row, w, h);
             return view;
@@ -3761,9 +4622,10 @@ impl Notch {
         }
 
         let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
+        let wake_width = if row.wake.is_some() { 30.0 } else { 0.0 };
         // Says a click opens the row, and that it's open.
         let chevron_width = if row.expandable() { 18.0 } else { 0.0 };
-        let text_w = w - 56.0 - 14.0 - button_width - chevron_width;
+        let text_w = w - 56.0 - 14.0 - button_width - wake_width - chevron_width;
         if row.expandable() {
             let chevron = self.label(
                 if row.expanded { "⌄" } else { "›" },
@@ -3963,18 +4825,44 @@ impl Notch {
             code.addSubview(&detail.view);
             view.addSubview(&code);
         }
+        let top = self.helper_lines(&view, row, w, h - ROW_HEAD);
         if row.expanded {
             let height = expansion_height(row);
             self.expansion(
                 &view,
                 row,
+                rect(56.0, top - height + 4.0, w - 56.0 - 14.0, height - 4.0),
+            );
+        }
+        if let Some(woken) = row.wake {
+            let moon = self.symbol_button(
+                if woken { "moon.fill" } else { "moon.zzz" },
+                if woken {
+                    "Stop waiting"
+                } else {
+                    "Wake me when done"
+                },
+                sel!(wakeMe:),
+                if woken { p.primary } else { p.secondary },
                 rect(
-                    56.0,
-                    h - ROW_HEAD - height + 4.0,
-                    w - 56.0 - 14.0,
-                    height - 4.0,
+                    w - 14.0 - button_width - 28.0,
+                    h - (ROW_HEAD + 26.0) / 2.0,
+                    26.0,
+                    26.0,
                 ),
             );
+            moon.setWantsLayer(true);
+            if woken && let Some(layer) = moon.layer() {
+                layer.setBackgroundColor(Some(&cg(p.raised)));
+                layer.setCornerRadius(13.0);
+            }
+            moon.setToolTip(Some(&NSString::from_str(if woken {
+                "Stop waiting: everything arrives again"
+            } else {
+                "Wake me when done: everything else waits until this finishes or needs you (⌃⌥W)"
+            })));
+            mark(&moon, &row.id, None);
+            view.addSubview(&moon);
         }
         // The whole row opens the session; this is the visible way in.
         if let Some(open) = row.open_label {
@@ -3995,6 +4883,75 @@ impl Notch {
             view.addSubview(&button);
         }
         view
+    }
+
+    /// Under the head: a line per helper while its chip is open, then what
+    /// Guard allowed. Returns where the rest of the row starts.
+    fn helper_lines(&self, view: &NSView, row: &RowView, w: CGFloat, mut top: CGFloat) -> CGFloat {
+        let p = self.palette;
+        if row.helpers_open {
+            let bold = self.font(12.0, Weight::Semibold);
+            let kind_w = row
+                .helpers
+                .iter()
+                .map(|(kind, _, _)| text_width(kind, &bold) + 6.0)
+                .fold(64.0, CGFloat::max)
+                .min(150.0);
+            let x = 56.0;
+            let shown = row.helpers.iter().take(HELPER_LINES);
+            for (i, (kind, call, age)) in shown.enumerate() {
+                let line_y = top - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
+                view.addSubview(&self.mark_view(Tone::Green, rect(x, line_y + 4.5, DOT, DOT)));
+                view.addSubview(&self.label(
+                    kind,
+                    12.0,
+                    Weight::Semibold,
+                    p.primary,
+                    rect(x + DOT + 6.0, line_y, kind_w, 16.0),
+                ));
+                let call_x = x + DOT + 6.0 + kind_w + 4.0;
+                view.addSubview(&self.label(
+                    call,
+                    12.0,
+                    Weight::Regular,
+                    p.secondary,
+                    rect(call_x, line_y, w - 14.0 - 50.0 - call_x, 16.0),
+                ));
+                let age = self.label(
+                    age,
+                    12.0,
+                    Weight::Regular,
+                    p.done,
+                    rect(w - 14.0 - 48.0, line_y, 48.0, 16.0),
+                );
+                age.setAlignment(NSTextAlignment::Right);
+                view.addSubview(&age);
+            }
+            if row.helpers.len() > HELPER_LINES {
+                let line_y = top - (HELPER_LINES + 1) as CGFloat * TRAIL_LINE + 2.0;
+                view.addSubview(&self.label(
+                    &format!("+{} more", row.helpers.len() - HELPER_LINES),
+                    12.0,
+                    Weight::Regular,
+                    p.done,
+                    rect(x + DOT + 6.0, line_y, 200.0, 16.0),
+                ));
+            }
+            top -= helpers_height(row);
+        }
+        if let Some(trace) = &row.guarded {
+            let label = self.label(
+                trace,
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(56.0, top - LOSES_LINE + 2.0, w - 56.0 - 14.0, 16.0),
+            );
+            label.setToolTip(Some(&NSString::from_str(trace)));
+            view.addSubview(&label);
+            top -= LOSES_LINE;
+        }
+        top
     }
 
     /// A question's options, one button each, or a plan's three answers, in
@@ -4214,8 +5171,9 @@ impl Notch {
         ));
         let mut x = frame.origin.x + name_w + 4.0;
         let y = frame.origin.y + (frame.size.height - CHIP_HEIGHT) / 2.0;
-        for (text, mark, width) in chips {
+        for (text, chip_mark, width) in chips {
             let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), p.inset, CHIP_HEIGHT / 2.0);
+            let mark = chip_mark;
             let mut text_x = 7.0;
             match mark {
                 ChipMark::None => {}
@@ -4261,6 +5219,16 @@ impl Notch {
                 p.secondary,
                 rect(text_x - 3.0, 2.0, width - text_x + 1.0, 14.0),
             ));
+            // The helpers chip opens a line per helper. Over its label, so
+            // the click isn't the row's.
+            if !row.helpers.is_empty() && row.subagents.as_deref() == Some(text) {
+                let button =
+                    self.new_button("", sel!(toggleHelpers:), rect(0.0, 0.0, width, CHIP_HEIGHT));
+                button.setTransparent(true);
+                button.setToolTip(Some(ns_string!("What each helper is on")));
+                self::mark(&button, &row.id, None);
+                chip.addSubview(&button);
+            }
             view.addSubview(&chip);
             x += width + 6.0;
         }
@@ -4468,10 +5436,10 @@ impl Notch {
             rect(left + 4.0, y + 5.0, 100.0, 18.0),
         ));
         content.addSubview(&self.segmented(
-            &["General", "Guard"],
+            &["General", "Guard", "Commands"],
             self.settings_page,
             sel!(pickSettingsPage:),
-            rect(left + (width - 180.0) / 2.0, y + 1.0, 180.0, 26.0),
+            rect(left + (width - 270.0) / 2.0, y + 1.0, 270.0, 26.0),
         ));
         content.addSubview(&self.pill_button(
             "Done",
@@ -4551,6 +5519,21 @@ impl Notch {
         }
         content.addSubview(&lanes);
 
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("In the row", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0;
+        let trace = self.switch_group(
+            &[(
+                Switch::GuardTrace,
+                "Say what Allow let through",
+                "A quiet line per row for this turn: Looks: git status, ls ×2",
+            )],
+            width,
+        );
+        y -= trace.frame().size.height;
+        trace.setFrameOrigin(CGPoint::new(left, y));
+        content.addSubview(&trace);
+
         for line in [
             "Allow answers at once, with no drop-down. Touch ID is asked for Allow, not Deny.",
             "Anything Guard can't read, such as $(…), sh -c or an MCP tool, always asks.",
@@ -4565,6 +5548,130 @@ impl Notch {
                 rect(left + 4.0, y, width - 8.0, 14.0),
             ));
         }
+        y -= 12.0;
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    /// Slow commands: whether they're reported, after how long, with what
+    /// sound, and which programs never are.
+    fn commands_view(&self) -> (Retained<NSView>, CGFloat) {
+        let p = self.palette;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
+
+        y -= 28.0;
+        content.addSubview(&self.section("Slow commands", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0;
+        let switches = self.switch_group(
+            &[
+                (
+                    Switch::SlowCommands,
+                    "Tell me when a slow command ends",
+                    "Only while its terminal isn't in front; a click brings its tab back",
+                ),
+                (
+                    Switch::PassSound,
+                    "A sound when one passes",
+                    "A failure always sounds",
+                ),
+            ],
+            width,
+        );
+        y -= switches.frame().size.height;
+        switches.setFrameOrigin(CGPoint::new(left, y));
+        content.addSubview(&switches);
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("When it ran at least", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0 + 26.0;
+        let after = config::SLOW_AFTER
+            .iter()
+            .position(|secs| *secs == self.config.commands.after_secs);
+        let control = self.segmented(
+            &["30 s", "1 min", "5 min"],
+            after.unwrap_or(0),
+            sel!(pickSlowAfter:),
+            rect(left, y, 240.0, 26.0),
+        );
+        // Another value set in the file: none of these is it.
+        if after.is_none() {
+            control.setSelectedSegment(-1);
+        }
+        content.addSubview(&control);
+
+        y -= 18.0 + 14.0;
+        content.addSubview(
+            &self.section("Never for these programs", rect(left + 4.0, y, width, 14.0)),
+        );
+        y -= 8.0 + 34.0;
+        content.addSubview(&self.box_view(
+            rect(left, y, width, 34.0),
+            p.inset,
+            10.0_f64.min(p.row_radius),
+        ));
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(self.mtm),
+            rect(left + 10.0, y + 8.0, width - 20.0, 18.0),
+        );
+        field.setEditable(true);
+        field.setSelectable(true);
+        field.setBezeled(false);
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setFont(Some(&self.font(13.0, Weight::Regular)));
+        field.setTextColor(Some(&ns_color(p.primary)));
+        field.setStringValue(&NSString::from_str(&self.config.commands.ignore.join(", ")));
+        if let Some(cell) = field.cell() {
+            cell.setScrollable(true);
+            cell.setSendsActionOnEndEditing(true);
+        }
+        let target: &AnyObject = &self.actions;
+        unsafe { field.setTarget(Some(target)) };
+        unsafe { field.setAction(Some(sel!(editIgnore:))) };
+        content.addSubview(&field);
+        y -= 20.0;
+        content.addSubview(&self.label(
+            "Programs you live in, such as an editor or ssh, run as long as you use them.",
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(left + 4.0, y, width - 8.0, 14.0),
+        ));
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Your shell", rect(left + 4.0, y, width, 14.0)));
+        let (status, detail) = if shell_hooked() {
+            (
+                "zsh reports to Peal",
+                "Added to ~/.zshrc by peal install-shell; peal uninstall-shell takes it out",
+            )
+        } else {
+            (
+                "Not set up yet",
+                "Run peal install-shell in a terminal, then open a new window",
+            )
+        };
+        y -= 8.0 + 46.0;
+        let shell = self.box_view(rect(left, y, width, 46.0), p.row, 16.0);
+        shell.addSubview(&self.label(
+            status,
+            13.0,
+            Weight::Regular,
+            p.primary,
+            rect(14.0, 23.0, width - 28.0, 17.0),
+        ));
+        shell.addSubview(&self.label(
+            detail,
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(14.0, 8.0, width - 28.0, 14.0),
+        ));
+        content.addSubview(&shell);
         y -= 12.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
@@ -5646,6 +6753,236 @@ fn rise(view: &NSView, delay: f64) {
     layer.addAnimation_forKey(&settle, Some(ns_string!("rise")));
 }
 
+/// Whether `peal install-shell` has added its lines to `~/.zshrc`.
+/// `peal install-shell` writes the script and `uninstall-shell` deletes it.
+/// The script, not `.zshrc`: Peal can't see a `ZDOTDIR` set in the shell.
+fn shell_hooked() -> bool {
+    std::env::var_os("HOME")
+        .is_some_and(|home| PathBuf::from(home).join(".config/peal/shell.zsh").exists())
+}
+
+/// What the notch takes from a drag: files and folders, files promised by
+/// apps that have none yet (Mail, Photos), and pictures that are only data.
+fn droppable() -> Retained<NSArray<NSString>> {
+    let mut types: Vec<Retained<NSString>> = unsafe {
+        vec![
+            NSPasteboardTypeFileURL.copy(),
+            NSPasteboardTypePNG.copy(),
+            NSPasteboardTypeTIFF.copy(),
+        ]
+    };
+    types.extend(NSFilePromiseReceiver::readableDraggedTypes().to_vec());
+    NSArray::from_retained_slice(&types)
+}
+
+fn from_shelf(info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
+    info.draggingSource()
+        .is_some_and(|source| unsafe { msg_send![&*source, isKindOfClass: ShelfItem::class()] })
+}
+
+/// Files are held where they are. A promised file is written into a folder
+/// of Peal's own and arrives as a drop of its own once it's there; a
+/// picture that is only data is saved there as a PNG.
+fn take_drop(pasteboard: &NSPasteboard) -> Vec<(PathBuf, bool)> {
+    let files_only = NSNumber::new_bool(true);
+    let options = NSDictionary::from_slices(
+        &[unsafe { NSPasteboardURLReadingFileURLsOnlyKey }],
+        &[&*files_only as &AnyObject],
+    );
+    let urls = unsafe {
+        pasteboard
+            .readObjectsForClasses_options(&NSArray::from_slice(&[NSURL::class()]), Some(&options))
+    };
+    let files: Vec<(PathBuf, bool)> = urls
+        .map(|urls| urls.to_vec())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|url| url.downcast_ref::<NSURL>()?.path())
+        .map(|path| (PathBuf::from(path.to_string()), false))
+        .collect();
+    if !files.is_empty() {
+        return files;
+    }
+    let promises = unsafe {
+        pasteboard.readObjectsForClasses_options(
+            &NSArray::from_slice(&[NSFilePromiseReceiver::class()]),
+            None,
+        )
+    }
+    .map(|promises| promises.to_vec())
+    .unwrap_or_default();
+    let mut promised = false;
+    for promise in promises
+        .iter()
+        .filter_map(|p| p.downcast_ref::<NSFilePromiseReceiver>())
+    {
+        let Some(dir) = shelf::kept_dir() else {
+            continue;
+        };
+        let dir = NSURL::fileURLWithPath(&NSString::from_str(&dir.to_string_lossy()));
+        let arrived = RcBlock::new(
+            |url: std::ptr::NonNull<NSURL>, error: *mut objc2_foundation::NSError| {
+                if !error.is_null() {
+                    return;
+                }
+                // SAFETY: AppKit hands over a live URL for the length of the call.
+                if let Some(path) = unsafe { url.as_ref() }.path() {
+                    crate::notch_event(Event::Dropped(vec![(
+                        PathBuf::from(path.to_string()),
+                        true,
+                    )]));
+                }
+            },
+        );
+        PROMISES.with(|queue| unsafe {
+            promise.receivePromisedFilesAtDestination_options_operationQueue_reader(
+                &dir,
+                &NSDictionary::new(),
+                queue,
+                &arrived,
+            );
+        });
+        promised = true;
+    }
+    if promised {
+        return Vec::new();
+    }
+    let png = pasteboard
+        .dataForType(unsafe { NSPasteboardTypePNG })
+        .or_else(|| {
+            let tiff = pasteboard.dataForType(unsafe { NSPasteboardTypeTIFF })?;
+            let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+            unsafe {
+                rep.representationUsingType_properties(
+                    NSBitmapImageFileType::PNG,
+                    &NSDictionary::new(),
+                )
+            }
+        });
+    let saved = png.and_then(|png| {
+        let path = shelf::kept_dir()?.join("Image.png");
+        std::fs::write(&path, png.to_vec()).ok()?;
+        Some(path)
+    });
+    saved.map(|path| vec![(path, true)]).unwrap_or_default()
+}
+
+/// The item's ID, what can be done with it, and its path.
+fn shelf_item(view: &ShelfItem) -> Option<(u64, String, PathBuf)> {
+    let mark: Option<Retained<NSString>> = unsafe { msg_send![view, identifier] };
+    let mark = mark?.to_string();
+    let mut parts = mark.splitn(3, '\u{1f}');
+    let id = parts.next()?.parse().ok()?;
+    let flags = parts.next()?.to_string();
+    Some((id, flags, PathBuf::from(parts.next()?)))
+}
+
+/// Starts dragging the item out, as a file, with its picture under the
+/// cursor.
+fn drag_out(view: &ShelfItem, event: &NSEvent) {
+    let Some((_, _, path)) = shelf_item(view) else {
+        return;
+    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let item = NSDraggingItem::initWithPasteboardWriter(
+        NSDraggingItem::alloc(),
+        ProtocolObject::<dyn NSPasteboardWriting>::from_ref(&*url),
+    );
+    let picture = view
+        .subviews()
+        .iter()
+        .find_map(|sub| sub.downcast::<NSImageView>().ok()?.image());
+    let bounds = view.bounds();
+    unsafe {
+        item.setDraggingFrame_contents(bounds, picture.as_deref().map(|image| image as &AnyObject));
+    }
+    DRAGGING_OUT.set(true);
+    view.beginDraggingSessionWithItems_event_source(
+        &NSArray::from_retained_slice(&[item]),
+        event,
+        ProtocolObject::from_ref(view),
+    );
+}
+
+fn show_on_hover(view: &ShelfItem, on: bool) {
+    for sub in view.subviews().iter() {
+        let id: Option<Retained<NSString>> = unsafe { msg_send![&*sub, identifier] };
+        if id.is_some_and(|id| id.to_string() == "hover") {
+            sub.setHidden(!on);
+        }
+    }
+}
+
+fn shelf_menu(view: &ShelfItem) -> Option<Retained<NSMenu>> {
+    let (_, flags, _) = shelf_item(view)?;
+    let mtm = MainThreadMarker::from(view);
+    let menu = NSMenu::new(mtm);
+    menu.setAutoenablesItems(false);
+    let pin = if flags.contains('p') {
+        "Unpin"
+    } else {
+        "Pin to Shelf"
+    };
+    for (title, action, enabled) in [
+        (Some(pin), sel!(pinItem:), flags.contains('t')),
+        (Some("Copy"), sel!(copyItem:), true),
+        (Some("Show in Finder"), sel!(revealItem:), true),
+        (None, sel!(removeItem:), true),
+        (Some("Remove"), sel!(removeItem:), true),
+    ] {
+        let Some(title) = title else {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            continue;
+        };
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(action),
+                ns_string!(""),
+            )
+        };
+        unsafe { item.setTarget(Some(view)) };
+        item.setEnabled(enabled);
+        menu.addItem(&item);
+    }
+    Some(menu)
+}
+
+/// As Finder copies a file: pasted in a chat box, it's attached; in a text
+/// field, its path. A picture carries itself too, for what only takes
+/// images.
+fn copy_file(path: &Path) {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let item = NSPasteboardItem::new();
+    if let Some(link) = url.absoluteString() {
+        item.setString_forType(&link, unsafe { NSPasteboardTypeFileURL });
+    }
+    item.setString_forType(&NSString::from_str(&path.to_string_lossy()), unsafe {
+        NSPasteboardTypeString
+    });
+    if shelf::is_picture(path) {
+        let png = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("png"));
+        if png && let Ok(bytes) = std::fs::read(path) {
+            item.setData_forType(&NSData::with_bytes(&bytes), unsafe { NSPasteboardTypePNG });
+        } else if let Some(tiff) = NSImage::initWithContentsOfFile(
+            NSImage::alloc(),
+            &NSString::from_str(&path.to_string_lossy()),
+        )
+        .and_then(|image| image.TIFFRepresentation())
+        {
+            item.setData_forType(&tiff, unsafe { NSPasteboardTypeTIFF });
+        }
+    }
+    let pasteboard = NSPasteboard::generalPasteboard();
+    pasteboard.clearContents();
+    pasteboard.writeObjects(&NSArray::from_retained_slice(&[
+        ProtocolObject::from_retained(item),
+    ]));
+}
+
 /// The parts of the panel that need new views when they change; the progress
 /// and elapsed time move on their own.
 fn structure(view: &PanelView) -> PanelView {
@@ -5769,6 +7106,30 @@ const TRAIL_LINE: CGFloat = 20.0;
 
 /// The opened part of a row: its plan beside its trail, a heading and a
 /// line per step.
+/// The most helpers listed by name; the rest are counted.
+const HELPER_LINES: usize = 5;
+
+fn helpers_height(row: &RowView) -> CGFloat {
+    if !row.helpers_open {
+        return 0.0;
+    }
+    let lines = row.helpers.len().min(HELPER_LINES) + usize::from(row.helpers.len() > HELPER_LINES);
+    lines as CGFloat * TRAIL_LINE + 4.0
+}
+
+/// What the row adds under its head: helpers and the Guard trace.
+fn head_extra(row: &RowView) -> CGFloat {
+    if row.compact {
+        return 0.0;
+    }
+    helpers_height(row)
+        + if row.guarded.is_some() {
+            LOSES_LINE
+        } else {
+            0.0
+        }
+}
+
 fn expansion_height(row: &RowView) -> CGFloat {
     if !row.expanded {
         return 0.0;

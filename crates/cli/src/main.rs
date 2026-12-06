@@ -9,8 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use peal_proto::{
-    APPROVAL_WAIT, BUNDLE_ID, Decision, Envelope, Message, Notify, PROTOCOL_VERSION, Reply,
-    always_suggestion, socket_path,
+    APPROVAL_WAIT, BUNDLE_ID, CommandDone, Decision, Envelope, Message, Notify, PROTOCOL_VERSION,
+    Reply, always_suggestion, socket_path,
 };
 
 const USAGE: &str = "usage:
@@ -18,6 +18,9 @@ const USAGE: &str = "usage:
   peal hook < hook.json
   peal install-hooks
   peal uninstall-hooks
+  peal install-shell
+  peal uninstall-shell
+  peal command --code <n> --seconds <s> [--cwd <dir>] [--tty <dev>] -- <command>
   peal update [--check]";
 
 fn main() -> ExitCode {
@@ -45,6 +48,20 @@ fn main() -> ExitCode {
         }
         Some("install-hooks") => report(install::run()),
         Some("uninstall-hooks") => report(install::uninstall()),
+        Some("install-shell") => report(install::shell()),
+        Some("uninstall-shell") => report(install::unshell()),
+        // Sent from the shell after a command, in the background: it never
+        // starts Peal, and says nothing if Peal isn't running.
+        Some("command") => match parse_command(&args[1..]) {
+            Ok(done) => {
+                let _ = send_to_running(Message::Command(done));
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("peal: {err}");
+                ExitCode::from(2)
+            }
+        },
         Some("update") if args.get(1).is_some_and(|arg| arg == "--check") => {
             report(update::check().map(|newer| {
                 if let Some(version) = newer {
@@ -88,6 +105,52 @@ fn parse_notify(args: &[String]) -> Result<Notify, String> {
         subtitle,
         body,
     })
+}
+
+fn parse_command(args: &[String]) -> Result<CommandDone, String> {
+    let (mut code, mut seconds, mut cwd, mut tty) = (None, None, None, None);
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        if flag == "--" {
+            break;
+        }
+        let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+        match flag.as_str() {
+            "--code" => code = value.parse().ok(),
+            "--seconds" => {
+                seconds = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s >= 0.0)
+            }
+            "--cwd" => cwd = Some(value.clone()).filter(|v| !v.is_empty()),
+            "--tty" => tty = Some(value.clone()).filter(|v| !v.is_empty()),
+            other => return Err(format!("unknown argument `{other}`")),
+        }
+    }
+    let command = args.cloned().collect::<Vec<_>>().join(" ");
+    if command.trim().is_empty() {
+        return Err("no command".into());
+    }
+    Ok(CommandDone {
+        command,
+        code: code.ok_or("--code is required")?,
+        seconds: seconds.ok_or("--seconds is required")?,
+        cwd,
+        tty,
+        host: std::env::var("__CFBundleIdentifier").ok(),
+    })
+}
+
+/// Only to an agent already running: a shell command finishing must not
+/// start Peal.
+fn send_to_running(message: Message) -> io::Result<()> {
+    let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
+    let mut line = serde_json::to_vec(&Envelope::new(message))?;
+    line.push(b'\n');
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(&line)
 }
 
 fn read_hook() -> io::Result<Message> {
@@ -349,6 +412,34 @@ mod tests {
             no_rule["hookSpecificOutput"]["decision"],
             serde_json::json!({ "behavior": "allow" })
         );
+    }
+
+    #[test]
+    fn a_command_needs_its_code_a_real_length_and_the_command() {
+        let done = parse_command(&args(&[
+            "--code",
+            "1",
+            "--seconds",
+            "31.5",
+            "--tty",
+            "",
+            "--",
+            "npm",
+            "test",
+        ]))
+        .unwrap();
+        assert_eq!((done.code, done.seconds), (1, 31.5));
+        assert_eq!(done.command, "npm test");
+        assert_eq!(done.tty, None);
+        for bad in [
+            &["--code", "0", "--seconds", "NaN", "--", "make"][..],
+            &["--code", "0", "--seconds", "inf", "--", "make"],
+            &["--code", "0", "--seconds", "-5", "--", "make"],
+            &["--code", "0", "--seconds", "40", "--"],
+            &["--seconds", "40", "--", "make"],
+        ] {
+            assert!(parse_command(&args(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
