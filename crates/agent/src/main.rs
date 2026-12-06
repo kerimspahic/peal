@@ -81,8 +81,16 @@ struct App {
     /// The battery warnings already given this discharge.
     warned_low: bool,
     warned_floor: bool,
-    /// The account's usage, as Claude Code last cached it.
+    /// The account's usage: the newer of Claude Code's cache and Peal's
+    /// own fetch.
     usage: Option<usage::Usage>,
+    /// Why the last fetch got nothing.
+    usage_trouble: Option<usage::Trouble>,
+    /// When the next fetch is due, while a session runs.
+    usage_due: Instant,
+    usage_fetching: bool,
+    /// The last fetch asked for, so a click soon after doesn't ask again.
+    usage_asked: Option<Instant>,
     usage_watch: Option<watch::Watch>,
     /// A read of the cache is on its way: changes meanwhile wait for it.
     usage_reading: bool,
@@ -135,6 +143,10 @@ fn main() {
         usage_watch: usage::path().map(|path| watch::Watch::new(&path, usage_changed)),
         usage_reading: false,
         usage_warned: usage::Warned::default(),
+        usage_trouble: None,
+        usage_due: Instant::now(),
+        usage_fetching: false,
+        usage_asked: None,
     }));
     read_usage(Duration::ZERO);
     // A crash or a restart can leave lid-closed sleep off for good; nothing
@@ -313,32 +325,82 @@ fn read_usage(after: Duration) {
         DispatchQueue::main().exec_async(move || {
             with_app(|app| {
                 app.usage_reading = false;
-                if usage == app.usage {
-                    return;
-                }
-                app.usage = usage;
-                if let Some(usage) = usage.filter(|_| app.config.claude.enabled)
-                    && let Some(warning) = usage::warning(
-                        &usage,
-                        usage::Clock::local(),
-                        &mut app.usage_warned,
-                        app.config.usage.session_warning,
-                        app.config.usage.week_warning,
-                    )
-                {
-                    let mut banner = Banner::from_notify(Notify {
-                        source: "claude".into(),
-                        title: warning.title,
-                        subtitle: None,
-                        body: Some(warning.body),
-                    });
-                    banner.origin = banner::Origin::Peal;
-                    announce_in(app, banner);
+                take_usage(app, usage);
+                refresh(app);
+            });
+        });
+    });
+}
+
+const USAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// After Anthropic says it's asked too often.
+const USAGE_BACKOFF: Duration = Duration::from_secs(15 * 60);
+/// A click on the gauge asks again only after this.
+const USAGE_CLICK_GAP: Duration = Duration::from_secs(15);
+
+/// Asks Anthropic off the main thread. The next scheduled fetch is five
+/// minutes on, or fifteen after a 429.
+fn fetch_usage(app: &mut App) {
+    if app.usage_fetching {
+        return;
+    }
+    let now = Instant::now();
+    app.usage_fetching = true;
+    app.usage_asked = Some(now);
+    app.usage_due = now + USAGE_EVERY;
+    std::thread::spawn(|| {
+        let got = usage::fetch(usage::Clock::local().now);
+        DispatchQueue::main().exec_async(move || {
+            with_app(|app| {
+                app.usage_fetching = false;
+                match got {
+                    Ok(usage) => {
+                        app.usage_trouble = None;
+                        take_usage(app, Some(usage));
+                    }
+                    Err(trouble) => {
+                        if trouble == usage::Trouble::Refused(429) {
+                            app.usage_due = Instant::now() + USAGE_BACKOFF;
+                        }
+                        app.usage_trouble = Some(trouble);
+                    }
                 }
                 refresh(app);
             });
         });
     });
+}
+
+/// Keeps a reading newer than the one held, and warns from it.
+fn take_usage(app: &mut App, usage: Option<usage::Usage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    if app
+        .usage
+        .is_some_and(|held| held.fetched > usage.fetched || held == usage)
+    {
+        return;
+    }
+    app.usage = Some(usage);
+    if app.config.claude.enabled
+        && let Some(warning) = usage::warning(
+            &usage,
+            usage::Clock::local(),
+            &mut app.usage_warned,
+            app.config.usage.session_warning,
+            app.config.usage.week_warning,
+        )
+    {
+        let mut banner = Banner::from_notify(Notify {
+            source: "claude".into(),
+            title: warning.title,
+            subtitle: None,
+            body: Some(warning.body),
+        });
+        banner.origin = banner::Origin::Peal;
+        announce_in(app, banner);
+    }
 }
 
 /// Displays change (lid closed, monitor plugged in, resolution): rebuild the
@@ -390,19 +452,29 @@ fn refresh(app: &mut App) {
     if lid != app.lid_applied && lid::set(lid).is_ok() {
         app.lid_applied = lid;
     }
+    let fetching = app.config.claude.enabled && app.config.usage.fetch && app.store.busy(now);
+    if fetching && now >= app.usage_due {
+        fetch_usage(app);
+    }
     let open = match &mut app.notch {
         Some(notch) => {
             let mut panel = app.store.panel(now);
             panel.usage = app
                 .usage
                 .filter(|_| app.config.claude.enabled)
-                .map(|usage| usage::view(&usage, usage::Clock::local()));
+                .map(|usage| usage::view(&usage, usage::Clock::local(), app.usage_trouble));
             notch.render(&app.store.model(now), &panel);
             notch.is_open()
         }
         None => false,
     };
     let expiry = app.store.next_expiry(now);
+    // The next fetch wakes the timer only while a session runs.
+    let expiry = match (fetching && !app.usage_fetching, expiry) {
+        (true, Some(expiry)) => Some(expiry.min(app.usage_due.saturating_duration_since(now))),
+        (true, None) => Some(app.usage_due.saturating_duration_since(now)),
+        (false, expiry) => expiry,
+    };
     let wait = match (expiry, open) {
         (Some(expiry), true) => Some(expiry.min(Duration::from_secs(30))),
         (None, true) => Some(Duration::from_secs(30)),
@@ -582,6 +654,14 @@ pub fn notch_event(event: notch::Event) {
                 refresh(app);
             }),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
+            Some(notch::Effect::FetchUsage) => with_app(|app| {
+                let quiet = app
+                    .usage_asked
+                    .is_some_and(|asked| asked.elapsed() < USAGE_CLICK_GAP);
+                if app.config.claude.enabled && app.config.usage.fetch && !quiet {
+                    fetch_usage(app);
+                }
+            }),
             Some(notch::Effect::Update) => update::install(),
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),
             Some(notch::Effect::Quit) => {

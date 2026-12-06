@@ -272,6 +272,8 @@ pub enum Effect {
     },
     /// A button of a dispatched run, by its session.
     Run(String, RunAct),
+    /// The usage strip opened: fresh numbers for it.
+    FetchUsage,
 }
 
 /// The sound rows, in order; a popup's tag indexes this.
@@ -1652,6 +1654,7 @@ impl Notch {
                 self.usage_strip = !self.usage_strip;
                 self.awake_strip = false;
                 self.redraw_open();
+                return self.usage_strip.then_some(Effect::FetchUsage);
             }
             Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
             Action::AllowAlways(id, request) => {
