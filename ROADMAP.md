@@ -44,10 +44,10 @@ Past the phases, each release adds to what's built:
   Continue in Terminal, Open in VS Code and a history; releases can be
   signed with one certificate so macOS keeps Peal's permissions.
 - **0.6:** usage left, a dial in the toolbar for the five-hour session and
-  the week with warnings near the limits, read from Claude Code's own cache;
-  an opened row shows the session's last five calls and its plan; Allow all
-  for sessions waiting on the same call; a click while the notch opens is
-  kept.
+  the week with warnings near the limits, fetched every five minutes while a
+  session runs with Claude Code's own sign-in; an opened row shows the
+  session's last five calls and its plan; Allow all for sessions waiting on
+  the same call; a click while the notch opens is kept.
 - **Next:** slow commands and wake me when done.
 
 ## 0. Skeleton (done)

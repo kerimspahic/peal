@@ -1,11 +1,12 @@
-//! How much of the account's five-hour session and week is used, from the
-//! cache Claude Code keeps in `~/.claude.json`. Peal makes no calls and
-//! holds no key, so the numbers are as fresh as Claude Code's last fetch,
-//! and every view says how old they are. Claude Code fetches them for its
-//! `/usage` screen and a few occasional checks, not with every request, so
-//! an hour or more old is common even with sessions running.
+//! How much of the account's five-hour session and week is used: fetched
+//! from Anthropic with Claude Code's own sign-in, or read from the cache
+//! Claude Code keeps in `~/.claude.json`, whichever is newer. Claude Code
+//! fetches only for its `/usage` screen and a few occasional checks, so its
+//! cache alone is often an hour or more old even with sessions running.
 
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
@@ -70,8 +71,17 @@ pub fn read() -> Option<Usage> {
 pub fn parse(text: &str) -> Option<Usage> {
     let json: Value = serde_json::from_str(text).ok()?;
     let cached = &json["cachedUsageUtilization"];
+    windows(
+        &cached["utilization"],
+        cached["fetchedAtMs"].as_i64()? / 1000,
+    )
+}
+
+/// The two windows out of what the usage endpoint answers, which is also
+/// what Claude Code caches.
+fn windows(utilization: &Value, fetched: i64) -> Option<Usage> {
     let window = |key: &str| {
-        let window = &cached["utilization"][key];
+        let window = &utilization[key];
         Some(Window {
             used: window["utilization"].as_f64()?,
             resets: timestamp(window["resets_at"].as_str()?)?,
@@ -80,9 +90,93 @@ pub fn parse(text: &str) -> Option<Usage> {
     let usage = Usage {
         session: window("five_hour"),
         week: window("seven_day"),
-        fetched: cached["fetchedAtMs"].as_i64()? / 1000,
+        fetched,
     };
     (usage.session.is_some() || usage.week.is_some()).then_some(usage)
+}
+
+/// Why a fetch got nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trouble {
+    /// No plan sign-in in the Keychain: an API key, or signed out.
+    NoSignIn,
+    /// The sign-in has run out. Claude Code renews it when it next runs;
+    /// Peal never does, since renewing replaces the one Claude Code holds.
+    Expired,
+    Unreachable,
+    /// Any answer but 200, such as 429 when asked too often.
+    Refused(u16),
+}
+
+const ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// Asks Anthropic, as Claude Code's `/usage` does, with the sign-in Claude
+/// Code keeps in the Keychain. The token is read through `security`, as
+/// Claude Code reads it, so macOS doesn't ask; it goes to curl on stdin, so
+/// it is never in a process's arguments; and it isn't kept. Blocks for up
+/// to ten seconds: off the main thread.
+pub fn fetch(now: i64) -> Result<Usage, Trouble> {
+    let token = sign_in(now)?;
+    let mut curl = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "--max-time",
+            "10",
+            "-H",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            ENDPOINT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| Trouble::Unreachable)?;
+    let headers = format!(
+        "Authorization: Bearer {token}\nanthropic-beta: oauth-2025-04-20\nContent-Type: application/json\n"
+    );
+    drop(token);
+    if let Some(mut stdin) = curl.stdin.take() {
+        let _ = stdin.write_all(headers.as_bytes());
+    }
+    drop(headers);
+    let output = curl.wait_with_output().map_err(|_| Trouble::Unreachable)?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (body, status) = text.rsplit_once('\n').ok_or(Trouble::Unreachable)?;
+    match status.trim().parse::<u16>() {
+        Ok(200) => {}
+        Ok(0) | Err(_) => return Err(Trouble::Unreachable),
+        Ok(code) => return Err(Trouble::Refused(code)),
+    }
+    let json: Value = serde_json::from_str(body).map_err(|_| Trouble::Refused(200))?;
+    windows(&json, now).ok_or(Trouble::Refused(200))
+}
+
+/// Claude Code's access token, if it has a minute left.
+fn sign_in(now: i64) -> Result<String, Trouble> {
+    let user = std::env::var("USER").map_err(|_| Trouble::NoSignIn)?;
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-a",
+            &user,
+            "-w",
+            "-s",
+            "Claude Code-credentials",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| Trouble::NoSignIn)?;
+    let json: Value = serde_json::from_slice(&output.stdout).map_err(|_| Trouble::NoSignIn)?;
+    let oauth = &json["claudeAiOauth"];
+    let token = oauth["accessToken"].as_str().ok_or(Trouble::NoSignIn)?;
+    let expires = oauth["expiresAt"].as_i64().unwrap_or(i64::MAX) / 1000;
+    if expires <= now + 60 {
+        return Err(Trouble::Expired);
+    }
+    Ok(token.to_string())
 }
 
 /// What the gauge and its strip show.
@@ -95,7 +189,7 @@ pub struct UsageView {
     pub week_pct: String,
     pub session_reset: String,
     pub week_reset: String,
-    /// Where the numbers come from and how old they are.
+    /// How old the numbers are, and why, if they're old.
     pub freshness: String,
     /// Too old to trust: everything greys.
     pub stale: bool,
@@ -105,7 +199,9 @@ pub struct UsageView {
     pub tooltip: String,
 }
 
-pub fn view(usage: &Usage, clock: Clock) -> UsageView {
+/// `trouble` is why the last fetch got nothing, said when the numbers are
+/// old.
+pub fn view(usage: &Usage, clock: Clock, trouble: Option<Trouble>) -> UsageView {
     let age = clock.now - usage.fetched;
     let stale = age >= FRESH_FOR;
     let session = usage.session;
@@ -138,11 +234,14 @@ pub fn view(usage: &Usage, clock: Clock) -> UsageView {
         60..3600 => format!("{} min ago", age / 60),
         _ => format!("{} h ago", age / 3600),
     };
-    let freshness = if stale {
-        format!("From Claude Code, {ago} · /usage there refreshes it")
-    } else {
-        format!("From Claude Code, {ago}")
+    let why = match trouble.filter(|_| stale) {
+        None => String::new(),
+        Some(Trouble::NoSignIn) => " · Claude Code isn't signed in to a plan".into(),
+        Some(Trouble::Expired) => " · its sign-in renews when a session runs".into(),
+        Some(Trouble::Unreachable) => " · can't reach Anthropic".into(),
+        Some(Trouble::Refused(code)) => format!(" · Anthropic answered {code}"),
     };
+    let freshness = format!("Updated {ago}{why}");
     UsageView {
         session: share(session),
         week: share(usage.week),
@@ -453,27 +552,43 @@ mod tests {
         assert_eq!(parse(r#"{"numStartups": 4}"#), None);
         assert_eq!(timestamp("2026-12-06T16:30:00+01:00"), Some(1_796_571_000));
         assert_eq!(timestamp("2026-12-06T15:30:00Z"), Some(1_796_571_000));
+        // The endpoint answers the same shape, bare.
+        let answer: Value = serde_json::from_str(
+            r#"{"five_hour": {"utilization": 30.0, "resets_at": "2026-12-06T15:30:00.789432+00:00"},
+            "seven_day": {"utilization": 17.0, "resets_at": "2026-12-12T20:00:00.789453+00:00"}}"#,
+        )
+        .unwrap();
+        let fetched = windows(&answer, NOW).unwrap();
+        assert_eq!(fetched.session.unwrap().used, 30.0);
+        assert_eq!(fetched.week.unwrap().used, 17.0);
+        assert_eq!(fetched.fetched, NOW);
     }
 
     #[test]
     fn the_strip_says_when_each_resets_and_how_old_it_is() {
-        let v = view(&usage(43.0, 6.0, 5 * 86_400 + 15 * 3600), clock(NOW));
+        let fresh = usage(43.0, 6.0, 5 * 86_400 + 15 * 3600);
+        let v = view(&fresh, clock(NOW), Some(Trouble::Unreachable));
         assert_eq!(v.session_pct, "43%");
         assert_eq!(v.session_reset, "Resets in 38 min · 19:38");
         assert_eq!(v.week_reset, "Resets Friday 10:00 · in 6 days");
-        assert_eq!(v.freshness, "From Claude Code, 4 min ago");
+        // A failed fetch is only news once the numbers are old.
+        assert_eq!(v.freshness, "Updated 4 min ago");
         assert!(!v.stale);
         assert!((v.week - 0.06).abs() < 1e-9);
 
         let mut old = usage(43.0, 6.0, 20 * 3600);
         old.fetched = NOW - 2 * 3600;
-        let v = view(&old, clock(NOW + 3600));
+        let v = view(&old, clock(NOW + 3600), Some(Trouble::Expired));
         assert!(v.stale && v.session_over);
         assert_eq!(v.session_reset, "Reset since this was fetched");
         assert_eq!(v.week_reset, "Resets tomorrow 15:00");
         assert_eq!(
             v.freshness,
-            "From Claude Code, 3 h ago · /usage there refreshes it"
+            "Updated 3 h ago · its sign-in renews when a session runs"
+        );
+        assert_eq!(
+            view(&old, clock(NOW + 3600), Some(Trouble::Refused(429))).freshness,
+            "Updated 3 h ago · Anthropic answered 429"
         );
     }
 

@@ -169,10 +169,16 @@ turns clay past 80%.
 
 The dial left of the cup is your plan's usage: the ring is the five-hour
 session, the hand the week. Click it for both numbers, when each resets, and
-how old the reading is. Peal makes no calls of its own; it reads the cache
-Claude Code keeps in `~/.claude.json`, which Claude Code fetches when you open
-`/usage` and on a few occasional checks, not with every request. Past an hour
-the numbers turn grey and nothing warns from them.
+how old the reading is.
+
+While a session is working or waiting, Peal asks Anthropic every five minutes,
+and again when you click the dial, the way Claude Code's `/usage` does: it
+reads Claude Code's sign-in from the Keychain through `security`, as Claude
+Code does, so macOS doesn't ask. Peal never renews or stores that sign-in; if
+it has run out, Peal waits for Claude Code to renew it. Set `usage.fetch` to
+`false` and Peal only reads the cache Claude Code keeps in `~/.claude.json`,
+which Claude Code refreshes for `/usage` and little else. Past an hour the
+numbers turn grey, say why, and nothing warns from them.
 
 A fresh reading warns once per window: the session at 90%, the week at 75% and
 90%, and the week's pace once half of it is used, when at that rate it would
@@ -315,7 +321,7 @@ dotfiles. Every key is optional; these are the defaults.
     "subagents": true
   },
   "scripts": { "enabled": true },
-  "usage":   { "sessionWarning": true, "weekWarning": true },
+  "usage":   { "sessionWarning": true, "weekWarning": true, "fetch": true },
   "sounds":  {
     "approval": "Funk",
     "question": "Submarine",
@@ -335,7 +341,7 @@ dotfiles. Every key is optional; these are the defaults.
   ripple out from the Claude glyph. It never drops down or posts a banner.
 - `usage`: `sessionWarning` drops down at 90% of the five-hour session;
   `weekWarning` at 75% and 90% of the week, and when its pace would use it up
-  early.
+  early; `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
   `touchId` (an `allow` there is read as `ask`).

@@ -52,6 +52,9 @@ pub struct UsageConfig {
     pub session_warning: bool,
     /// At 75% and 90% of the week, and when its pace runs ahead.
     pub week_warning: bool,
+    /// Ask Anthropic every five minutes while a session runs, with Claude
+    /// Code's own sign-in. Off, the numbers are only Claude Code's cache.
+    pub fetch: bool,
 }
 
 impl Default for UsageConfig {
@@ -59,6 +62,7 @@ impl Default for UsageConfig {
         Self {
             session_warning: true,
             week_warning: true,
+            fetch: true,
         }
     }
 }

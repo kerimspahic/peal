@@ -1174,6 +1174,12 @@ impl Store {
             .min()
     }
 
+    /// A session is working or waiting: using the account's usage.
+    pub fn busy(&self, now: Instant) -> bool {
+        self.live(now)
+            .any(|(_, s)| s.state != SessionState::Finished)
+    }
+
     fn live(&self, now: Instant) -> impl Iterator<Item = (&String, &Session)> {
         self.sessions
             .iter()
