@@ -1,6 +1,7 @@
 //! Finding and installing a newer release. The `peal` beside the agent does
 //! both, so the steps live in one place.
 
+use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -35,18 +36,42 @@ fn newer() -> Option<String> {
     (output.status.success() && !version.is_empty()).then_some(version)
 }
 
-/// Detached with no pipes: the update quits this agent, and a write to a
-/// pipe nobody reads would kill the update with it.
-pub fn install() {
-    let Some(cli) = cli() else {
-        return;
-    };
-    let _ = Command::new(cli)
-        .arg("update")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+/// No pipes: the update quits this agent, and a write to a pipe nobody
+/// reads would kill the update with it. Its output goes to a file instead.
+/// An update that works never returns here; one that ends while this
+/// agent still runs stopped short, and `failed` gets its last line.
+pub fn install(failed: fn(String)) {
+    let log = crate::cache_dir().map(|dir| dir.join("update.log"));
+    let file = log.as_ref().and_then(|log| File::create(log).ok());
+    let output = |file: Option<File>| file.map_or_else(Stdio::null, Stdio::from);
+    let stderr = file.as_ref().and_then(|file| file.try_clone().ok());
+    let child = cli().ok_or(()).and_then(|cli| {
+        Command::new(cli)
+            .arg("update")
+            .stdin(Stdio::null())
+            .stdout(output(file))
+            .stderr(output(stderr))
+            .spawn()
+            .map_err(drop)
+    });
+    thread::spawn(move || {
+        let reason = match child {
+            Ok(mut child) => {
+                let _ = child.wait();
+                last_line(log.as_deref()).unwrap_or_else(|| "it stopped early".into())
+            }
+            Err(()) => "it couldn't start".into(),
+        };
+        DispatchQueue::main().exec_async(move || failed(reason));
+    });
+}
+
+/// What the update said last, as a reason: `peal: the update didn't
+/// download` reads "the update didn't download".
+fn last_line(log: Option<&std::path::Path>) -> Option<String> {
+    let text = std::fs::read_to_string(log?).ok()?;
+    let line = text.lines().rev().find(|line| !line.trim().is_empty())?;
+    Some(line.trim().trim_start_matches("peal: ").to_string())
 }
 
 pub fn open_notes(version: &str) {

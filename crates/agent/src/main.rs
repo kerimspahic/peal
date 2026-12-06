@@ -11,6 +11,8 @@ mod login;
 mod notch;
 mod notifier;
 mod panel_view;
+#[cfg(test)]
+mod perf;
 mod pill;
 mod power;
 mod shelf;
@@ -150,16 +152,21 @@ fn main() {
         usage_asked: None,
     }));
     read_usage(Duration::ZERO);
-    // A crash or a restart can leave lid-closed sleep off for good; nothing
-    // is kept awake yet, so it goes back on.
-    let lid_ready = lid::ready();
-    if lid_ready {
-        let _ = lid::set(false);
-    }
     with_app(|app| {
-        app.store.set_lid(store::Lid::Off, lid_ready);
         app.store.set_power(power::read());
         app.store.set_runs(app.runs.clone());
+    });
+    // A crash or a restart can leave lid-closed sleep off for good; nothing
+    // is kept awake yet, so it goes back on. Two runs of sudo: off the main
+    // thread, so launch doesn't wait on them.
+    std::thread::spawn(|| {
+        let ready = lid::ready();
+        if ready {
+            let _ = lid::set(false);
+        }
+        DispatchQueue::main().exec_async(move || {
+            with_app(|app| app.store.set_lid(store::Lid::Off, ready));
+        });
     });
     power::watch(power_changed);
     // A window ordered in before the app finishes launching never joins other
@@ -172,6 +179,7 @@ fn main() {
                 eprintln!("peal-agent: no screen with a notch");
             }
             refresh(app);
+            note_version(app);
         });
     });
     watch_screens(mtm);
@@ -221,6 +229,40 @@ fn update_found(version: String) {
             }),
         );
     });
+}
+
+fn update_failed(reason: String) {
+    with_app(|app| {
+        if let Some(notch) = &mut app.notch {
+            notch.update_failed(reason);
+        }
+    });
+}
+
+/// The Update button quits this Peal and opens the new one, which would
+/// otherwise come back without a word: a new version says so once.
+fn note_version(app: &mut App) {
+    let Some(file) = cache_dir().map(|dir| dir.join("version")) else {
+        return;
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let last = std::fs::read_to_string(&file).ok();
+    if last.as_deref().map(str::trim) == Some(current) {
+        return;
+    }
+    let _ = std::fs::write(&file, current);
+    // A first install has nothing to compare with.
+    if last.is_some() {
+        announce_in(
+            app,
+            Banner::from_notify(peal_proto::Notify {
+                source: "peal".into(),
+                title: format!("Peal {current} is installed"),
+                subtitle: None,
+                body: None,
+            }),
+        );
+    }
 }
 
 /// `None` when the file doesn't parse, so a typo keeps what's running
@@ -670,7 +712,7 @@ pub fn notch_event(event: notch::Event) {
                     fetch_usage(app);
                 }
             }),
-            Some(notch::Effect::Update) => update::install(),
+            Some(notch::Effect::Update) => update::install(update_failed),
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),
             Some(notch::Effect::Quit) => {
                 let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
@@ -1016,13 +1058,12 @@ fn on_message(message: Message, connection: socket::Connection) {
         });
     }
     if let Some(pending) = prepared.banner {
-        // A ripple shows no title, and transcripts run to tens of megabytes.
+        // A ripple shows no title.
         let title = pending.title.clone().or_else(|| {
             if subagent {
                 return None;
             }
-            let file = std::fs::File::open(pending.transcript.as_deref()?).ok()?;
-            transcript::session_title(std::io::BufReader::new(file))
+            transcript::title_of(pending.transcript.as_deref()?)
         });
         let session_id = session_id.clone();
         DispatchQueue::main().exec_async(move || {

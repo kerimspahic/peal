@@ -66,32 +66,49 @@ fn install(version: &str, app: &Path, tmp: &Path) -> io::Result<()> {
             .arg(&new),
     )?;
 
-    let _ = Command::new("/usr/bin/pkill")
-        .args(["-x", "peal-agent"])
-        .status();
-    // Moved aside rather than deleted, so a failed copy can put it back.
-    let old = app.with_extension("app.old");
-    let _ = fs::remove_dir_all(&old);
-    fs::rename(app, &old)?;
-    if let Err(err) = step(
-        "copy into place",
-        Command::new("/usr/bin/ditto").arg(&new).arg(app),
-    ) {
-        let _ = fs::remove_dir_all(app);
-        fs::rename(&old, app)?;
-        reopen(app);
-        return Err(err);
-    }
-    let _ = fs::remove_dir_all(&old);
-    let _ = Command::new("/usr/bin/xattr")
-        .args(["-dr", "com.apple.quarantine"])
-        .arg(app)
-        .status();
+    swap_in(&new, app, || {
+        let _ = Command::new("/usr/bin/pkill")
+            .args(["-x", "peal-agent"])
+            .status();
+    })?;
+    reopen(app);
     // The new build may hook more events than the old one did.
     let _ = Command::new(app.join("Contents/MacOS/peal"))
         .arg("install-hooks")
         .status();
-    reopen(app);
+    Ok(())
+}
+
+/// Swapped in while the old Peal still runs, which keeps what it has open,
+/// and the old app gone before `stop` quits it: a hook in the moment Peal
+/// is down relaunches it, and must find only the new one.
+fn swap_in(new: &Path, app: &Path, stop: impl FnOnce()) -> io::Result<()> {
+    let staged = app.with_extension("app.new");
+    let old = app.with_extension("app.old");
+    for leftover in [&staged, &old] {
+        let _ = fs::remove_dir_all(leftover);
+    }
+    if let Err(err) = step(
+        "copy into place",
+        Command::new("/usr/bin/ditto").arg(new).arg(&staged),
+    ) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&staged)
+        .status();
+    if let Err(err) = fs::rename(app, &old) {
+        let _ = fs::remove_dir_all(&staged);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&staged, app) {
+        fs::rename(&old, app)?;
+        return Err(err);
+    }
+    let _ = fs::remove_dir_all(&old);
+    stop();
     Ok(())
 }
 
@@ -150,7 +167,37 @@ fn step(what: &str, command: &mut Command) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::*;
+
+    #[test]
+    fn the_new_app_is_in_place_and_the_old_one_gone_before_peal_stops() {
+        let dir = std::env::temp_dir().join(format!("peal-swap-{}", std::process::id()));
+        let app = dir.join("Peal.app");
+        let new = dir.join("download/Peal.app");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        fs::write(app.join("version"), "old").unwrap();
+        fs::write(new.join("version"), "new").unwrap();
+        // Left by an update that died halfway.
+        fs::create_dir_all(dir.join("Peal.app.new")).unwrap();
+
+        let mut stopped = false;
+        swap_in(&new, &app, || {
+            assert_eq!(fs::read_to_string(app.join("version")).unwrap(), "new");
+            assert!(!dir.join("Peal.app.old").exists());
+            stopped = true;
+        })
+        .unwrap();
+        assert!(stopped);
+        assert!(!dir.join("Peal.app.new").exists());
+
+        // A copy that fails leaves the running app alone and Peal running.
+        let missing = dir.join("nowhere/Peal.app");
+        assert!(swap_in(&missing, &app, || panic!("stopped Peal")).is_err());
+        assert_eq!(fs::read_to_string(app.join("version")).unwrap(), "new");
+        assert!(!dir.join("Peal.app.new").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn versions_compare_by_number_not_text() {

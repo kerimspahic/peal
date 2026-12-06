@@ -1074,6 +1074,8 @@ pub struct Notch {
     /// notch has grown again doesn't shrink or hide it.
     generation: Rc<Cell<u64>>,
     elapsed: Option<(Retained<NSTextField>, Duration, Instant)>,
+    /// The Claude tab's rows as last drawn.
+    drawn_rows: Drawn,
     tick: u64,
     /// The keyboard's session, and the request it had when selected,
     /// while the shortcut has the panel open. A new request in that session
@@ -1100,6 +1102,8 @@ pub struct Notch {
     settings_page: usize,
     /// A newer release, and whether it is being installed.
     update: Option<(String, bool)>,
+    /// Why the last try to install it stopped.
+    update_failed: Option<String>,
     /// The session whose row is open on its trail and plan.
     expanded: Option<String>,
     /// The usage strip shows under the tabs.
@@ -1300,6 +1304,7 @@ impl Notch {
             countdown: None,
             generation: Rc::default(),
             elapsed: None,
+            drawn_rows: Vec::new(),
             tick: 0,
             selected: None,
             too_long: Vec::new(),
@@ -1311,6 +1316,7 @@ impl Notch {
             config: Config::default(),
             settings_page: 0,
             update: None,
+            update_failed: None,
             expanded: None,
             usage_strip: false,
             held_click: None,
@@ -1366,6 +1372,20 @@ impl Notch {
             return;
         }
         self.update = Some((version, false));
+        self.update_failed = None;
+        if self.mode == Mode::Settings {
+            self.show_settings();
+        }
+    }
+
+    /// The update stopped short and this Peal is still the one running: the
+    /// button comes back, with why.
+    pub fn update_failed(&mut self, reason: String) {
+        let Some((_, installing)) = &mut self.update else {
+            return;
+        };
+        *installing = false;
+        self.update_failed = Some(reason);
         if self.mode == Mode::Settings {
             self.show_settings();
         }
@@ -2096,6 +2116,7 @@ impl Notch {
                     return None;
                 }
                 *installing = true;
+                self.update_failed = None;
                 self.show_settings();
                 return Some(Effect::Update);
             }
@@ -2412,6 +2433,10 @@ impl Notch {
         );
         self.dress_rows(&mut view);
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
+            return;
+        }
+        if !force && self.redraw_rows(&view) {
+            self.shown = Some(view);
             return;
         }
         let arrived: Vec<&str> = match &self.shown {
@@ -3268,6 +3293,7 @@ impl Notch {
         }
 
         self.elapsed = None;
+        self.drawn_rows.clear();
         self.too_long.clear();
         let read: Vec<(String, CGFloat)> = std::mem::take(&mut self.scrolled)
             .into_iter()
@@ -3275,10 +3301,11 @@ impl Notch {
             .collect();
         y = match view.tab {
             Tab::Claude => {
-                let (y, too_long, scrolled) =
+                let (y, too_long, scrolled, drawn) =
                     self.claude_tab(&content, view, arrived, opening, left, width, y, &read);
                 self.too_long = too_long;
                 self.scrolled = scrolled;
+                self.drawn_rows = drawn;
                 y
             }
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
@@ -3486,15 +3513,8 @@ impl Notch {
         description: &str,
         action: Sel,
     ) -> Retained<PealButton> {
-        let target: &AnyObject = item;
-        let button: Retained<PealButton> = unsafe {
-            msg_send![
-                PealButton::class(),
-                buttonWithTitle: ns_string!(""),
-                target: Some(target),
-                action: Some(action)
-            ]
-        };
+        let button = button(self.mtm, item, action, CGRect::ZERO);
+        button.setTitle(ns_string!(""));
         button.setBordered(false);
         button.setWantsLayer(true);
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -4344,10 +4364,11 @@ impl Notch {
         width: CGFloat,
         mut y: CGFloat,
         read: &[(String, CGFloat)],
-    ) -> (CGFloat, Vec<String>, Scrolled) {
+    ) -> (CGFloat, Vec<String>, Scrolled, Drawn) {
         let p = self.palette;
         let mut too_long = Vec::new();
         let mut scrolled = Vec::new();
+        let mut drawn = Vec::new();
         if view.rows.is_empty() {
             y -= 30.0;
             content.addSubview(&self.label(
@@ -4357,7 +4378,7 @@ impl Notch {
                 p.secondary,
                 rect(left + 4.0, y + 6.0, width, 18.0),
             ));
-            return (y, too_long, scrolled);
+            return (y, too_long, scrolled, drawn);
         }
         if let Some(alike) = view
             .alike
@@ -4443,13 +4464,15 @@ impl Notch {
             }
             y -= height;
             let selected = view.selected == Some(index);
-            let row_view = self.session_row(row, detail, selected, rect(left, y, width, height));
+            let frame = rect(left, y, width, height);
+            let row_view = self.session_row(row, detail, selected, frame);
             if opening {
                 rise(&row_view, CONTENT_DELAY + ROW_STAGGER * (index + 1) as f64);
             } else if arrived.contains(&row.id.as_str()) {
                 slide_in(&row_view);
             }
             content.addSubview(&row_view);
+            drawn.push((row_view, frame));
             y -= if row.compact { COMPACT_GAP } else { 8.0 };
         }
         if more > 0 {
@@ -4462,7 +4485,52 @@ impl Notch {
                 rect(left + 4.0, y, width, 16.0),
             ));
         }
-        (y, too_long, scrolled)
+        (y, too_long, scrolled, drawn)
+    }
+
+    /// Every tool call changes a working row's status line, and rebuilding
+    /// the whole panel for it costs milliseconds of main thread. When only
+    /// rows' heads changed, those rows are drawn again in their frames.
+    /// Rows with a detail, a request or a run bar are left to the full
+    /// build: those carry scroll positions and countdowns.
+    fn redraw_rows(&mut self, view: &PanelView) -> bool {
+        let Some(shown) = &self.shown else {
+            return false;
+        };
+        let rest = |v: &PanelView| PanelView {
+            rows: Vec::new(),
+            ..structure(v)
+        };
+        if shown.tab != Tab::Claude
+            || shown.rows.len() != view.rows.len()
+            || rest(shown) != rest(view)
+        {
+            return false;
+        }
+        let mut changed = Vec::new();
+        for (index, (old, new)) in shown.rows.iter().zip(&view.rows).enumerate() {
+            if old == new {
+                continue;
+            }
+            let plain =
+                |row: &RowView| row.detail.is_none() && row.approval.is_none() && row.run.is_none();
+            if !plain(old) || !plain(new) || !same_shape(old, new) {
+                return false;
+            }
+            let Some((drawn, frame)) = self.drawn_rows.get(index) else {
+                return false;
+            };
+            changed.push((index, drawn.clone(), *frame));
+        }
+        for (index, old, frame) in changed {
+            let selected = view.selected == Some(index);
+            let row = self.session_row(&view.rows[index], None, selected, frame);
+            if let Some(parent) = unsafe { old.superview() } {
+                parent.replaceSubview_with(&old, &row);
+            }
+            self.drawn_rows[index] = (row, frame);
+        }
+        true
     }
 
     /// The command or question a row waits on, wrapped rather than cut to
@@ -5928,7 +5996,10 @@ impl Notch {
         y -= 10.0 + 22.0;
         let current = env!("CARGO_PKG_VERSION");
         let status = match &self.update {
-            Some((version, false)) => format!("Peal {version} is out. You have {current}."),
+            Some((version, false)) => match &self.update_failed {
+                Some(reason) => format!("Couldn't install Peal {version}: {reason}"),
+                None => format!("Peal {version} is out. You have {current}."),
+            },
             Some((version, true)) => format!("Installing Peal {version}…"),
             None => format!("Peal {current}"),
         };
@@ -6187,16 +6258,8 @@ impl Notch {
     }
 
     fn new_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
-        let target: &AnyObject = &self.actions;
-        let button: Retained<PealButton> = unsafe {
-            msg_send![
-                PealButton::class(),
-                buttonWithTitle: &*NSString::from_str(title),
-                target: Some(target),
-                action: Some(action)
-            ]
-        };
-        button.setFrame(frame);
+        let button = button(self.mtm, &self.actions, action, frame);
+        button.setTitle(&NSString::from_str(title));
         button
     }
 
@@ -6698,6 +6761,24 @@ impl Drop for Notch {
     }
 }
 
+/// A push button, as `buttonWithTitle:target:action:` makes one but without
+/// its size-to-fit, which on macOS 26 measures a SwiftUI view: about a
+/// millisecond a button, for a frame every caller sets anyway.
+fn button(
+    mtm: MainThreadMarker,
+    target: &AnyObject,
+    action: Sel,
+    frame: CGRect,
+) -> Retained<PealButton> {
+    let button: Retained<PealButton> =
+        unsafe { msg_send![PealButton::alloc(mtm), initWithFrame: frame] };
+    unsafe {
+        button.setTarget(Some(target));
+        button.setAction(Some(action));
+    }
+    button
+}
+
 /// Fades a new row in as it drops into place; with Reduce Motion, the fade
 /// alone.
 fn slide_in(view: &NSView) {
@@ -6999,6 +7080,23 @@ fn structure(view: &PanelView) -> PanelView {
     view
 }
 
+/// Whether two rows differ only in what their head shows, which leaves
+/// their height and everything around them as it was.
+fn same_shape(old: &RowView, new: &RowView) -> bool {
+    let mut head_swapped = new.clone();
+    head_swapped.status.clone_from(&old.status);
+    head_swapped.tone = old.tone;
+    head_swapped.title.clone_from(&old.title);
+    head_swapped.model.clone_from(&old.model);
+    head_swapped.context.clone_from(&old.context);
+    head_swapped.mid_turn = old.mid_turn;
+    head_swapped.wake = old.wake;
+    if !old.expanded && !new.expanded {
+        head_swapped.trail.clone_from(&old.trail);
+    }
+    head_swapped == *old
+}
+
 fn kind_name(kind: Kind) -> &'static str {
     match kind {
         Kind::Approval => "Approval",
@@ -7195,6 +7293,8 @@ const PRESETS: [&str; 3] = [
 
 /// Scrolling commands, keyed by row and request.
 type Scrolled = Vec<(String, Retained<NSScrollView>)>;
+/// Row views as drawn, each with its frame.
+type Drawn = Vec<(Retained<NSView>, CGRect)>;
 
 /// A row's command or question, laid out.
 struct Detail {
