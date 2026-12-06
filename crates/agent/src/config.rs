@@ -44,6 +44,147 @@ pub struct Config {
     pub usage: UsageConfig,
     pub commands: CommandsConfig,
     pub shortcuts: Shortcuts,
+    pub arrivals: Arrivals,
+    pub warnings: Warnings,
+    pub panel: PanelConfig,
+    pub shelf: ShelfConfig,
+}
+
+/// How long an arrival stays down, in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Arrivals {
+    /// On the notch: anything that may need you.
+    pub seconds: f64,
+    /// A finished session is news, not a question, so it goes sooner.
+    pub finished_seconds: f64,
+    /// In the pill on a screen without a notch.
+    pub pill_seconds: f64,
+}
+
+impl Default for Arrivals {
+    fn default() -> Self {
+        Self {
+            seconds: 4.0,
+            finished_seconds: 2.0,
+            pill_seconds: 4.0,
+        }
+    }
+}
+
+/// The choices Settings offers for each length; the file takes any.
+pub const ARRIVAL_SECONDS: [f64; 4] = [2.0, 4.0, 6.0, 8.0];
+pub const FINISHED_SECONDS: [f64; 3] = [1.0, 2.0, 4.0];
+
+impl Arrivals {
+    /// An arrival shows for at least half a second and at most a minute,
+    /// whatever the file says.
+    pub fn time(&self, origin: Origin, pill: bool) -> std::time::Duration {
+        let seconds = match origin {
+            Origin::Claude(Kind::Finished) => self.finished_seconds,
+            _ if pill => self.pill_seconds,
+            _ => self.seconds,
+        };
+        std::time::Duration::from_secs_f64(if seconds.is_finite() {
+            seconds.clamp(0.5, 60.0)
+        } else {
+            4.0
+        })
+    }
+}
+
+/// When Peal speaks up on its own: the account's usage, the battery while
+/// kept awake, and where the rings turn clay. Percentages; an empty list
+/// turns that warning off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Warnings {
+    /// Of the five-hour session, each once per window.
+    pub session: Vec<u8>,
+    /// Of the week, each once per week.
+    pub week: Vec<u8>,
+    /// The week would run out well before it resets.
+    pub pace: bool,
+    /// The pace counts only past this much of the week used, so a busy
+    /// Monday doesn't sound like the week running out.
+    pub pace_from: u8,
+    /// And only when it would run out this many hours before the reset.
+    pub pace_hours_early: u32,
+    /// On battery while kept awake, each once per discharge.
+    pub battery: Vec<u8>,
+    /// Below this, on battery, a closed lid sleeps again.
+    pub lid_sleeps_at: u8,
+    /// The context and session rings turn clay here.
+    pub clay_at: u8,
+}
+
+impl Default for Warnings {
+    fn default() -> Self {
+        Self {
+            session: vec![90],
+            week: vec![75, 90],
+            pace: true,
+            pace_from: 50,
+            pace_hours_early: 12,
+            battery: vec![10],
+            lid_sleeps_at: 5,
+            clay_at: 80,
+        }
+    }
+}
+
+/// The choices Settings offers; the file takes any percentage.
+pub const SESSION_AT: [u8; 3] = [75, 90, 95];
+pub const WEEK_AT: [u8; 4] = [50, 75, 90, 95];
+pub const BATTERY_AT: [u8; 3] = [20, 15, 10];
+pub const LID_AT: [u8; 3] = [3, 5, 10];
+pub const CLAY_AT: [u8; 3] = [70, 80, 90];
+
+impl Warnings {
+    /// The lid floor, kept where a dead battery can't be the price of it.
+    pub fn lid_floor(&self) -> u8 {
+        self.lid_sleeps_at.clamp(1, 50)
+    }
+
+    pub fn clay(&self) -> f64 {
+        f64::from(self.clay_at.clamp(1, 100)) / 100.0
+    }
+}
+
+/// How much the session list shows before "+N more".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PanelConfig {
+    /// Working sessions with a full row.
+    pub rows: usize,
+    /// Finished sessions, one line each.
+    pub finished_rows: usize,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            rows: 4,
+            finished_rows: 3,
+        }
+    }
+}
+
+/// How many files the shelf holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ShelfConfig {
+    pub in_transit: usize,
+    pub pinned: usize,
+}
+
+impl Default for ShelfConfig {
+    fn default() -> Self {
+        Self {
+            in_transit: 4,
+            pinned: 8,
+        }
+    }
 }
 
 /// The global shortcuts, written like `ctrl+opt+p`; empty turns one off.
@@ -140,14 +281,16 @@ fn program(command: &str) -> Option<&str> {
     None
 }
 
-/// The arrivals that say the account's usage is near a limit.
+/// Where the usage numbers come from. When they warn is in [`Warnings`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UsageConfig {
-    /// At 90% of the five-hour session.
-    pub session_warning: bool,
-    /// At 75% and 90% of the week, and when its pace runs ahead.
-    pub week_warning: bool,
+    /// Before 0.9, the only say over the usage warnings: read once, into
+    /// [`Warnings`], and not written back.
+    #[serde(skip_serializing)]
+    pub session_warning: Option<bool>,
+    #[serde(skip_serializing)]
+    pub week_warning: Option<bool>,
     /// Ask Anthropic every five minutes while a session runs, with Claude
     /// Code's own sign-in. Off, the numbers are only Claude Code's cache.
     pub fetch: bool,
@@ -156,8 +299,8 @@ pub struct UsageConfig {
 impl Default for UsageConfig {
     fn default() -> Self {
         Self {
-            session_warning: true,
-            week_warning: true,
+            session_warning: None,
+            week_warning: None,
             fetch: true,
         }
     }
@@ -290,6 +433,8 @@ pub enum NoNotch {
     #[default]
     Pill,
     Banners,
+    /// Nothing on screens without a notch.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -396,15 +541,14 @@ pub enum Switch {
     OnlyWhenNeeded,
     Subagents,
     FollowFocus,
-    SessionWarning,
-    WeekWarning,
+    PaceWarning,
     GuardTrace,
     SlowCommands,
     PassSound,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 13] = [
+    pub const ALL: [Switch; 12] = [
         Switch::Spotify,
         Switch::Claude,
         Switch::Scripts,
@@ -413,8 +557,7 @@ impl Switch {
         Switch::OnlyWhenNeeded,
         Switch::Subagents,
         Switch::FollowFocus,
-        Switch::SessionWarning,
-        Switch::WeekWarning,
+        Switch::PaceWarning,
         Switch::GuardTrace,
         Switch::SlowCommands,
         Switch::PassSound,
@@ -430,8 +573,7 @@ impl Switch {
             Switch::OnlyWhenNeeded => config.claude.only_when_needed,
             Switch::Subagents => config.claude.subagents,
             Switch::FollowFocus => config.notch.follow_focus,
-            Switch::SessionWarning => config.usage.session_warning,
-            Switch::WeekWarning => config.usage.week_warning,
+            Switch::PaceWarning => config.warnings.pace,
             Switch::GuardTrace => config.guard.trace,
             Switch::SlowCommands => config.commands.enabled,
             Switch::PassSound => config.commands.sound_on_pass,
@@ -448,8 +590,7 @@ impl Switch {
             Switch::OnlyWhenNeeded => &mut config.claude.only_when_needed,
             Switch::Subagents => &mut config.claude.subagents,
             Switch::FollowFocus => &mut config.notch.follow_focus,
-            Switch::SessionWarning => &mut config.usage.session_warning,
-            Switch::WeekWarning => &mut config.usage.week_warning,
+            Switch::PaceWarning => &mut config.warnings.pace,
             Switch::GuardTrace => &mut config.guard.trace,
             Switch::SlowCommands => &mut config.commands.enabled,
             Switch::PassSound => &mut config.commands.sound_on_pass,
@@ -469,6 +610,20 @@ pub enum Change {
     Guard(Lane, Rule),
     SlowAfter(u64),
     Ignore(Vec<String>),
+    Alert(Alert),
+}
+
+/// One of the Alerts page's pickers, with what it now holds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Alert {
+    Seconds(f64),
+    FinishedSeconds(f64),
+    PillSeconds(f64),
+    Session(Vec<u8>),
+    Week(Vec<u8>),
+    Battery(Vec<u8>),
+    LidSleepsAt(u8),
+    ClayAt(u8),
 }
 
 /// Which of Peal's own surfaces show an arrival.
@@ -507,6 +662,19 @@ impl Config {
             Change::Guard(lane, rule) => *self.guard.rule_mut(lane) = rule,
             Change::SlowAfter(secs) => self.commands.after_secs = secs,
             Change::Ignore(programs) => self.commands.ignore = programs,
+            Change::Alert(alert) => {
+                let (a, w) = (&mut self.arrivals, &mut self.warnings);
+                match alert {
+                    Alert::Seconds(s) => a.seconds = s,
+                    Alert::FinishedSeconds(s) => a.finished_seconds = s,
+                    Alert::PillSeconds(s) => a.pill_seconds = s,
+                    Alert::Session(at) => w.session = at,
+                    Alert::Week(at) => w.week = at,
+                    Alert::Battery(at) => w.battery = at,
+                    Alert::LidSleepsAt(at) => w.lid_sleeps_at = at,
+                    Alert::ClayAt(at) => w.clay_at = at,
+                }
+            }
         }
     }
 
@@ -560,6 +728,8 @@ impl Config {
         };
         if drawn && !self.notch.follow_focus {
             Route::Arrival(sound)
+        } else if !drawn && self.notch.no_notch == NoNotch::Off && !self.notch.follow_focus {
+            Route::Nothing
         } else {
             Route::Banner(sound)
         }
@@ -572,7 +742,15 @@ pub fn path() -> Option<PathBuf> {
 }
 
 pub fn parse(text: &str) -> serde_json::Result<Config> {
-    serde_json::from_str(text)
+    let mut config: Config = serde_json::from_str(text)?;
+    if config.usage.session_warning.take() == Some(false) {
+        config.warnings.session.clear();
+    }
+    if config.usage.week_warning.take() == Some(false) {
+        config.warnings.week.clear();
+        config.warnings.pace = false;
+    }
+    Ok(config)
 }
 
 /// No file is the defaults. A file that doesn't parse is an error, so the
@@ -642,6 +820,55 @@ mod tests {
         assert!(config.scripts.enabled);
         assert_eq!(config.sounds.approval, "Funk");
         assert_eq!(parse("{}").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn arrivals_last_as_set_within_bounds() {
+        use std::time::Duration;
+        let mut arrivals = Arrivals::default();
+        let finished = Origin::Claude(Kind::Finished);
+        let approval = Origin::Claude(Kind::Approval);
+        assert_eq!(arrivals.time(finished, false), Duration::from_secs(2));
+        assert_eq!(arrivals.time(approval, false), Duration::from_secs(4));
+        assert_eq!(arrivals.time(Origin::Spotify, true), Duration::from_secs(4));
+        arrivals.pill_seconds = 8.0;
+        arrivals.seconds = 0.0;
+        assert_eq!(arrivals.time(approval, true), Duration::from_secs(8));
+        assert_eq!(arrivals.time(approval, false), Duration::from_millis(500));
+        arrivals.seconds = f64::NAN;
+        assert_eq!(arrivals.time(approval, false), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_old_usage_switches_carry_over_into_warnings() {
+        let config =
+            parse(r#"{ "usage": { "sessionWarning": false, "weekWarning": true } }"#).unwrap();
+        assert!(config.warnings.session.is_empty());
+        assert_eq!(config.warnings.week, vec![75, 90]);
+        assert!(
+            !serde_json::to_string(&config)
+                .unwrap()
+                .contains("sessionWarning")
+        );
+        let week_off = parse(r#"{ "usage": { "weekWarning": false } }"#).unwrap();
+        assert!(week_off.warnings.week.is_empty() && !week_off.warnings.pace);
+        assert_eq!(week_off.warnings.session, vec![90]);
+    }
+
+    #[test]
+    fn off_on_other_screens_announces_nothing_there() {
+        let mut config = Config::default();
+        config.notch.no_notch = NoNotch::Off;
+        let sound = Sound::Default;
+        assert_eq!(
+            config.route(Origin::Script, sound, false, false),
+            Route::Nothing
+        );
+        assert_eq!(
+            config.route(Origin::Script, sound, true, false),
+            Route::Arrival(sound)
+        );
+        assert!(!config.surfaces(false, true).pills);
     }
 
     #[test]

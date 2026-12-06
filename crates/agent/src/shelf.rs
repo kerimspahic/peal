@@ -12,11 +12,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// At most this many wait in transit; the sliver grows a tile for each.
-pub const TRANSIT_MAX: usize = 4;
-/// Pinned items are listed in the Shelf tab; past this, pinning waits until
-/// one is unpinned or removed.
-pub const PINNED_MAX: usize = 8;
 /// How long a used item's saved file stays for what it was dropped on.
 const SWEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -36,6 +31,11 @@ pub struct Shelf {
     items: Vec<Item>,
     #[serde(default)]
     next: u64,
+    /// At most this many wait in transit, where the sliver grows a tile for
+    /// each; past the pinned limit, pinning waits until one is unpinned or
+    /// removed. From the settings, not the saved shelf.
+    #[serde(skip)]
+    limits: crate::config::ShelfConfig,
 }
 
 impl Shelf {
@@ -81,11 +81,19 @@ impl Shelf {
     }
 
     pub fn has_room(&self) -> bool {
-        self.transit().count() < TRANSIT_MAX
+        self.transit().count() < self.limits.in_transit
     }
 
     pub fn can_pin(&self) -> bool {
-        self.pinned().count() < PINNED_MAX
+        self.pinned().count() < self.limits.pinned
+    }
+
+    pub fn in_transit_max(&self) -> usize {
+        self.limits.in_transit
+    }
+
+    pub fn set_limits(&mut self, limits: crate::config::ShelfConfig) {
+        self.limits = limits;
     }
 
     pub fn get(&self, id: u64) -> Option<&Item> {

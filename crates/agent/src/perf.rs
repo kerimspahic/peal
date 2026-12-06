@@ -220,7 +220,13 @@ fn store_per_event_with_many_sessions() {
                 store.apply(event, claude::Activity::Working, now);
                 store.prune(now);
                 let panel = store.panel(now);
-                let view = panel_view::view(&panel, panel_view::Tab::Claude, Some("s0"), None);
+                let view = panel_view::view(
+                    &panel,
+                    panel_view::Shown {
+                        selected: Some("s0"),
+                        ..Default::default()
+                    },
+                );
                 (store.model(now), view)
             },
         );

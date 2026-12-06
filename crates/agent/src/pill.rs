@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::Duration;
 
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
@@ -68,8 +69,7 @@ pub struct Pill {
     effect: Retained<NSView>,
     glass: Option<Retained<NSGlassEffectView>>,
     content: Option<Retained<NSView>>,
-    claude_glyph: Option<Retained<NSImage>>,
-    default_glyph: Option<Retained<NSImage>>,
+    glyphs: notch::Glyphs,
     index: usize,
     arrival: u64,
     /// Where a click on the arrival takes you.
@@ -122,16 +122,13 @@ impl Pill {
             root.setWantsLayer(true);
             root.addSubview(&effect);
         }
-        let glyph =
-            |name: &str| resources.and_then(|dir| notch::image(&dir.join("Glyphs").join(name)));
         Self {
             mtm,
             panel,
             effect,
             glass,
             content: None,
-            claude_glyph: glyph("claude.png"),
-            default_glyph: glyph("default.png"),
+            glyphs: notch::Glyphs::load(resources),
             index,
             arrival: 0,
             target: None,
@@ -139,10 +136,11 @@ impl Pill {
         }
     }
 
-    pub fn arrive(&mut self, banner: &Banner) {
+    /// `hold`: how long it stays down, from the settings.
+    pub fn arrive(&mut self, banner: &Banner, hold: Duration) {
         self.arrival = notch::token();
         self.generation.set(notch::token());
-        let picture = notch::picture(banner, &self.claude_glyph, &self.default_glyph);
+        let picture = notch::picture(banner, &self.glyphs);
         let content = self.content_view(&banner.title, &banner.line(), picture.as_deref());
         match &self.glass {
             Some(glass) => glass.setContentView(Some(&content)),
@@ -160,7 +158,6 @@ impl Pill {
         crate::space::pin(&self.panel);
         self.drop_in();
         let (index, arrival) = (self.index, self.arrival);
-        let hold = notch::arrival_time(banner.origin);
         let when = DispatchTime::try_from(hold).unwrap_or(DispatchTime::NOW);
         let _ = DispatchQueue::main().after(when, move || crate::pill_done(index, arrival));
     }
