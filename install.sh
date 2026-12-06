@@ -62,7 +62,7 @@ install() {
 
 	open -g "$app"
 	say ""
-	say "Peal is running. Hover over the notch, or press ⌃⌥Space."
+	say "Peal is running. Hover over the notch, or press ⌃⌥P."
 	say "Start a new Claude Code session to see it there; sessions already open won't show."
 	case ":$PATH:" in
 	*":$HOME/.local/bin:"*) ;;

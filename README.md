@@ -124,16 +124,21 @@ links `peal` into `~/.local/bin`, and starts it.
 ## Usage
 
 Once the hooks are in, there is nothing to run: sessions show up in the notch
-as they start. Open the notch by hovering over the wings, or with **⌃⌥Space**
+as they start. Open the notch by hovering over the wings, or with **⌃⌥P**
 from anywhere.
 
 | Key | What it does |
 |---|---|
-| ⌃⌥Space | Open the notch, with the keyboard on the oldest request |
+| ⌃⌥P | Open the notch, with the keyboard on the oldest request |
 | ⌃⌥N | Open the New session tab |
 | ⌃⌥W | Wake me when the session you're on is done, or stop waiting |
-| Return | Allow the selected request |
+| Return | Allow the selected request; on a question, go on to the next |
+| 1–4 | Pick an option of the question on screen |
 | Escape | Close the notch (never denies) |
+
+The three shortcuts can be changed in [Settings](#settings). Until 0.8 the
+notch opened with ⌃⌥Space, which is also macOS's shortcut for the next
+keyboard layout; set `"open": "ctrl+opt+space"` to keep it.
 
 A click while the notch is still opening isn't lost: it lands on what you
 clicked once the panel settles.
@@ -156,15 +161,19 @@ The tab lists your recent runs under the form.
 
 ### Questions, plans and context
 
-When Claude asks a multiple-choice question, its options are buttons in the
-row. A finished plan shows in the row with **Approve**, **Approve, accept
+When Claude asks questions, each question's options are buttons in the row,
+one question at a time: **2 of 3** and its header under the options, **Back**
+to change an earlier answer, and **Next** or **Send** once a question has its
+pick. A question that takes several answers ticks each option you click.
+Questions that want typed answers stay with the editor. A finished plan shows in the row with **Approve**, **Approve, accept
 edits** and **Keep planning**. Either way the editor's own prompt still works,
 and whichever answers first wins.
 
 Each session's model chip has a ring for how full its context is, measured
-against the point where Claude Code compacts it: the `autoCompactWindow` you
-set with `/autocompact`, or the window Claude Code picks for the model. It
-turns clay past 80%.
+against the point where Claude Code compacts it: 33k tokens short of the
+`autoCompactWindow` you set with `/autocompact`, or of the window Claude Code
+picks for the model (the room it keeps for a reply, plus a buffer), so on a
+400k window it compacts at 367k. It turns clay past 80%.
 
 ### Usage left
 
@@ -239,8 +248,8 @@ of programs to skip. `peal uninstall-shell` takes the lines out again.
 Drag files onto the notch and a sliver drops below it to hold them. Anything
 Finder can drag works, and so do folders and images dragged from a browser.
 Peal keeps where each file is, not a copy; an image that arrives without a
-file of its own is saved under Peal's support folder, and deleted with its
-item. Up to four wait there across app and Space switches. Each goes once
+file of its own, or a file from a temporary folder (a screenshot's
+thumbnail), is kept under Peal's support folder, and deleted with its item. Up to four wait there across app and Space switches. Each goes once
 it's dragged out and dropped somewhere.
 
 Hover an item for **✕** and **Copy**: Copy puts the file on the clipboard, so
@@ -395,12 +404,13 @@ dotfiles. Every key is optional; these are the defaults.
     "soundOnPass": true,
     "ignore": ["vim", "nvim", "vi", "nano", "emacs", "ssh", "less", "more", "man",
                "top", "htop", "btop", "watch", "tail", "claude", "tmux", "screen"]
-  }
+  },
+  "shortcuts": { "open": "ctrl+opt+p", "newSession": "ctrl+opt+n", "wake": "ctrl+opt+w" }
 }
 ```
 
-- `openOn`: `hover`, `click` or `shortcut`. ⌃⌥Space opens the notch whichever
-  it is.
+- `openOn`: `hover`, `click` or `shortcut`. The `open` shortcut opens the
+  notch whichever it is.
 - `noNotch`: `pill` or `banners`, for screens without a notch.
 - `subagents`: a subagent finishing plays its own soft sound and sends one
   ripple out from the Claude glyph. It never drops down or posts a banner.
@@ -418,6 +428,10 @@ dotfiles. Every key is optional; these are the defaults.
   later; `hardware` before). The closed notch is black in every theme.
 - `accent`: `theme`, or `system` to give Allow the accent colour from System
   Settings.
+- `shortcuts`: modifiers (`ctrl`, `opt`, `cmd`, `shift`, at least one of the
+  first three) and a letter, digit, `space`, `return`, `tab` or `f1`–`f12`,
+  joined with `+`. Empty turns one off. If another app holds one, Peal says so
+  in its log and the notch still opens on hover and click.
 
 A file that doesn't parse is ignored until it does, and Peal keeps the settings
 it had.
