@@ -18,7 +18,7 @@ like: [BRIEF.md](BRIEF.md).
 | 5. Approvals | Allow and Deny from the notch, keyboard included | built; needs `peal install-hooks` again, then a day of real approvals |
 | 6. Settings | Panel behind the gear, `config.json`, sounds, Focus | done; Focus uses the fallback |
 | 7. Screens without a notch | The pill on external displays | built; needs an external display to check |
-| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | performance and install done in 0.8; glyphs and VoiceOver come with 0.9 |
+| 8. Ready to share | Icon, glyphs, accessibility, performance pass, public repo | done: performance and install in 0.8, glyphs and VoiceOver in 0.9 |
 
 Past the phases, each release adds to what's built:
 
@@ -62,8 +62,17 @@ Past the phases, each release adds to what's built:
   microseconds; Update says when it worked and why it didn't; the shelf no
   longer drops files it merely can't see for a moment.
 
-Next: **0.9** is the visual pass, one notch with every feature in its place,
-with VoiceOver and the final glyphs; **1.0** follows it.
+- **0.9:** one notch, every feature in its place. Tabs are Sessions, Shelf
+  and Music, with **+ New** and one drawer under them for usage, keep awake,
+  wake me and a new session; sessions in Needs you, Working and Finished,
+  with Allow all on the first; rows of three lines at most and a request
+  that answers on one line when it can; one arrival template, clay only when
+  something needs you or failed; new Peal and default glyphs; Settings in
+  six pages, Alerts new among them, where arrival lengths, other screens and
+  every warning threshold are set, with more in `config.json` (rows, the
+  shelf, the pace); hover explanations and VoiceOver labels throughout.
+
+Next: **0.10**.
 
 ## 0. Skeleton (done)
 

@@ -25,15 +25,16 @@ gear in the open notch and are saved to one JSON file; **Quit Peal** is at the
 bottom of them.
 
 > **Status: early.** Peal works and is in daily use, but releases are ad-hoc
-> signed rather than signed with an Apple Developer ID, and the accessibility
-> pass is still to come. See [ROADMAP.md](ROADMAP.md).
+> signed rather than signed with an Apple Developer ID. See
+> [ROADMAP.md](ROADMAP.md).
 
 ## What it looks like
 
 When something happens, the notch drops down with what it was and plays the
 event's sound: two seconds for a finished session, four for anything that may
-need you, with a line along its bottom edge counting down. Nothing is posted to
-Notification Center.
+need you, with a line along its bottom edge counting down (both lengths are in
+**Settings › Alerts**). Nothing is posted to Notification Center. Anything that
+needs you, or failed, has its title in clay.
 
 Then it folds into the wings either side of the camera. Green means a session is
 working, clay means one needs you, a grey check means one just finished. The
@@ -42,8 +43,8 @@ art and a level meter share the left one.
 
 ![The notch at rest: one session waiting, one working](docs/screenshots/wings-waiting.png)
 
-Hover over the wings and it opens. The Claude Code tab lists every session:
-waiting first, oldest at the top, then working, then finished. A permission
+Hover over the wings and it opens. The Sessions tab lists every session in
+three groups: Needs you, oldest at the top, then Working, then Finished. A permission
 request shows the whole command, and Allow or Deny answers it from here while
 the editor's own prompt stays open; whichever you answer first wins. When
 Claude Code offers a "don't ask again" rule, **Always** allows the call and
@@ -60,7 +61,11 @@ fold into one-line rows, so a busy day still fits.
 
 The Music tab is a small player: art, track, a progress bar, and play/pause,
 next and previous. On screens without a notch, arrivals drop in as a pill under
-the menu bar instead.
+the menu bar instead, or as banners, or not at all.
+
+Controls that don't explain themselves do on hover, after a moment, and
+everything has a VoiceOver label: a session row reads as one sentence, and an
+arrival is announced as it comes.
 
 ## Install
 
@@ -130,7 +135,7 @@ from anywhere.
 | Key | What it does |
 |---|---|
 | ⌃⌥P | Open the notch, with the keyboard on the oldest request |
-| ⌃⌥N | Open the New session tab |
+| ⌃⌥N | Start a new session (**+ New**) |
 | ⌃⌥W | Wake me when the session you're on is done, or stop waiting |
 | Return | Allow the selected request; on a question, go on to the next |
 | 1–4 | Pick an option of the question on screen |
@@ -145,10 +150,10 @@ clicked once the panel settles.
 
 ### New session
 
-The **New session** tab (⌃⌥N) starts Claude Code from the notch: pick one of
+**+ New** beside the tabs (⌃⌥N) starts Claude Code from the notch: pick one of
 the projects you last worked in, say what it should do, and choose how much
 it may do without asking (Ask first, Accept edits, or Plan only). It runs
-`claude -p` headless in that folder and shows up in the Claude tab like any
+`claude -p` headless in that folder and shows up in the Sessions tab like any
 other session. Its approvals come to the notch; there is no editor behind
 it, so a request nobody answers in time is denied.
 
@@ -157,7 +162,7 @@ new `peal/…` branch from your current commit, so it can't edit files under
 your open editor. A dispatched session's row has an arrow on its glyph and its
 branch as a chip: **Stop** while it works, then **Continue in Terminal**
 (`claude --resume` in its folder), **Open in VS Code** and **Show the branch**.
-The tab lists your recent runs under the form.
+The drawer lists your recent runs under the form.
 
 ### Questions, plans and context
 
@@ -173,7 +178,8 @@ Each session's model chip has a ring for how full its context is, measured
 against the point where Claude Code compacts it: 33k tokens short of the
 `autoCompactWindow` you set with `/autocompact`, or of the window Claude Code
 picks for the model (the room it keeps for a reply, plus a buffer), so on a
-400k window it compacts at 367k. It turns clay past 80%.
+400k window it compacts at 367k. It turns clay past 80%, or wherever you set
+**Rings turn clay at** in **Settings › Alerts**.
 
 ### Usage left
 
@@ -192,8 +198,9 @@ numbers turn grey, say why, and nothing warns from them.
 
 A fresh reading warns once per window: the session at 90%, the week at 75% and
 90%, and the week's pace once half of it is used, when at that rate it would
-run out more than 12 hours before it resets. Turn either off under **Usage
-left** in settings.
+run out more than 12 hours before it resets. **Settings › Alerts** picks the
+thresholds (several at once, or none); `config.json` takes any percentage,
+and the pace's two numbers.
 
 ### A session's trail and plan
 
@@ -249,7 +256,8 @@ Drag files onto the notch and a sliver drops below it to hold them. Anything
 Finder can drag works, and so do folders and images dragged from a browser.
 Peal keeps where each file is, not a copy; an image that arrives without a
 file of its own, or a file from a temporary folder (a screenshot's
-thumbnail), is kept under Peal's support folder, and deleted with its item. Up to four wait there across app and Space switches. Each goes once
+thumbnail), is kept under Peal's support folder, and deleted with its item. Up to four
+(`shelf.inTransit`) wait there across app and Space switches. Each goes once
 it's dragged out and dropped somewhere.
 
 Hover an item for **✕** and **Copy**: Copy puts the file on the clipboard, so
@@ -273,7 +281,7 @@ on the charger, or on battery too. macOS sleeps on a closed lid whatever an
 app asks, so this switches `pmset disablesleep`, which needs an
 administrator once (see Permissions). Peal turns it back off whenever
 nothing is kept awake, and at launch. On battery, it says so at 10%, and at
-5% a closed lid sleeps again.
+5% a closed lid sleeps again; both are in **Settings › Alerts**.
 
 To send your own notification from a script:
 
@@ -366,9 +374,12 @@ behind it are in [DESIGN.md](DESIGN.md).
 
 ## Settings
 
-`~/.config/peal/config.json`, also editable from the gear in the open notch.
-Peal picks up changes to the file while it runs, so it can live in your
-dotfiles. Every key is optional; these are the defaults.
+`~/.config/peal/config.json`, also editable from the gear in the open notch,
+in six pages: General, Claude, Alerts, Guard, Commands and About. Peal picks
+up changes to the file while it runs, so it can live in your dotfiles. Every
+key is optional; these are the defaults. Settings offers a few values for
+each number; the file takes any, and a value set by hand shows up in Settings
+as a choice of its own.
 
 ```json
 {
@@ -382,7 +393,20 @@ dotfiles. Every key is optional; these are the defaults.
     "subagents": true
   },
   "scripts": { "enabled": true },
-  "usage":   { "sessionWarning": true, "weekWarning": true, "fetch": true },
+  "usage":   { "fetch": true },
+  "arrivals": { "seconds": 4, "finishedSeconds": 2, "pillSeconds": 4 },
+  "warnings": {
+    "session": [90],
+    "week": [75, 90],
+    "pace": true,
+    "paceFrom": 50,
+    "paceHoursEarly": 12,
+    "battery": [10],
+    "lidSleepsAt": 5,
+    "clayAt": 80
+  },
+  "panel":   { "rows": 4, "finishedRows": 3 },
+  "shelf":   { "inTransit": 4, "pinned": 8 },
   "sounds":  {
     "approval": "Funk",
     "question": "Submarine",
@@ -411,12 +435,22 @@ dotfiles. Every key is optional; these are the defaults.
 
 - `openOn`: `hover`, `click` or `shortcut`. The `open` shortcut opens the
   notch whichever it is.
-- `noNotch`: `pill` or `banners`, for screens without a notch.
+- `noNotch`: `pill`, `banners` or `off`, for screens without a notch.
 - `subagents`: a subagent finishing plays its own soft sound and sends one
   ripple out from the Claude glyph. It never drops down or posts a banner.
-- `usage`: `sessionWarning` drops down at 90% of the five-hour session;
-  `weekWarning` at 75% and 90% of the week, and when its pace would use it up
-  early; `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
+- `usage`: `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
+- `arrivals`: how long an arrival stays down, in seconds: on the notch, for a
+  finished session, and in the pill on other screens (half a second to a
+  minute).
+- `warnings`: percentages. `session` and `week` warn once at each, per
+  window; an empty list turns one off. `pace` warns when the week would run
+  out `paceHoursEarly` hours before it resets, once `paceFrom` of it is used.
+  `battery` warns at each while kept awake on battery; below `lidSleepsAt` a
+  closed lid sleeps again. `clayAt` is where the context and session rings
+  turn clay. Before 0.9, `usage.sessionWarning` and `usage.weekWarning` set to
+  `false` are read as empty lists.
+- `panel`: working rows and one-line finished rows before "+N more".
+- `shelf`: how many files wait in transit, and how many can be pinned.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
   `touchId` (an `allow` there is read as `ask`). `trace` adds the line saying

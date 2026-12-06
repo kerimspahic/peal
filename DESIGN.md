@@ -324,6 +324,26 @@ automatic compactions on a 400k window: all came at 366.5k–373.3k, where the
 ring now reads 99.5–101%. Compactions after an hour away come early, from a
 summary written while idle; no ring can predict those.
 
+**One notch, every feature in its place (0.9).** The panel had grown a tab
+per feature. Now places are tabs (Sessions, Shelf, Music) and everything that
+is a mode or a form opens in one drawer under them, so the tab row never
+grows. Clay means one thing, something needs you or failed, so Peal's own
+warnings and failed commands are clay too and nothing else is.
+
+**Hints are drawn, not tooltips.** Peal never becomes the active app, and
+AppKit shows tooltips only in the active app. A control's explanation is its
+accessibility help, so VoiceOver reads the same words, and Peal draws it as a
+bubble after 600 ms of hover, inside the panel.
+
+**Numbers live in `config.json`, choices in Settings.** Every threshold and
+length that someone might want different (arrival lengths, warning
+percentages, the lid floor, where rings turn clay, row and shelf limits) is a
+key with today's value as its default. Settings offers a few values for the
+common ones as segmented pickers, plus any other value the file holds, so an
+edit by hand is shown rather than overwritten. Values are clamped where a bad
+one would hurt: an arrival lasts half a second to a minute, and the lid floor
+stays between 1% and 50%.
+
 **Buttons are made with a frame, not sized to fit.** On macOS 26,
 `buttonWithTitle:target:action:` lays the button out through SwiftUI, about
 1 ms a button, and the open panel has dozens. It is also the likely end of
