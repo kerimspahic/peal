@@ -93,6 +93,7 @@ pub fn banner(playback: &Playback, change: Change, art: Option<PathBuf>) -> Bann
             tty: None,
         }),
         passive: false,
+        clay: false,
     }
 }
 

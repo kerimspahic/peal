@@ -4,8 +4,9 @@
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dispatch2::DispatchQueue;
 
@@ -13,6 +14,13 @@ const RELEASES: &str = "https://github.com/kerimspahic/peal/releases";
 /// Past launch, so a login doesn't wait on the network.
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+static LAST_CHECK: Mutex<Option<SystemTime>> = Mutex::new(None);
+
+/// When a check last came back, for About to say.
+pub fn last_checked() -> Option<SystemTime> {
+    *LAST_CHECK.lock().ok()?
+}
 
 /// Calls `found` on the main queue with each newer version seen.
 pub fn watch(found: fn(String)) {
@@ -27,11 +35,28 @@ pub fn watch(found: fn(String)) {
     });
 }
 
+/// One check now, off the main thread: `found` with a newer version, then
+/// `done` either way.
+pub fn check_now(found: fn(String), done: fn()) {
+    thread::spawn(move || {
+        let version = newer();
+        DispatchQueue::main().exec_async(move || {
+            if let Some(version) = version {
+                found(version);
+            }
+            done();
+        });
+    });
+}
+
 fn newer() -> Option<String> {
     let output = Command::new(cli()?)
         .args(["update", "--check"])
         .output()
         .ok()?;
+    if let Ok(mut last) = LAST_CHECK.lock() {
+        *last = Some(SystemTime::now());
+    }
     let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (output.status.success() && !version.is_empty()).then_some(version)
 }
@@ -81,6 +106,6 @@ pub fn open_notes(version: &str) {
     });
 }
 
-fn cli() -> Option<PathBuf> {
+pub fn cli() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_file_name("peal"))
 }

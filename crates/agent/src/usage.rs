@@ -10,17 +10,10 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
+use crate::config::Warnings;
+
 /// Older than this, the numbers go grey and nothing warns from them.
 const FRESH_FOR: i64 = 60 * 60;
-/// The session ring turns clay here, as the context ring does.
-pub const HOT: f64 = 0.8;
-const SESSION_WARN: f64 = 90.0;
-const WEEK_WARN: [f64; 2] = [75.0, 90.0];
-/// The pace only counts once this much of the week is used, so a busy
-/// Monday doesn't sound like the week running out.
-const PACE_FROM: f64 = 50.0;
-/// And only when it would run out this long before the reset.
-const PACE_EARLY: i64 = 12 * 60 * 60;
 const WEEK: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -262,7 +255,7 @@ pub fn view(usage: &Usage, clock: Clock, trouble: Option<Trouble>) -> UsageView 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    Session,
+    Session(u8),
     Week(u8),
     Pace,
 }
@@ -296,61 +289,60 @@ pub struct Warning {
     pub body: String,
 }
 
-/// What a fresh reading should say, once per window: the session at 90%;
-/// the week at 75% and at 90%; and the week's pace, when it would run out
-/// well before it resets. Old numbers say nothing. One reading says one
-/// thing, since a second arrival would replace the first: the session
-/// carries the week in its body.
-pub fn warning(
-    usage: &Usage,
-    clock: Clock,
-    warned: &mut Warned,
-    session_on: bool,
-    week_on: bool,
-) -> Option<Warning> {
+/// What a fresh reading should say, once per window: each of the
+/// session's and the week's thresholds as it's crossed, and the week's
+/// pace, when it would run out well before it resets. Old numbers say
+/// nothing. One reading says one thing, since a second arrival would
+/// replace the first: the session carries the week in its body.
+pub fn warning(usage: &Usage, clock: Clock, warned: &mut Warned, at: &Warnings) -> Option<Warning> {
     if clock.now - usage.fetched >= FRESH_FOR {
         return None;
     }
     warned.0.retain(|(_, resets)| *resets > clock.now);
     let live = |w: Option<Window>| w.filter(|w| w.resets > clock.now);
-    let week = live(usage.week).filter(|_| week_on);
-    let pace = week
-        .and_then(|w| run_out(w, clock.now))
-        .map(|at| when(at, clock));
-    let crossed = week.and_then(|w| {
-        WEEK_WARN
+    // The highest threshold reached, unless it was already said.
+    let crossed = |w: Window, limits: &[u8], step: fn(u8) -> Step| {
+        limits
             .iter()
-            .rev()
-            .find(|limit| w.used >= **limit)
-            .map(|limit| *limit as u8)
-            .filter(|limit| !warned.has(Step::Week(*limit), w.resets))
-    });
+            .copied()
+            .filter(|limit| w.used >= f64::from(*limit))
+            .max()
+            .filter(|limit| !warned.has(step(*limit), w.resets))
+    };
+    let week = live(usage.week);
+    let pace = week
+        .filter(|_| at.pace)
+        .and_then(|w| run_out(w, clock.now, at))
+        .map(|at| when(at, clock));
+    let week_crossed = week.and_then(|w| crossed(w, &at.week, Step::Week));
     let pace_new = week.is_some_and(|w| pace.is_some() && !warned.has(Step::Pace, w.resets));
     let session = live(usage.session)
-        .filter(|w| session_on && w.used >= SESSION_WARN && !warned.has(Step::Session, w.resets));
-    if session.is_none() && crossed.is_none() && !pace_new {
+        .and_then(|w| crossed(w, &at.session, Step::Session).map(|limit| (w, limit)));
+    if session.is_none() && week_crossed.is_none() && !pace_new {
         return None;
     }
+    // Past 90 there's no 75 left to hear about.
+    let below = |limits: &[u8], crossed: u8| -> Vec<u8> {
+        limits.iter().copied().filter(|l| *l <= crossed).collect()
+    };
     if let Some(w) = week {
-        // Past 90 there's no 75 left to hear about.
-        for step in WEEK_WARN
-            .iter()
-            .filter(|l| crossed.is_some_and(|c| **l as u8 <= c))
-        {
-            warned.note(Step::Week(*step as u8), w.resets);
+        for limit in week_crossed.map_or(vec![], |c| below(&at.week, c)) {
+            warned.note(Step::Week(limit), w.resets);
         }
         if pace.is_some() {
             warned.note(Step::Pace, w.resets);
         }
     }
-    if let Some(s) = session {
-        warned.note(Step::Session, s.resets);
+    if let Some((s, limit)) = session {
+        for limit in below(&at.session, limit) {
+            warned.note(Step::Session(limit), s.resets);
+        }
         let title = format!(
             "Session at {}% · resets in {}",
             s.used.round(),
             duration(s.resets - clock.now)
         );
-        let body = match (live(usage.week), &pace) {
+        let body = match (week, &pace) {
             (Some(w), Some(pace)) => format!("Week at {}% · runs out {pace}", w.used.round()),
             (Some(w), None) => format!("The week is at {}%", w.used.round()),
             (None, _) => "Claude Code pauses when it's used up".into(),
@@ -373,15 +365,16 @@ pub fn warning(
 }
 
 /// When the week runs out at the rate it has been used, if that is well
-/// before it resets.
-fn run_out(week: Window, now: i64) -> Option<i64> {
+/// before it resets. Only past the pace's starting point, so a busy Monday
+/// doesn't sound like the week running out.
+fn run_out(week: Window, now: i64, at: &Warnings) -> Option<i64> {
     let elapsed = WEEK - (week.resets - now);
-    if week.used < PACE_FROM || elapsed <= 0 || week.used >= 100.0 {
+    if week.used < f64::from(at.pace_from) || elapsed <= 0 || week.used >= 100.0 {
         return None;
     }
     let per_second = week.used / elapsed as f64;
-    let at = now + ((100.0 - week.used) / per_second) as i64;
-    (at < week.resets - PACE_EARLY).then_some(at)
+    let at_end = now + ((100.0 - week.used) / per_second) as i64;
+    (at_end < week.resets - i64::from(at.pace_hours_early) * 3600).then_some(at_end)
 }
 
 /// `38 min`, `1 h 12 min`, `3 h`.
@@ -400,7 +393,7 @@ fn local(at: i64, clock: Clock) -> (i64, i64) {
     (local.div_euclid(86_400), local.rem_euclid(86_400))
 }
 
-fn time_of_day(at: i64, clock: Clock) -> String {
+pub fn time_of_day(at: i64, clock: Clock) -> String {
     let (_, secs) = local(at, clock);
     format!("{:02}:{:02}", secs / 3600, secs / 60 % 60)
 }
@@ -592,11 +585,48 @@ mod tests {
         );
     }
 
+    /// The default thresholds, with the session's or the week's turned off.
+    fn on(session: bool, week: bool) -> Warnings {
+        let mut at = Warnings::default();
+        if !session {
+            at.session.clear();
+        }
+        if !week {
+            at.week.clear();
+            at.pace = false;
+        }
+        at
+    }
+
+    #[test]
+    fn thresholds_come_from_the_settings_and_each_says_once() {
+        let at = Warnings {
+            session: vec![50, 80],
+            ..Warnings::default()
+        };
+        let mut warned = Warned::default();
+        let at_55 = usage(55.0, 0.0, 5 * 86_400);
+        assert!(warning(&at_55, clock(NOW), &mut warned, &at).is_some());
+        assert!(warning(&at_55, clock(NOW), &mut warned, &at).is_none());
+        let at_85 = usage(85.0, 0.0, 5 * 86_400);
+        assert!(warning(&at_85, clock(NOW), &mut warned, &at).is_some());
+        assert!(warning(&at_85, clock(NOW), &mut warned, &at).is_none());
+        // Off: nothing, however high.
+        let none = Warnings {
+            session: vec![],
+            week: vec![],
+            pace: false,
+            ..Warnings::default()
+        };
+        let at_99 = usage(99.0, 99.0, 86_400);
+        assert!(warning(&at_99, clock(NOW), &mut Warned::default(), &none).is_none());
+    }
+
     #[test]
     fn the_session_warns_once_at_90() {
         let mut warned = Warned::default();
         let at_91 = usage(91.0, 84.0, 5 * 86_400);
-        let first = warning(&at_91, clock(NOW), &mut warned, true, false);
+        let first = warning(&at_91, clock(NOW), &mut warned, &on(true, false));
         assert_eq!(
             first,
             Some(Warning {
@@ -604,18 +634,25 @@ mod tests {
                 body: "The week is at 84%".into(),
             })
         );
-        assert!(warning(&at_91, clock(NOW), &mut warned, true, false).is_none());
+        assert!(warning(&at_91, clock(NOW), &mut warned, &on(true, false)).is_none());
         assert!(
             warning(
                 &usage(89.0, 0.0, 86_400),
                 clock(NOW),
                 &mut Warned::default(),
-                true,
-                true
+                &on(true, true)
             )
             .is_none()
         );
-        assert!(warning(&at_91, clock(NOW), &mut Warned::default(), false, false).is_none());
+        assert!(
+            warning(
+                &at_91,
+                clock(NOW),
+                &mut Warned::default(),
+                &on(false, false)
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -624,18 +661,18 @@ mod tests {
         // 86% used with 70% of the week gone: at that rate it's gone in
         // under a day, two days before the reset.
         let ahead = usage(20.0, 86.0, (WEEK as f64 * 0.3) as i64);
-        let first = warning(&ahead, clock(NOW), &mut warned, true, true);
+        let first = warning(&ahead, clock(NOW), &mut warned, &on(true, true));
         let first = first.unwrap();
         assert_eq!(first.title, "Week at 86% · resets Monday 21:24");
         assert_eq!(first.body, "At this pace it runs out tomorrow afternoon");
-        assert!(warning(&ahead, clock(NOW), &mut warned, true, true).is_none());
+        assert!(warning(&ahead, clock(NOW), &mut warned, &on(true, true)).is_none());
         let later = usage(20.0, 91.0, (WEEK as f64 * 0.3) as i64);
-        let second = warning(&later, clock(NOW), &mut warned, true, true);
+        let second = warning(&later, clock(NOW), &mut warned, &on(true, true));
         assert!(second.unwrap().title.starts_with("Week at 91%"));
 
         // On pace: 76% with most of the week gone says 75 once, no pace.
         let even = usage(30.0, 76.0, 86_400);
-        let said = warning(&even, clock(NOW), &mut Warned::default(), true, true);
+        let said = warning(&even, clock(NOW), &mut Warned::default(), &on(true, true));
         assert_eq!(said.unwrap().body, "This session is at 30%");
     }
 
@@ -643,7 +680,7 @@ mod tests {
     fn the_pace_alone_warns_before_75() {
         // 60% used on day two of the week.
         let early = usage(0.0, 60.0, 5 * 86_400);
-        let said = warning(&early, clock(NOW), &mut Warned::default(), true, true);
+        let said = warning(&early, clock(NOW), &mut Warned::default(), &on(true, true));
         assert_eq!(
             said.unwrap().body,
             "At this pace it runs out tomorrow night"
@@ -654,7 +691,8 @@ mod tests {
                     used: 40.0,
                     resets: NOW + 86_400
                 },
-                NOW
+                NOW,
+                &Warnings::default()
             ),
             None
         );
@@ -664,27 +702,33 @@ mod tests {
     fn the_session_and_week_crossing_together_say_one_thing() {
         let mut warned = Warned::default();
         let both = usage(93.0, 86.0, (WEEK as f64 * 0.3) as i64);
-        let said = warning(&both, clock(NOW), &mut warned, true, true).unwrap();
+        let said = warning(&both, clock(NOW), &mut warned, &on(true, true)).unwrap();
         assert_eq!(said.title, "Session at 93% · resets in 38 min");
         assert_eq!(said.body, "Week at 86% · runs out tomorrow afternoon");
-        assert_eq!(warning(&both, clock(NOW), &mut warned, true, true), None);
+        assert_eq!(
+            warning(&both, clock(NOW), &mut warned, &on(true, true)),
+            None
+        );
     }
 
     #[test]
     fn a_reset_that_moves_a_second_between_fetches_is_the_same_window() {
         let mut warned = Warned::default();
         let mut at_91 = usage(91.0, 0.0, 5 * 86_400);
-        assert!(warning(&at_91, clock(NOW), &mut warned, true, true).is_some());
+        assert!(warning(&at_91, clock(NOW), &mut warned, &on(true, true)).is_some());
         at_91.session.as_mut().unwrap().resets += 1;
-        assert_eq!(warning(&at_91, clock(NOW), &mut warned, true, true), None);
+        assert_eq!(
+            warning(&at_91, clock(NOW), &mut warned, &on(true, true)),
+            None
+        );
         at_91.session.as_mut().unwrap().resets += 5 * 3600;
-        assert!(warning(&at_91, clock(NOW), &mut warned, true, true).is_some());
+        assert!(warning(&at_91, clock(NOW), &mut warned, &on(true, true)).is_some());
     }
 
     #[test]
     fn old_numbers_warn_about_nothing() {
         let mut old = usage(95.0, 95.0, 86_400);
         old.fetched = NOW - 2 * 3600;
-        assert!(warning(&old, clock(NOW), &mut Warned::default(), true, true).is_none());
+        assert!(warning(&old, clock(NOW), &mut Warned::default(), &on(true, true)).is_none());
     }
 }

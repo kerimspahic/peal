@@ -86,7 +86,7 @@ const HARDWARE: Palette = Palette {
     used_up: 0xFF453A,
     allow: Paint::Fill(solid(0xF5F5F7)),
     allow_text: 0x000000,
-    button_radius: None,
+    button_radius: Some(8.0),
     mono: false,
     glass: false,
 };

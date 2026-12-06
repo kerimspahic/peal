@@ -11,7 +11,10 @@ use crate::claude::{Alert, Kind};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
     Claude,
+    /// A terminal: commands and `peal notify`.
     Default,
+    /// Peal's own news: usage, updates, the battery.
+    Peal,
 }
 
 impl Glyph {
@@ -19,6 +22,7 @@ impl Glyph {
         match self {
             Glyph::Claude => "claude.png",
             Glyph::Default => "default.png",
+            Glyph::Peal => "peal.png",
         }
     }
 }
@@ -67,6 +71,9 @@ pub struct Banner {
     /// Filed in Notification Center without a banner or sound, for events the
     /// notch already announced.
     pub passive: bool,
+    /// A command that failed, or a limit near: its title goes clay, like
+    /// a request's.
+    pub clay: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,11 +91,15 @@ impl Banner {
     pub fn from_notify(notify: Notify) -> Self {
         Self {
             thread: format!("source-{}", notify.source),
-            origin: Origin::Script,
-            image: Some(Image::Glyph(if notify.source == "claude" {
-                Glyph::Claude
+            origin: if notify.source == "peal" {
+                Origin::Peal
             } else {
-                Glyph::Default
+                Origin::Script
+            },
+            image: Some(Image::Glyph(match notify.source.as_str() {
+                "claude" => Glyph::Claude,
+                "peal" => Glyph::Peal,
+                _ => Glyph::Default,
             })),
             title: notify.title,
             subtitle: notify.subtitle,
@@ -96,12 +107,23 @@ impl Banner {
             sound: Sound::Default,
             activate: None,
             passive: false,
+            clay: false,
         }
     }
 
     /// The second line of an arrival in the notch or the pill, which has room
     /// for one line under the title. Line breaks show as ↵ rather than
     /// hiding everything after the first.
+    /// Something needs you, or failed: the only arrivals whose title is
+    /// clay.
+    pub fn urgent(&self) -> bool {
+        self.clay
+            || matches!(
+                self.origin,
+                Origin::Claude(Kind::Approval | Kind::Question | Kind::Waiting)
+            )
+    }
+
     pub fn line(&self) -> String {
         [self.subtitle.as_deref(), self.body.as_deref()]
             .into_iter()
@@ -142,6 +164,7 @@ impl Banner {
                 tty: None,
             }),
             passive: false,
+            clay: false,
         }
     }
 }
@@ -176,6 +199,7 @@ impl Banner {
                 (false, _) => Sound::Named("Basso"),
             },
             image: Some(Image::Glyph(Glyph::Default)),
+            clay: !passed,
             activate: done.host.map(|bundle_id| Activate {
                 bundle_id,
                 folder: done.cwd,

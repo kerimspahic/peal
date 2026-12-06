@@ -82,7 +82,8 @@ struct App {
     /// Dispatched runs, newest first, as the history file keeps them.
     runs: Vec<dispatch::Run>,
     /// The battery warnings already given this discharge.
-    warned_low: bool,
+    /// The lowest battery warning given this discharge.
+    warned_battery: Option<u8>,
     warned_floor: bool,
     /// The account's usage: the newer of Claude Code's cache and Peal's
     /// own fetch.
@@ -140,7 +141,7 @@ fn main() {
                 run
             })
             .collect(),
-        warned_low: false,
+        warned_battery: None,
         warned_floor: false,
         usage: None,
         usage_watch: usage::path().map(|path| watch::Watch::new(&path, usage_changed)),
@@ -154,6 +155,7 @@ fn main() {
     read_usage(Duration::ZERO);
     with_app(|app| {
         app.store.set_power(power::read());
+        app.store.set_lid_floor(app.config.warnings.lid_floor());
         app.store.set_runs(app.runs.clone());
     });
     // A crash or a restart can leave lid-closed sleep off for good; nothing
@@ -224,10 +226,18 @@ fn update_found(version: String) {
             Banner::from_notify(peal_proto::Notify {
                 source: "peal".into(),
                 title: format!("Peal {version} is out"),
-                subtitle: Some("Update from the settings, behind the gear".into()),
+                subtitle: Some("Update in Settings › About".into()),
                 body: None,
             }),
         );
+    });
+}
+
+fn update_checked() {
+    with_app(|app| {
+        if let Some(notch) = &mut app.notch {
+            notch.update_checked();
+        }
     });
 }
 
@@ -302,6 +312,7 @@ fn set_config(app: &mut App, config: Config) {
         app.store.let_go_all();
     }
     hotkey::register(&config.shortcuts);
+    app.store.set_lid_floor(config.warnings.lid_floor());
     app.config = config;
     if let Some(notch) = &mut app.notch {
         notch.configure(&app.config);
@@ -433,8 +444,7 @@ fn take_usage(app: &mut App, usage: Option<usage::Usage>) {
             &usage,
             usage::Clock::local(),
             &mut app.usage_warned,
-            app.config.usage.session_warning,
-            app.config.usage.week_warning,
+            &app.config.warnings,
         )
     {
         let mut banner = Banner::from_notify(Notify {
@@ -444,6 +454,8 @@ fn take_usage(app: &mut App, usage: Option<usage::Usage>) {
             body: Some(warning.body),
         });
         banner.origin = banner::Origin::Peal;
+        banner.image = Some(banner::Image::Glyph(banner::Glyph::Peal));
+        banner.clay = true;
         announce_in(app, banner);
     }
 }
@@ -717,6 +729,7 @@ pub fn notch_event(event: notch::Event) {
             }),
             Some(notch::Effect::Update) => update::install(update_failed),
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),
+            Some(notch::Effect::CheckUpdate) => update::check_now(update_found, update_checked),
             Some(notch::Effect::Quit) => {
                 let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
                 NSApplication::sharedApplication(mtm).terminate(None);
@@ -744,8 +757,9 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
 }
 
 /// The charger came or went, or the charge moved. Keep awake on a battery
-/// that's running out says so once, at 10%, and once more at the floor,
-/// where the lid closing lets the Mac sleep again.
+/// that's running out says so once at each of the battery warnings, and
+/// once more at the lid floor, where the lid closing lets the Mac sleep
+/// again.
 fn power_changed() {
     with_app(|app| {
         let power = power::read();
@@ -753,38 +767,60 @@ fn power_changed() {
         let now = Instant::now();
         let draining = power.on_battery && app.store.awake(now).is_some();
         let percent = power.percent.unwrap_or(100);
-        if !power.on_battery || percent > 15 {
-            app.warned_low = false;
+        let warnings = &app.config.warnings;
+        let floor = warnings.lid_floor();
+        let highest = warnings
+            .battery
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(floor);
+        if !power.on_battery || percent > highest.saturating_add(5) {
+            app.warned_battery = None;
             app.warned_floor = false;
         }
-        let warning = if draining && percent <= store::LID_FLOOR && !app.warned_floor {
+        // The lowest threshold reached, if it's lower than any said yet.
+        let crossed = warnings
+            .battery
+            .iter()
+            .copied()
+            .filter(|at| percent <= *at)
+            .min()
+            .filter(|at| app.warned_battery.is_none_or(|said| *at < said));
+        let warning = if draining && percent <= floor && !app.warned_floor {
             app.warned_floor = true;
-            app.warned_low = true;
+            app.warned_battery = crossed.or(app.warned_battery);
             app.lid_applied.then(|| {
                 (
                     format!("Battery at {percent}%"),
-                    "Keep awake goes on, but a closed lid will sleep again",
+                    "Keep awake goes on, but a closed lid will sleep again".to_string(),
                 )
             })
-        } else if draining && percent <= 10 && !app.warned_low {
-            app.warned_low = true;
+        } else if let Some(at) = crossed.filter(|_| draining) {
+            app.warned_battery = Some(at);
             Some((
                 format!("Battery at {percent}%"),
-                "Not enough for a long session: plug in to keep it awake",
+                // Only the closed lid gives way at the floor; the rest
+                // stays awake.
+                if app.lid_applied {
+                    format!("Kept awake on battery · it sleeps at {floor}%")
+                } else {
+                    "Not enough for a long session: plug in to keep it awake".to_string()
+                },
             ))
         } else {
             None
         };
         if let Some((title, body)) = warning {
-            announce_in(
-                app,
-                Banner::from_notify(Notify {
-                    source: "peal".into(),
-                    title,
-                    subtitle: None,
-                    body: Some(body.into()),
-                }),
-            );
+            let mut banner = Banner::from_notify(Notify {
+                source: "peal".into(),
+                title,
+                subtitle: None,
+                body: Some(body),
+            });
+            banner.clay = true;
+            announce_in(app, banner);
         }
         refresh(app);
     });
@@ -884,12 +920,13 @@ fn announce_in(app: &mut App, mut banner: Banner) {
     {
         Route::Arrival(sound) => {
             notch::play(sound);
+            notch::speak(&banner);
             if let Some(notch) = app.notch.as_mut().filter(|_| surfaces.notch) {
                 notch.arrive(&banner);
             }
             if surfaces.pills {
                 for pill in &mut app.pills {
-                    pill.arrive(&banner);
+                    pill.arrive(&banner, app.config.arrivals.time(banner.origin, true));
                 }
             }
         }

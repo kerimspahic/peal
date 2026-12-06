@@ -18,20 +18,23 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSBackingStoreType,
-    NSBezelStyle, NSBitmapImageFileType, NSBitmapImageRep, NSButton, NSColor, NSControl,
-    NSControlSize, NSControlStateValueOff, NSControlStateValueOn, NSDragOperation,
-    NSDraggingContext, NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource,
-    NSEvent, NSEventType, NSFilePromiseReceiver, NSFocusRingType, NSFont, NSFontAttributeName,
-    NSFontWeightBold, NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName,
-    NSGlassEffectView, NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView,
-    NSLineBreakMode, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSPasteboard,
-    NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString,
-    NSPasteboardTypeTIFF, NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting,
-    NSPopUpButton, NSResponder, NSScreen, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSSound, NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow, NSWindowCollectionBehavior,
-    NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
+    NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
+    NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
+    NSAccessibilityPriorityLevel, NSAppearance, NSAppearanceCustomization,
+    NSAppearanceNameDarkAqua, NSApplication, NSBackingStoreType, NSBitmapImageFileType,
+    NSBitmapImageRep, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlSize,
+    NSControlStateValueOff, NSControlStateValueOn, NSDragOperation, NSDraggingContext,
+    NSDraggingInfo, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventType,
+    NSFilePromiseReceiver, NSFocusRingType, NSFont, NSFontAttributeName, NSFontWeightBold,
+    NSFontWeightRegular, NSFontWeightSemibold, NSForegroundColorAttributeName, NSGlassEffectView,
+    NSImage, NSImageScaling, NSImageSymbolConfiguration, NSImageView, NSLineBreakMode,
+    NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSPasteboard, NSPasteboardItem,
+    NSPasteboardTypeFileURL, NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSPasteboardURLReadingFileURLsOnlyKey, NSPasteboardWriting, NSPopUpButton, NSResponder,
+    NSScreen, NSScrollView, NSScrollerStyle, NSSegmentSwitchTracking, NSSegmentedControl, NSSound,
+    NSStringDrawing, NSSwitch, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWorkspace,
 };
 use objc2_core_foundation::{CFRetained, CFType, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath, CGPath};
@@ -42,7 +45,7 @@ use objc2_foundation::{
 use objc2_quartz_core::{
     CABasicAnimation, CACurrentMediaTime, CALayer, CAMediaTiming, CAMediaTimingFunction,
     CAShapeLayer, CASpringAnimation, CATextLayer, CATransaction, CATransform3D, CATransition,
-    NSValueCATransform3DAdditions, kCAAlignmentCenter, kCAAlignmentLeft, kCACornerCurveContinuous,
+    NSValueCATransform3DAdditions, kCAAlignmentLeft, kCACornerCurveContinuous,
     kCAFillModeBackwards, kCAGravityResizeAspect, kCAGravityResizeAspectFill, kCALineCapRound,
     kCALineJoinRound, kCAMediaTimingFunctionEaseInEaseOut, kCAMediaTimingFunctionEaseOut,
     kCAMediaTimingFunctionLinear, kCATransitionFromBottom, kCATransitionFromTop, kCATransitionPush,
@@ -50,11 +53,13 @@ use objc2_quartz_core::{
 
 use peal_proto::Decision;
 
-use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
+use crate::banner::{Activate, Banner, Glyph, Image, Sound};
 use crate::claude::{self, Ask, Kind, TodoState};
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
-use crate::panel_view::{self, AlikeView, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
+use crate::panel_view::{
+    self, ApprovalView, Drawer, Group, MusicView, PanelView, RowView, Tab, Tone,
+};
 use crate::shelf::{self, Shelf};
 use crate::store::{
     AwakeRow, KeepAwake, Left, Lid, NotchModel, PanelModel, Right, SessionRow, SessionState, Status,
@@ -96,11 +101,26 @@ const SLIDE: f64 = 8.0;
 const PANEL_WIDTH: CGFloat = 580.0;
 const PANEL_RADIUS: CGFloat = 26.0;
 /// A session row before its command and buttons: name, title and status.
-const ROW_HEAD: CGFloat = 58.0;
-const COMPACT_ROW: CGFloat = 38.0;
+const ROW_HEAD: CGFloat = 54.0;
+/// A row's quiet third line.
+const QUIET_LINE: CGFloat = 16.0;
+const COMPACT_ROW: CGFloat = 30.0;
 const COMPACT_GAP: CGFloat = 6.0;
-/// Under a request that can't be undone: what it would lose.
-const LOSES_LINE: CGFloat = 20.0;
+const ROW_GAP: CGFloat = 8.0;
+const GROUP_HEAD: CGFloat = 26.0;
+const MORE_ROW: CGFloat = 28.0;
+const KEYS_ROW: CGFloat = 24.0;
+const GLYPH: CGFloat = 28.0;
+/// Where a row's text starts, past its glyph.
+const TEXT_X: CGFloat = 50.0;
+/// The moon and the arrow.
+const ACT: CGFloat = 28.0;
+/// Inside a request's box.
+const BOX_PAD: CGFloat = 8.0;
+const BOX_LINE: CGFloat = 15.0;
+const LANE_MAX: CGFloat = 110.0;
+/// A run's buttons under its head.
+const RUN_BAR: CGFloat = 34.0;
 /// The model and subagent chips beside a row's name.
 const CHIP_HEIGHT: CGFloat = 18.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
@@ -158,15 +178,10 @@ const SHELF_ROW: CGFloat = 44.0;
 
 const ART_PLACEHOLDER: u32 = 0x23272F;
 const QUESTION: u32 = 0xF2C14E;
-
-/// How long an arrival stays down. A finished session is news, not a
-/// question, so it goes quickly; anything that may need you stays longer.
-pub fn arrival_time(origin: Origin) -> Duration {
-    match origin {
-        Origin::Claude(Kind::Finished) => Duration::from_secs(2),
-        _ => Duration::from_secs(4),
-    }
-}
+/// A run started from Peal: the badge on its glyph and its branch chip.
+const RUN_BLUE: u32 = 0x3B82F6;
+const BRANCH_FILL: u32 = 0x16263F;
+const BRANCH_TEXT: u32 = 0x9EC1F7;
 
 const KEY_RETURN: u16 = 36;
 const KEY_1: u16 = 18;
@@ -210,11 +225,13 @@ pub enum Event {
     Dragging(bool),
     /// A little after a drag ended, once any drop on the notch is done.
     DragSettled,
+    /// The cursor has rested on something with a hint.
+    Hint(u64),
 }
 
 #[derive(Debug, Clone)]
 pub enum Action {
-    ShowClaude,
+    ShowSessions,
     ShowMusic,
     Close,
     /// The session the button was drawn for.
@@ -250,17 +267,20 @@ pub enum Action {
     Preview(usize),
     /// General, or Guard.
     SettingsPage(usize),
+    /// Add Peal's lines to zsh, or take them out.
+    Shell(bool),
+    ShellChanged,
     /// A lane, and the rule picked for it.
     Guard(usize, usize),
     Reveal,
     Quit,
     Update,
+    CheckUpdate,
     ReleaseNotes,
+    /// + New: the form in the drawer, opened or closed.
     ShowNew,
     /// A project chip, by its place in the list.
     DispatchProject(usize),
-    /// A saved prompt, put in the field.
-    DispatchPreset(String),
     DispatchMode(usize),
     DispatchWorktree,
     DispatchStart,
@@ -274,15 +294,128 @@ pub enum Action {
     ShelfCopy(u64),
     ShelfReveal(u64),
     ShelfRemove(u64),
-    /// A row's helpers chip, opened or closed.
-    ToggleHelpers(String),
     /// A row's moon: wake me on it, or off.
     Wake(String),
     StopWake,
+    /// The wake me chip: its drawer, opened or closed.
+    WakeDrawer,
+    /// "+N more": every working and finished row, or a screenful again.
+    ShowAll,
     SlowAfter(usize),
     /// The programs never reported, as typed.
     Ignore(String),
+    /// An Alerts picker, by its tag, and the segments now selected.
+    Alert(usize, Vec<usize>),
 }
+
+/// The Alerts page's pickers: what each holds, what it offers, and how a
+/// choice reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlertPicker {
+    Seconds,
+    FinishedSeconds,
+    PillSeconds,
+    Session,
+    Week,
+    Battery,
+    LidSleepsAt,
+    ClayAt,
+}
+
+impl AlertPicker {
+    const ALL: [AlertPicker; 8] = [
+        AlertPicker::Seconds,
+        AlertPicker::FinishedSeconds,
+        AlertPicker::PillSeconds,
+        AlertPicker::Session,
+        AlertPicker::Week,
+        AlertPicker::Battery,
+        AlertPicker::LidSleepsAt,
+        AlertPicker::ClayAt,
+    ];
+
+    /// Several can be on at once, or none, which is off.
+    fn multi(self) -> bool {
+        matches!(
+            self,
+            AlertPicker::Session | AlertPicker::Week | AlertPicker::Battery
+        )
+    }
+
+    /// What it holds now, in the file's terms.
+    fn current(self, config: &Config) -> Vec<f64> {
+        let (a, w) = (&config.arrivals, &config.warnings);
+        let percents = |at: &[u8]| at.iter().map(|p| f64::from(*p)).collect();
+        match self {
+            AlertPicker::Seconds => vec![a.seconds],
+            AlertPicker::FinishedSeconds => vec![a.finished_seconds],
+            AlertPicker::PillSeconds => vec![a.pill_seconds],
+            AlertPicker::Session => percents(&w.session),
+            AlertPicker::Week => percents(&w.week),
+            AlertPicker::Battery => percents(&w.battery),
+            AlertPicker::LidSleepsAt => vec![f64::from(w.lid_sleeps_at)],
+            AlertPicker::ClayAt => vec![f64::from(w.clay_at)],
+        }
+    }
+
+    /// The segments: Settings' choices, and any other value the file holds,
+    /// so an edit by hand shows rather than vanishing.
+    fn choices(self, config: &Config) -> Vec<f64> {
+        let percents = |at: &[u8]| at.iter().map(|p| f64::from(*p)).collect::<Vec<_>>();
+        let mut choices = match self {
+            AlertPicker::Seconds | AlertPicker::PillSeconds => config::ARRIVAL_SECONDS.to_vec(),
+            AlertPicker::FinishedSeconds => config::FINISHED_SECONDS.to_vec(),
+            AlertPicker::Session => percents(&config::SESSION_AT),
+            AlertPicker::Week => percents(&config::WEEK_AT),
+            AlertPicker::Battery => percents(&config::BATTERY_AT),
+            AlertPicker::LidSleepsAt => percents(&config::LID_AT),
+            AlertPicker::ClayAt => percents(&config::CLAY_AT),
+        };
+        for value in self.current(config) {
+            if value.is_finite() && !choices.contains(&value) {
+                choices.push(value);
+            }
+        }
+        choices.sort_by(|a, b| a.total_cmp(b));
+        // A battery runs down: the first warning is the highest.
+        if self == AlertPicker::Battery {
+            choices.reverse();
+        }
+        choices
+    }
+
+    fn label(self, value: f64) -> String {
+        match self {
+            AlertPicker::Seconds | AlertPicker::FinishedSeconds | AlertPicker::PillSeconds => {
+                format!("{value} s")
+            }
+            _ => format!("{value}%"),
+        }
+    }
+
+    fn change(self, picked: Vec<f64>) -> Option<config::Alert> {
+        use config::Alert;
+        let one = picked.first().copied();
+        let percents = || picked.iter().map(|p| *p as u8).collect::<Vec<_>>();
+        Some(match self {
+            AlertPicker::Seconds => Alert::Seconds(one?),
+            AlertPicker::FinishedSeconds => Alert::FinishedSeconds(one?),
+            AlertPicker::PillSeconds => Alert::PillSeconds(one?),
+            AlertPicker::Session => Alert::Session(percents()),
+            AlertPicker::Week => Alert::Week(percents()),
+            AlertPicker::Battery => Alert::Battery(percents()),
+            AlertPicker::LidSleepsAt => Alert::LidSleepsAt(one? as u8),
+            AlertPicker::ClayAt => Alert::ClayAt(one? as u8),
+        })
+    }
+}
+
+/// A settings row: its title, quiet line, control, and what it does.
+type ControlRow<'a> = (&'a str, &'a str, Retained<NSView>, &'a str);
+
+/// Settings' pages, in the order of their tabs.
+const SETTINGS_PAGES: [&str; 6] = ["General", "Claude", "Alerts", "Guard", "Commands", "About"];
+const ABOUT_PAGE: usize = 5;
 
 /// What a dispatched run's buttons do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -310,6 +443,8 @@ pub enum Effect {
     Quit,
     Update,
     ReleaseNotes(String),
+    /// Look for a newer release now.
+    CheckUpdate,
     KeepAwake(Option<KeepAwake>),
     AddAwake(Duration),
     Lid(Lid),
@@ -337,7 +472,7 @@ const SOUND_KINDS: [Kind; 5] = [
     Kind::Subagent,
 ];
 const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
-const NO_NOTCH: [NoNotch; 2] = [NoNotch::Pill, NoNotch::Banners];
+const NO_NOTCH: [NoNotch; 3] = [NoNotch::Pill, NoNotch::Banners, NoNotch::Off];
 const ACCENTS: [Accent; 2] = [Accent::Theme, Accent::System];
 
 /// The choices a lane offers, in segment order. What can't be undone is
@@ -636,6 +771,15 @@ define_class!(
             }
         }
 
+        #[unsafe(method(copyPath:))]
+        fn copy_path(&self, _sender: Option<&AnyObject>) {
+            if let Some((_, _, path)) = shelf_item(self) {
+                let pasteboard = NSPasteboard::generalPasteboard();
+                pasteboard.clearContents();
+                pasteboard.setString_forType(&NSString::from_str(&path.to_string_lossy()), unsafe { NSPasteboardTypeString });
+            }
+        }
+
         #[unsafe(method(revealItem:))]
         fn reveal_item(&self, _sender: Option<&AnyObject>) {
             if let Some((id, _, _)) = shelf_item(self) {
@@ -682,10 +826,25 @@ define_class!(
     impl PealRowView {
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
-            let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
-            if let Some(id) = id {
-                crate::notch_event(Event::Action(Action::Row(id.to_string())));
-            }
+            self.press();
+        }
+
+        // A group VoiceOver reads as one sentence and enters for the
+        // buttons inside; pressing it does what a click on the row does.
+        #[unsafe(method(isAccessibilityElement))]
+        fn is_accessibility_element(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(accessibilityRole))]
+        fn accessibility_role(&self) -> *const NSString {
+            ns_string!("AXGroup")
+        }
+
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            self.press();
+            true
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
@@ -694,6 +853,15 @@ define_class!(
         }
     }
 );
+
+impl PealRowView {
+    fn press(&self) {
+        let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
+        if let Some(id) = id {
+            crate::notch_event(Event::Action(Action::Row(id.to_string())));
+        }
+    }
+}
 
 define_class!(
     /// The target of every button in the panel.
@@ -705,9 +873,17 @@ define_class!(
     unsafe impl NSObjectProtocol for Actions {}
 
     impl Actions {
-        #[unsafe(method(showClaude:))]
-        fn show_claude(&self, _sender: &AnyObject) {
-            crate::notch_event(Event::Action(Action::ShowClaude));
+        #[unsafe(method(showSessions:))]
+        fn show_sessions(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowSessions));
+        }
+        #[unsafe(method(wakeDrawer:))]
+        fn wake_drawer(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::WakeDrawer));
+        }
+        #[unsafe(method(showAll:))]
+        fn show_all(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::ShowAll));
         }
         #[unsafe(method(showMusic:))]
         fn show_music(&self, _sender: &AnyObject) {
@@ -816,12 +992,6 @@ define_class!(
         fn show_shelf(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::ShowShelf));
         }
-        #[unsafe(method(toggleHelpers:))]
-        fn toggle_helpers(&self, sender: &NSButton) {
-            if let Some((session, _)) = drawn_for(sender) {
-                crate::notch_event(Event::Action(Action::ToggleHelpers(session)));
-            }
-        }
         #[unsafe(method(wakeMe:))]
         fn wake_me(&self, sender: &NSButton) {
             if let Some((session, _)) = drawn_for(sender) {
@@ -845,12 +1015,6 @@ define_class!(
             if let Some(index) = drawn_for(sender).and_then(|(index, _)| index.parse().ok()) {
                 crate::notch_event(Event::Action(Action::DispatchProject(index)));
             }
-        }
-        #[unsafe(method(dispatchPreset:))]
-        fn dispatch_preset(&self, sender: &NSButton) {
-            crate::notch_event(Event::Action(Action::DispatchPreset(
-                sender.title().to_string(),
-            )));
         }
         #[unsafe(method(dispatchMode:))]
         fn dispatch_mode(&self, sender: &NSButton) {
@@ -898,7 +1062,7 @@ define_class!(
         }
         #[unsafe(method(doneSettings:))]
         fn done_settings(&self, _sender: &AnyObject) {
-            crate::notch_event(Event::Action(Action::ShowClaude));
+            crate::notch_event(Event::Action(Action::ShowSessions));
         }
         #[unsafe(method(toggle:))]
         fn toggle(&self, sender: &NSSwitch) {
@@ -930,8 +1094,16 @@ define_class!(
             crate::notch_event(Event::Action(Action::Accent(sender.selectedSegment().max(0) as usize)));
         }
         #[unsafe(method(pickSettingsPage:))]
-        fn pick_settings_page(&self, sender: &NSSegmentedControl) {
-            crate::notch_event(Event::Action(Action::SettingsPage(sender.selectedSegment().max(0) as usize)));
+        fn pick_settings_page(&self, sender: &NSControl) {
+            crate::notch_event(Event::Action(Action::SettingsPage(sender.tag().max(0) as usize)));
+        }
+        #[unsafe(method(addShell:))]
+        fn add_shell(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Shell(true)));
+        }
+        #[unsafe(method(removeShell:))]
+        fn remove_shell(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::Shell(false)));
         }
         #[unsafe(method(pickGuard:))]
         fn pick_guard(&self, sender: &NSSegmentedControl) {
@@ -939,6 +1111,14 @@ define_class!(
                 sender.tag().max(0) as usize,
                 sender.selectedSegment().max(0) as usize,
             )));
+        }
+        #[unsafe(method(pickAlert:))]
+        fn pick_alert(&self, sender: &NSSegmentedControl) {
+            let picked = (0..sender.segmentCount())
+                .filter(|i| sender.isSelectedForSegment(*i))
+                .map(|i| i as usize)
+                .collect();
+            crate::notch_event(Event::Action(Action::Alert(sender.tag().max(0) as usize, picked)));
         }
         #[unsafe(method(pickNoNotch:))]
         fn pick_no_notch(&self, sender: &NSSegmentedControl) {
@@ -971,6 +1151,10 @@ define_class!(
         #[unsafe(method(releaseNotes:))]
         fn release_notes(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::ReleaseNotes));
+        }
+        #[unsafe(method(checkUpdate:))]
+        fn check_update(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::CheckUpdate));
         }
     }
 );
@@ -1012,6 +1196,8 @@ struct StatusLayers {
     /// The working count, beside a waiting one.
     second: Retained<CATextLayer>,
     word: Retained<CATextLayer>,
+    /// The left wing's shelf count, beside the tray.
+    held: Retained<CATextLayer>,
 }
 
 impl StatusLayers {
@@ -1069,6 +1255,7 @@ pub struct Notch {
     palette: Palette,
     claude_glyph: Option<Retained<NSImage>>,
     default_glyph: Option<Retained<NSImage>>,
+    glyphs: Glyphs,
     top_center: CGPoint,
     notch_width: CGFloat,
     height: CGFloat,
@@ -1102,8 +1289,14 @@ pub struct Notch {
     selected: Option<(String, Option<u64>)>,
     /// The New session tab's form, kept while the panel redraws and closes.
     compose: Compose,
-    /// Keep awake's choices show under the tabs.
-    awake_strip: bool,
+    /// The view whose hint is pending or showing, and its timer's token.
+    hinted: Option<(usize, u64)>,
+    bubble: Option<Retained<NSView>>,
+    /// What shows in the slot under the tabs: usage, keep awake, wake me
+    /// or the New session form.
+    drawer: Option<Drawer>,
+    /// "+N more" was opened: every working and finished row shows.
+    all: bool,
     /// Keep awake, seen with the panel closed: a line on the right wing's
     /// bottom edge, or in a lip under an idle notch.
     awake_line: Retained<CALayer>,
@@ -1126,10 +1319,10 @@ pub struct Notch {
     update: Option<(String, bool)>,
     /// Why the last try to install it stopped.
     update_failed: Option<String>,
+    /// A check for a newer release is on its way.
+    checking: bool,
     /// The session whose row is open on its trail and plan.
     expanded: Option<String>,
-    /// The usage strip shows under the tabs.
-    usage_strip: bool,
     /// Where a click made while the panel opened was aimed, in the clip's
     /// coordinates once laid out.
     held_click: Option<CGPoint>,
@@ -1144,8 +1337,6 @@ pub struct Notch {
     wings_shown: bool,
     /// Each item's picture, read once.
     thumbs: RefCell<HashMap<u64, Retained<NSImage>>>,
-    /// Rows whose helpers chip is open.
-    helpers_open: Vec<String>,
 }
 
 impl Notch {
@@ -1308,6 +1499,7 @@ impl Notch {
             palette: theme::palette(Default::default(), has_glass()),
             claude_glyph: glyph("claude.png"),
             default_glyph: glyph("default.png"),
+            glyphs: Glyphs::load(resources),
             top_center,
             notch_width,
             height,
@@ -1332,23 +1524,25 @@ impl Notch {
             too_long: Vec::new(),
             scrolled: Vec::new(),
             answering: Vec::new(),
-            awake_strip: false,
+            drawer: None,
+            all: false,
+            hinted: None,
+            bubble: None,
             awake_line,
             compose: Compose::default(),
             keyboard: false,
             config: Config::default(),
             settings_page: 0,
+            checking: false,
             update: None,
             update_failed: None,
             expanded: None,
-            usage_strip: false,
             held_click: None,
             shelf: Shelf::load(),
             drop_hover: false,
             sliver_drawn: None,
             wings_shown: false,
             thumbs: RefCell::default(),
-            helpers_open: Vec::new(),
         };
         let path = notch.path(body);
         notch.shape.setPath(Some(&path));
@@ -1376,6 +1570,7 @@ impl Notch {
             return;
         }
         self.config = config.clone();
+        self.shelf.set_limits(config.shelf);
         if self.mode == Mode::Closed && self.is_idle(self.body) {
             self.panel.setIgnoresMouseEvents(self.ignores_mouse(true));
         }
@@ -1386,7 +1581,16 @@ impl Notch {
     }
 
     /// A newer release turned up.
+    /// A check that was asked for is done, whatever it found.
+    pub fn update_checked(&mut self) {
+        self.checking = false;
+        if self.mode == Mode::Settings {
+            self.show_settings();
+        }
+    }
+
     pub fn offer_update(&mut self, version: String) {
+        self.checking = false;
         if self
             .update
             .as_ref()
@@ -1417,13 +1621,20 @@ impl Notch {
     /// The store changed: keep the latest, and redraw whatever is showing.
     pub fn render(&mut self, model: &NotchModel, panel: &PanelModel) {
         let awake_before = self.panel_model.awake.clone();
+        // Wake me opens its drawer as it starts; once it ends, the drawer
+        // has nothing to say.
+        match (&self.panel_model.wake, &panel.wake) {
+            (None, Some(_)) if self.drawer != Some(Drawer::New) => {
+                self.drawer = Some(Drawer::Wake);
+            }
+            (Some(_), None) if self.drawer == Some(Drawer::Wake) => self.drawer = None,
+            _ => {}
+        }
         self.panel_model = panel.clone();
         let model_changed = *model != self.model || awake_before.is_some() != panel.awake.is_some();
         self.model = model.clone();
         match self.mode {
             Mode::Closed if model_changed => self.show_closed(),
-            // The form keeps what you typed: only its own buttons redraw it.
-            Mode::Open(Tab::New) => {}
             Mode::Open(tab) => self.show_open(tab, false),
             _ => {}
         }
@@ -1440,8 +1651,13 @@ impl Notch {
             Event::Entered => {
                 self.inside = true;
                 self.hover = token();
+                if self.mode == Mode::Closed && self.shelf.transit().next().is_some() {
+                    self.show_closed();
+                }
             }
+            Event::Hint(token) => self.show_hint(token),
             Event::Moved => {
+                self.hover_hint();
                 if self.config.notch.open_on == OpenOn::Hover && self.can_open() {
                     self.open(None);
                 } else if self.mode == Mode::Arrival {
@@ -1449,6 +1665,7 @@ impl Notch {
                 }
             }
             Event::Exited => {
+                self.hide_hint();
                 self.inside = false;
                 self.hover = token();
                 let hover = self.hover;
@@ -1503,9 +1720,16 @@ impl Notch {
                     && !DRAGGING_OUT.get()
                     && self.is_open()
                     && self.mode != Mode::Settings
-                    && self.mode != Mode::Open(Tab::New)
+                    && !self.composing()
                 {
                     self.close();
+                } else if hover == self.hover
+                    && !self.inside
+                    && self.mode == Mode::Closed
+                    && self.sliver_drawn.is_some()
+                {
+                    // The sliver folds once the cursor has left it.
+                    self.show_closed();
                 }
             }
             Event::ArrivalDone(arrival) => {
@@ -1571,8 +1795,13 @@ impl Notch {
             .selection()
             .filter(|id| working.contains(id))
             .or_else(|| (working.len() == 1).then(|| working[0].clone()));
-        if pick.is_none() && !working.is_empty() && !self.keyboard {
-            self.open_for_keyboard();
+        if pick.is_none() && !working.is_empty() {
+            self.drawer = Some(Drawer::Wake);
+            if self.keyboard {
+                self.show_open(Tab::Sessions, true);
+            } else {
+                self.open_for_keyboard();
+            }
         }
         pick.map(|id| Effect::Wake(Some(id)))
     }
@@ -1694,11 +1923,11 @@ impl Notch {
         }
         self.arrival = token();
         self.mode = Mode::Arrival;
-        let hold = arrival_time(banner.origin);
+        let hold = self.config.arrivals.time(banner.origin, false);
         self.arrival_due = Instant::now() + hold;
         self.arrival_held = None;
         self.arrival_target = banner.activate.clone();
-        let picture = picture(banner, &self.claude_glyph, &self.default_glyph);
+        let picture = picture(banner, &self.glyphs);
         let body = Body {
             width: ARRIVAL_WIDTH,
             height: self.height + ARRIVAL_DEPTH,
@@ -1708,6 +1937,7 @@ impl Notch {
             body,
             &banner.title,
             &banner.line(),
+            banner.urgent(),
             picture.as_deref(),
             hold,
         );
@@ -1811,12 +2041,16 @@ impl Notch {
             if playing && !has_sessions {
                 Tab::Music
             } else {
-                Tab::Claude
+                Tab::Sessions
             }
         });
         let force = self.mode != Mode::Open(tab);
-        if self.mode == Mode::Settings || self.mode == Mode::Open(Tab::New) {
+        if self.mode == Mode::Settings || self.composing() {
             self.release_keyboard();
+        }
+        // The form goes with the tab you leave; the other drawers stay.
+        if self.drawer == Some(Drawer::New) {
+            self.drawer = None;
         }
         self.mode = Mode::Open(tab);
         self.show_open(tab, force);
@@ -1824,6 +2058,8 @@ impl Notch {
 
     fn close(&mut self) {
         self.mode = Mode::Closed;
+        self.drawer = None;
+        self.all = false;
         self.release_keyboard();
         self.show_closed();
     }
@@ -1833,9 +2069,14 @@ impl Notch {
     /// were in stays in front.
     fn open_for_keyboard(&mut self) {
         self.select(panel_view::first_selection(&self.panel_model));
-        self.mode = Mode::Open(Tab::Claude);
-        self.show_open(Tab::Claude, true);
+        self.mode = Mode::Open(Tab::Sessions);
         self.take_keyboard();
+        self.show_open(Tab::Sessions, true);
+    }
+
+    /// The New session form is in the drawer, and has the keyboard.
+    fn composing(&self) -> bool {
+        matches!(self.mode, Mode::Open(_)) && self.drawer == Some(Drawer::New)
     }
 
     /// The New session tab, with the keyboard in its field. The project list
@@ -1849,8 +2090,9 @@ impl Notch {
         if self.mode == Mode::Settings {
             self.release_keyboard();
         }
-        self.mode = Mode::Open(Tab::New);
-        self.show_open(Tab::New, true);
+        self.mode = Mode::Open(Tab::Sessions);
+        self.drawer = Some(Drawer::New);
+        self.show_open(Tab::Sessions, true);
         self.take_keyboard();
         self.focus_prompt();
     }
@@ -1918,16 +2160,16 @@ impl Notch {
 
     /// The open tab again, now: for what only the notch knows changed.
     fn redraw_open(&mut self) {
-        match self.mode {
-            Mode::Open(Tab::New) => self.redraw_new(),
-            Mode::Open(tab) => self.show_open(tab, true),
-            _ => {}
+        if let Mode::Open(tab) = self.mode {
+            self.show_open(tab, true)
+        }
+        if self.composing() {
+            self.focus_prompt();
         }
     }
 
     fn redraw_new(&mut self) {
-        self.show_open(Tab::New, true);
-        self.focus_prompt();
+        self.redraw_open();
     }
 
     /// How starting a dispatched session went. Started, it shows up in the
@@ -1939,13 +2181,15 @@ impl Notch {
                 if let Some(field) = &self.compose.prompt {
                     field.setStringValue(ns_string!(""));
                 }
-                if self.mode == Mode::Open(Tab::New) {
-                    self.open(Some(Tab::Claude));
+                if self.composing() {
+                    self.drawer = None;
+                    self.release_keyboard();
+                    self.redraw_open();
                 }
             }
             Err(error) => {
                 self.compose.error = Some(error);
-                if self.mode == Mode::Open(Tab::New) {
+                if self.composing() {
                     self.redraw_new();
                 }
             }
@@ -1987,20 +2231,38 @@ impl Notch {
             return None;
         }
         match code {
-            KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Claude) => {
+            KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Sessions) && !self.composing() => {
                 let next = match self.selection() {
-                    Some(selected) => {
-                        panel_view::step(&self.panel_model, &selected, code == KEY_UP)
-                    }
+                    Some(selected) => panel_view::step(
+                        &self.panel_model,
+                        &selected,
+                        code == KEY_UP,
+                        self.row_limits(),
+                    ),
                     None => panel_view::first_selection(&self.panel_model),
                 };
                 if next != self.selection() {
                     self.select(next);
-                    self.show_open(Tab::Claude, true);
+                    self.show_open(Tab::Sessions, true);
                 }
             }
             // Only the session the keyboard is on: if it was answered
             // elsewhere, Return does nothing until you pick another.
+            KEY_1 | KEY_2 | KEY_3 | KEY_4 if self.picking_wake() => {
+                let number = [KEY_1, KEY_2, KEY_3, KEY_4]
+                    .iter()
+                    .position(|&key| key == code)?
+                    + 1;
+                let id = self
+                    .shown
+                    .as_ref()?
+                    .rows
+                    .iter()
+                    .find(|row| row.pick == Some(number))?
+                    .id
+                    .clone();
+                return Some(Effect::Wake(Some(id)));
+            }
             KEY_1 | KEY_2 | KEY_3 | KEY_4 => {
                 let selected = self.selection()?;
                 let request = self.selected.as_ref()?.1?;
@@ -2023,7 +2285,7 @@ impl Notch {
                 let effect = self.answer(&selected, request, Decision::Allow);
                 // The model is from before the answer: the same session
                 // still waiting on another call counts too.
-                let more = panel_view::shown(&self.panel_model)
+                let more = panel_view::shown(&self.panel_model, self.row_limits())
                     .iter()
                     .any(|s| s.approval.is_some() && (s.id != selected || s.waits > 1));
                 if effect.is_some() && !more {
@@ -2038,8 +2300,9 @@ impl Notch {
 
     fn act(&mut self, action: Action) -> Option<Effect> {
         self.acted = Some(Instant::now());
+        self.hide_hint();
         match action {
-            Action::ShowClaude => self.open(Some(Tab::Claude)),
+            Action::ShowSessions => self.open(Some(Tab::Sessions)),
             Action::ShowMusic => self.open(Some(Tab::Music)),
             Action::Close => self.close(),
             Action::OpenSession(id) => {
@@ -2084,10 +2347,13 @@ impl Notch {
                 return (!members.is_empty()).then_some(Effect::AnswerAll(members));
             }
             Action::UsageMenu => {
-                self.usage_strip = !self.usage_strip;
-                self.awake_strip = false;
+                self.toggle_drawer(Drawer::Usage);
+                return (self.drawer == Some(Drawer::Usage)).then_some(Effect::FetchUsage);
+            }
+            Action::WakeDrawer => self.toggle_drawer(Drawer::Wake),
+            Action::ShowAll => {
+                self.all = !self.all;
                 self.redraw_open();
-                return self.usage_strip.then_some(Effect::FetchUsage);
             }
             Action::Allow(id, request) => return self.answer(&id, request, Decision::Allow),
             Action::AllowAlways(id, request) => {
@@ -2162,6 +2428,18 @@ impl Notch {
             Action::Settings => {
                 self.show_settings();
                 self.take_keyboard();
+                // A release shouldn't wait a day to show up where you look.
+                let stale = crate::update::last_checked()
+                    .is_none_or(|at| at.elapsed().unwrap_or_default() > UPDATE_RECHECK);
+                if stale && self.update.is_none() && !self.checking {
+                    self.checking = true;
+                    return Some(Effect::CheckUpdate);
+                }
+            }
+            Action::CheckUpdate => {
+                self.checking = true;
+                self.show_settings();
+                return Some(Effect::CheckUpdate);
             }
             Action::Toggle(index, on) => {
                 return self.change(Change::Switch(*Switch::ALL.get(index)?, on));
@@ -2178,9 +2456,39 @@ impl Notch {
                 return effect;
             }
             Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
+            Action::Alert(tag, picked) => {
+                let picker = *AlertPicker::ALL.get(tag)?;
+                let choices = picker.choices(&self.config);
+                let picked = picked
+                    .iter()
+                    .filter_map(|i| choices.get(*i).copied())
+                    .collect();
+                return self.change(Change::Alert(picker.change(picked)?));
+            }
             Action::SettingsPage(page) => {
-                self.settings_page = page.min(2);
+                self.settings_page = page.min(SETTINGS_PAGES.len() - 1);
                 self.show_settings();
+            }
+            Action::Shell(add) => {
+                let cli = crate::update::cli()?;
+                std::thread::spawn(move || {
+                    let _ = std::process::Command::new(cli)
+                        .arg(if add {
+                            "install-shell"
+                        } else {
+                            "uninstall-shell"
+                        })
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    DispatchQueue::main()
+                        .exec_async(|| crate::notch_event(Event::Action(Action::ShellChanged)));
+                });
+            }
+            Action::ShellChanged => {
+                if self.mode == Mode::Settings {
+                    self.show_settings();
+                }
             }
             Action::Guard(lane, choice) => {
                 let lane = *Lane::ALL.get(lane)?;
@@ -2202,16 +2510,14 @@ impl Notch {
             Action::ReleaseNotes => {
                 return Some(Effect::ReleaseNotes(self.update.as_ref()?.0.clone()));
             }
-            Action::ShowNew => self.open_new(),
-            Action::ShowShelf => self.open(Some(Tab::Shelf)),
-            Action::ToggleHelpers(id) => {
-                if let Some(at) = self.helpers_open.iter().position(|open| *open == id) {
-                    self.helpers_open.remove(at);
+            Action::ShowNew => {
+                if self.composing() {
+                    self.toggle_drawer(Drawer::New);
                 } else {
-                    self.helpers_open.push(id);
+                    self.open_new();
                 }
-                self.redraw_open();
             }
+            Action::ShowShelf => self.open(Some(Tab::Shelf)),
             Action::Wake(id) => {
                 let on = self
                     .panel_model
@@ -2259,12 +2565,6 @@ impl Notch {
                 self.compose.project = index;
                 self.redraw_new();
             }
-            Action::DispatchPreset(prompt) => {
-                if let Some(field) = &self.compose.prompt {
-                    field.setStringValue(&NSString::from_str(&prompt));
-                }
-                self.focus_prompt();
-            }
             Action::DispatchWorktree => {
                 self.compose.separate = !self.compose.separate;
                 self.redraw_new();
@@ -2288,11 +2588,7 @@ impl Notch {
                     worktree: self.compose.separate,
                 });
             }
-            Action::AwakeMenu => {
-                self.awake_strip = !self.awake_strip;
-                self.usage_strip = false;
-                self.redraw_open();
-            }
+            Action::AwakeMenu => self.toggle_drawer(Drawer::Awake),
             Action::KeepAwake(choice) => {
                 let lid = match choice.as_str() {
                     "lid:off" => Some(Lid::Off),
@@ -2308,7 +2604,9 @@ impl Notch {
                 if let Some(("add", secs)) = choice.split_once(':') {
                     return Some(Effect::AddAwake(Duration::from_secs(secs.parse().ok()?)));
                 }
-                self.awake_strip = false;
+                if self.drawer == Some(Drawer::Awake) {
+                    self.drawer = None;
+                }
                 self.redraw_open();
                 let awake = match choice.split_once(':') {
                     Some(("for", secs)) => {
@@ -2327,6 +2625,130 @@ impl Notch {
             }
         }
         None
+    }
+
+    /// What a control is for, said on hover and to VoiceOver: icons, counts
+    /// and short labels don't say it themselves. Kept as the view's
+    /// accessibility help; the bubble reads it from there.
+    /// What VoiceOver calls a control that shows only a symbol or a drawing.
+    fn name(&self, view: &NSView, text: &str) {
+        let _: () = unsafe { msg_send![view, setAccessibilityLabel: &*NSString::from_str(text)] };
+    }
+
+    fn hint(&self, view: &NSView, text: &str) {
+        let _: () = unsafe { msg_send![view, setAccessibilityHelp: &*NSString::from_str(text)] };
+    }
+
+    /// The hint under the cursor: the deepest view there that has one.
+    fn hint_at(&self) -> Option<(Retained<NSView>, String)> {
+        let (content, _) = self.content.as_ref()?;
+        let point = self
+            .clip
+            .convertPoint_fromView(self.panel.mouseLocationOutsideOfEventStream(), None);
+        let mut view = content.hitTest(point)?;
+        loop {
+            let help: Option<Retained<NSString>> = unsafe { msg_send![&*view, accessibilityHelp] };
+            if let Some(help) = help.filter(|help| help.length() > 0) {
+                return Some((view, help.to_string()));
+            }
+            if *view == **content {
+                return None;
+            }
+            view = unsafe { view.superview() }?;
+        }
+    }
+
+    /// The cursor moved over the open panel: a new hint is shown after a
+    /// pause, as a tooltip would be; leaving it takes the bubble away.
+    fn hover_hint(&mut self) {
+        if !matches!(self.mode, Mode::Open(_) | Mode::Settings) {
+            return;
+        }
+        let under = self
+            .hint_at()
+            .map(|(view, _)| Retained::as_ptr(&view) as usize);
+        if under == self.hinted.as_ref().map(|(view, _)| *view) {
+            return;
+        }
+        self.hide_hint();
+        if let Some(view) = under {
+            let token = token();
+            self.hinted = Some((view, token));
+            self.after(HINT_DELAY, Event::Hint(token));
+        }
+    }
+
+    fn show_hint(&mut self, token: u64) {
+        if self.hinted.as_ref().map(|(_, t)| *t) != Some(token) {
+            return;
+        }
+        let Some((view, text)) = self.hint_at() else {
+            return;
+        };
+        if Some(Retained::as_ptr(&view) as usize) != self.hinted.as_ref().map(|(view, _)| *view) {
+            return;
+        }
+        let p = self.palette;
+        let label = NSTextField::wrappingLabelWithString(&NSString::from_str(&text), self.mtm);
+        label.setFont(Some(&self.font(11.5, Weight::Regular)));
+        label.setTextColor(Some(&ns_color(p.primary)));
+        label.setPreferredMaxLayoutWidth(HINT_WIDTH);
+        let size: CGSize =
+            unsafe { msg_send![&*label, sizeThatFits: CGSize::new(HINT_WIDTH, 1_000.0)] };
+        let (w, h) = (size.width.ceil() + 20.0, size.height.ceil() + 12.0);
+        let at = view.convertRect_toView(view.bounds(), Some(&self.clip));
+        let panel_left = (CANVAS_WIDTH - PANEL_WIDTH) / 2.0 + 8.0;
+        let panel_right = panel_left + PANEL_WIDTH - 16.0;
+        let x = (at.origin.x + at.size.width / 2.0 - w / 2.0).clamp(panel_left, panel_right - w);
+        let bottom = CANVAS_HEIGHT - self.body.height + 8.0;
+        // Under what it explains, unless that runs off the panel.
+        let below = at.origin.y - 6.0 - h;
+        let y = if below >= bottom {
+            below
+        } else {
+            at.origin.y + at.size.height + 6.0
+        };
+        let bubble = self.box_view(rect(x, y, w, h), HINT_FILL, 8.0);
+        if let Some(layer) = bubble.layer() {
+            layer.setBorderWidth(0.5);
+            layer.setBorderColor(Some(&cg(HAIRLINE)));
+        }
+        label.setFrame(rect(10.0, 6.0, w - 20.0, h - 12.0));
+        bubble.addSubview(&label);
+        self.clip.addSubview(&bubble);
+        if !reduce_motion()
+            && let Some(layer) = bubble.layer()
+        {
+            let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+            unsafe {
+                fade.setFromValue(Some(NSNumber::new_f64(0.0).as_ref()));
+                fade.setToValue(Some(NSNumber::new_f64(1.0).as_ref()));
+            }
+            fade.setDuration(0.12);
+            layer.addAnimation_forKey(&fade, Some(ns_string!("fade")));
+        }
+        self.bubble = Some(bubble);
+    }
+
+    fn hide_hint(&mut self) {
+        self.hinted = None;
+        if let Some(bubble) = self.bubble.take() {
+            bubble.removeFromSuperview();
+        }
+    }
+
+    /// One drawer at a time: opening one closes the other, and the form
+    /// gives the keyboard back as it goes.
+    fn toggle_drawer(&mut self, drawer: Drawer) {
+        let leaving_form = self.composing();
+        self.drawer = (self.drawer != Some(drawer)).then_some(drawer);
+        if leaving_form && !self.composing() {
+            self.release_keyboard();
+        }
+        if self.mode != Mode::Open(Tab::Sessions) && matches!(drawer, Drawer::New | Drawer::Wake) {
+            self.mode = Mode::Open(Tab::Sessions);
+        }
+        self.redraw_open();
     }
 
     fn select(&mut self, id: Option<String>) {
@@ -2471,7 +2893,7 @@ impl Notch {
             },
             None => body,
         };
-        match self.model.clone() {
+        match self.wings_model() {
             NotchModel::Idle => {
                 self.show_wings(false);
                 self.wings_shown = false;
@@ -2524,6 +2946,34 @@ impl Notch {
         }
     }
 
+    /// The store's wings, with the shelf put in: before Claude working on
+    /// the left, and alone when nothing else has the wings.
+    fn wings_model(&self) -> NotchModel {
+        let held = self.shelf.transit().count();
+        match self.model.clone() {
+            NotchModel::Idle if held > 0 => NotchModel::Wings {
+                left: Left::Shelf(held),
+                right: Right::Empty,
+            },
+            NotchModel::Wings {
+                left: Left::Claude { needs_you: false },
+                right,
+            } if held > 0 => NotchModel::Wings {
+                left: Left::Shelf(held),
+                right,
+            },
+            model => model,
+        }
+    }
+
+    /// Whether the sliver shows its items: while something is dragged over
+    /// or out, or the cursor is on a notch that a hover doesn't open.
+    fn sliver_open(&self) -> bool {
+        self.drop_hover
+            || DRAGGING_OUT.get()
+            || (self.inside && self.config.notch.open_on != OpenOn::Hover)
+    }
+
     /// The sliver under the closed notch, with the items in transit and,
     /// while something is dragged over, a slot for it. Its width, if it
     /// shows. Left as it is when nothing in it changed, so an item isn't
@@ -2532,7 +2982,11 @@ impl Notch {
         if self.shelf.prune() {
             self.shelf.save();
         }
-        let ids: Vec<u64> = self.shelf.transit().map(|item| item.id).collect();
+        let ids: Vec<u64> = if self.sliver_open() {
+            self.shelf.transit().map(|item| item.id).collect()
+        } else {
+            Vec::new()
+        };
         let slots = ids.len() + usize::from(self.drop_hover);
         let width = (slots > 0).then(|| {
             slots as CGFloat * TILE_WIDTH + (slots - 1) as CGFloat * TILE_GAP + 2.0 * SLIVER_SIDE
@@ -2568,14 +3022,26 @@ impl Notch {
         content
     }
 
+    /// The session list's limits, until "+N more" lifts them.
+    fn row_limits(&self) -> Option<config::PanelConfig> {
+        (!self.all).then_some(self.config.panel)
+    }
+
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
+        let selected = self.selection();
         let mut view = panel_view::view(
             &self.panel_model,
-            tab,
-            self.selection().as_deref(),
-            self.expanded.as_deref(),
+            panel_view::Shown {
+                tab,
+                drawer: self.drawer,
+                selected: selected.as_deref(),
+                expanded: self.expanded.as_deref(),
+                all: self.all,
+                trace: self.config.guard.trace,
+                limits: self.config.panel,
+            },
         );
         self.dress_rows(&mut view);
         if !force && self.shown.as_ref().map(structure) == Some(structure(&view)) {
@@ -2583,6 +3049,11 @@ impl Notch {
         }
         if !force && self.redraw_rows(&view) {
             self.shown = Some(view);
+            return;
+        }
+        // A rebuild would pull the field, and what you're typing into it,
+        // out from under you: the list catches up when the form closes.
+        if !force && self.composing() {
             return;
         }
         let arrived: Vec<&str> = match &self.shown {
@@ -2606,36 +3077,40 @@ impl Notch {
         });
     }
 
-    /// What only the notch knows about each row: whether its helpers are
-    /// open, whether the Guard trace is on, and wake me.
+    /// What only the notch knows about each row: wake me.
     fn dress_rows(&self, view: &mut PanelView) {
         let wake = self.panel_model.wake.as_ref().map(|(id, _, _)| id.as_str());
+        let picking = self.picking_wake();
+        let mut pick = 0;
         for row in &mut view.rows {
-            row.helpers_open = !row.helpers.is_empty() && self.helpers_open.contains(&row.id);
-            if !row.helpers.is_empty()
-                && let Some(chip) = &mut row.subagents
-            {
-                chip.push_str(if row.helpers_open { " ⌃" } else { " ⌄" });
-            }
-            if !self.config.guard.trace || row.compact {
-                row.guarded = None;
-            }
             row.wake = match wake {
                 Some(woken) if woken == row.id => Some(true),
                 _ if !row.compact && row.mid_turn && row.approval.is_none() => Some(false),
                 _ => None,
             };
+            if picking && row.wake.is_some() {
+                pick += 1;
+                row.pick = (pick <= 4).then_some(pick);
+            }
             // What got through the wait, a request for Touch ID, isn't dimmed.
             row.dimmed = wake.is_some_and(|woken| woken != row.id) && row.approval.is_none();
         }
+    }
+
+    /// ⌃⌥W found several working and none picked: the drawer asks which.
+    fn picking_wake(&self) -> bool {
+        self.drawer == Some(Drawer::Wake) && self.panel_model.wake.is_none()
     }
 
     fn show_settings(&mut self) {
         self.mode = Mode::Settings;
         self.selected = None;
         let (content, height) = match self.settings_page {
-            1 => self.guard_view(),
-            2 => self.commands_view(),
+            1 => self.claude_view(),
+            2 => self.alerts_view(),
+            3 => self.guard_view(),
+            4 => self.commands_view(),
+            ABOUT_PAGE => self.about_view(),
             _ => self.settings_view(),
         };
         self.set_content(Some((content, Mode::Settings)));
@@ -2653,6 +3128,7 @@ impl Notch {
     /// double the rows that moved.
     fn set_content(&mut self, content: Option<(Retained<NSView>, Mode)>) {
         self.shown = None;
+        self.hide_hint();
         let old = self.content.take();
         let old_mode = old.as_ref().map(|(_, mode)| *mode);
         let redraw = content.as_ref().map(|(_, mode)| *mode) == old_mode;
@@ -2942,6 +3418,9 @@ impl Notch {
         CATransaction::begin();
         CATransaction::setAnimationDuration(CONTENT_OUT);
         self.icon.setOpacity(opacity);
+        if !visible {
+            self.status.held.setOpacity(0.0);
+        }
         for layer in self.status.all() {
             layer.setOpacity(opacity);
         }
@@ -2978,7 +3457,7 @@ impl Notch {
         match right {
             Right::Claude(status) => self.show_status(status, before),
             Right::Awake(minutes) => self.show_awake_minutes(minutes),
-            Right::Meter | Right::Paused => self.hide_status(),
+            Right::Meter | Right::Paused | Right::Empty => self.hide_status(),
         }
         self.right = Some(right);
     }
@@ -2993,7 +3472,20 @@ impl Notch {
             Left::Claude { .. } => self.claude_glyph.clone(),
             Left::Awake => self.steaming_cup(),
             Left::Asleep => self.wing_symbol("moon.fill", "Waking you when it's done"),
+            Left::Shelf(_) => self.wing_symbol("tray.full.fill", "On the shelf"),
         };
+        // The shelf's count, just past its tray.
+        let held = &self.status.held;
+        match left {
+            Left::Shelf(n) => {
+                let font = self.wing_font();
+                let text = n.to_string();
+                let right = self.icon.frame().origin.x + ICON + 5.0 + text_width(&text, &font);
+                self.place_text(held, &text, &font, self.palette.secondary, right);
+                held.setOpacity(1.0);
+            }
+            _ => held.setOpacity(0.0),
+        }
         unsafe {
             self.icon
                 .setContents(contents.as_deref().map(|i| i.as_ref()))
@@ -3003,7 +3495,7 @@ impl Notch {
         // A clay ring while it needs you; otherwise a hairline, so dark art
         // doesn't vanish into the black. The cup is a glyph, not a picture:
         // no tile behind it.
-        if matches!(left, Left::Awake | Left::Asleep) {
+        if matches!(left, Left::Awake | Left::Asleep | Left::Shelf(_)) {
             self.icon.setBackgroundColor(None);
             self.icon.setBorderWidth(0.0);
             unsafe { self.icon.setContentsGravity(kCAGravityResizeAspect) };
@@ -3301,6 +3793,7 @@ impl Notch {
         body: Body,
         title: &str,
         line: &str,
+        urgent: bool,
         picture: Option<&NSImage>,
         hold: Duration,
     ) -> Retained<NSView> {
@@ -3314,7 +3807,7 @@ impl Notch {
             title,
             13.0,
             Weight::Bold,
-            p.primary,
+            if urgent { p.waiting_text } else { p.primary },
             rect(x, top - 19.0, w, 17.0),
         ));
         view.addSubview(&self.label(
@@ -3367,9 +3860,11 @@ impl Notch {
         view
     }
 
-    /// `arrived` names the rows that are new while the panel is open; they
-    /// slide in, since an arrival can't drop down over an open panel.
-    /// `opening` lands every row in turn, a beat apart.
+    /// Two rows on top, the camera row's status and tools, then places and
+    /// modes; one drawer under them; then the tab. `arrived` names the rows
+    /// that are new while the panel is open; they slide in, since an arrival
+    /// can't drop down over an open panel. `opening` lands every row in
+    /// turn, a beat apart.
     fn panel_view(
         &mut self,
         view: &PanelView,
@@ -3377,66 +3872,26 @@ impl Notch {
         opening: bool,
     ) -> (Retained<NSView>, CGFloat) {
         let content = self.blank_canvas();
-        let left = EAR + 16.0;
-        let width = PANEL_WIDTH - 32.0;
-        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
-
-        let waiting = self
-            .panel_model
-            .sessions
-            .iter()
-            .filter(|s| s.state == SessionState::Waiting)
-            .count();
-        let playing = view.music.as_ref().is_some_and(|m| m.playing);
-        let claude = self.tab(
-            "Claude Code",
-            sel!(showClaude:),
-            view.tab == Tab::Claude,
-            (waiting > 0).then_some(waiting),
-            false,
-            CGPoint::new(left, y),
+        let left = EAR + 14.0;
+        let width = PANEL_WIDTH - 28.0;
+        self.toolbar(&content, left, width, view);
+        let mut y = self.tab_row(
+            &content,
+            view,
+            left,
+            width,
+            CANVAS_HEIGHT - self.height - 2.0,
         );
-        let next = left + claude.frame().size.width + 4.0;
-        content.addSubview(&claude);
-        let music = self.tab(
-            "Music",
-            sel!(showMusic:),
-            view.tab == Tab::Music,
-            None,
-            playing,
-            CGPoint::new(next, y),
-        );
-        let next = next + music.frame().size.width + 4.0;
-        content.addSubview(&music);
-        let new = self.tab(
-            "New session",
-            sel!(showNew:),
-            view.tab == Tab::New,
-            None,
-            false,
-            CGPoint::new(next, y),
-        );
-        let next = next + new.frame().size.width + 4.0;
-        content.addSubview(&new);
-        content.addSubview(&self.tab(
-            "Shelf",
-            sel!(showShelf:),
-            view.tab == Tab::Shelf,
-            None,
-            false,
-            CGPoint::new(next, y),
-        ));
-        self.toolbar(&content, left, width, view.usage.as_ref());
-        y -= 10.0;
-        if self.awake_strip {
-            y = self.awake_strip(&content, left, width, y);
-        }
-        if let Some(usage) = view.usage.as_ref().filter(|_| self.usage_strip) {
-            y = self.usage_strip(&content, usage, left, width, y);
-        }
-        if let Some((name, held)) = view.wake.as_ref().filter(|_| view.tab == Tab::Claude) {
-            y = self.wake_strip(&content, name, *held, left, width, y);
-        }
+        y = match view.drawer {
+            Some(Drawer::Usage) => match &view.usage {
+                Some(usage) => self.usage_strip(&content, usage, left, width, y),
+                None => y,
+            },
+            Some(Drawer::Awake) => self.awake_drawer(&content, left, width, y),
+            Some(Drawer::Wake) => self.wake_drawer(&content, view, left, width, y),
+            Some(Drawer::New) => self.new_form(&content, left, width, y),
+            None => y,
+        };
 
         self.elapsed = None;
         self.drawn_rows.clear();
@@ -3446,23 +3901,22 @@ impl Notch {
             .map(|(key, scroll)| (key, from_top(&scroll)))
             .collect();
         y = match view.tab {
-            Tab::Claude => {
+            Tab::Sessions => {
                 let (y, too_long, scrolled, drawn) =
-                    self.claude_tab(&content, view, arrived, opening, left, width, y, &read);
+                    self.sessions_tab(&content, view, arrived, opening, left, width, y, &read);
                 self.too_long = too_long;
                 self.scrolled = scrolled;
                 self.drawn_rows = drawn;
                 y
             }
             Tab::Music => self.music_tab(&content, view.music.as_ref(), left, width, y),
-            Tab::New => self.new_tab(&content, left, width, y),
             Tab::Shelf => self.shelf_tab(&content, left, width, y),
         };
-        (content, CANVAS_HEIGHT - y + 16.0)
+        (content, CANVAS_HEIGHT - y + 6.0)
     }
 
-    /// Every item on the shelf: those in transit, then the pinned ones,
-    /// which stay until unpinned or removed.
+    /// The shelf as tiles: those in transit, then the pinned ones, which
+    /// stay until removed. Empty, a dashed outline says what it's for.
     fn shelf_tab(
         &mut self,
         content: &NSView,
@@ -3470,11 +3924,14 @@ impl Notch {
         width: CGFloat,
         y: CGFloat,
     ) -> CGFloat {
+        const CARD: CGFloat = 120.0;
+        const PICTURE: CGFloat = 72.0;
+        const NAME: CGFloat = 19.0;
         let p = self.palette;
         if self.shelf.prune() {
             self.shelf.save();
         }
-        let mut y = y - 4.0;
+        let mut y = y;
         if self.drop_hover {
             let full = !self.shelf.has_room();
             let text = if full {
@@ -3487,41 +3944,167 @@ impl Notch {
             y -= 8.0;
         }
         if self.shelf.is_empty() && !self.drop_hover {
-            y -= 26.0;
-            content.addSubview(&self.label(
-                "Drag a file onto the notch to hold it here.",
-                13.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left + 4.0, y, width - 8.0, 18.0),
-            ));
-            y -= 18.0;
-            content.addSubview(&self.label(
-                "It goes once dragged out. Pin it to keep it.",
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left + 4.0, y, width - 8.0, 16.0),
-            ));
-            return y - 4.0;
+            let height = 100.0;
+            let outline = self.dashed(
+                rect(left, y - height, width, height),
+                p.row_radius,
+                p.done,
+                true,
+            );
+            let title = self.label(
+                "Drop files on the notch",
+                13.5,
+                Weight::Semibold,
+                p.primary,
+                rect(0.0, height - 22.0 - 18.0, width, 18.0),
+            );
+            title.setAlignment(NSTextAlignment::Center);
+            outline.addSubview(&title);
+            let note = NSTextField::wrappingLabelWithString(
+                ns_string!(
+                    "They wait here while you switch apps or Spaces. Drag one out and it's gone once it lands; right-click to pin it."
+                ),
+                self.mtm,
+            );
+            note.setFont(Some(&self.font(11.5, Weight::Regular)));
+            note.setTextColor(Some(&ns_color(p.secondary)));
+            note.setAlignment(NSTextAlignment::Center);
+            note.setFrame(rect(60.0, 22.0, width - 120.0, 30.0));
+            outline.addSubview(&note);
+            content.addSubview(&outline);
+            return y - height - 8.0;
         }
         let transit: Vec<shelf::Item> = self.shelf.transit().cloned().collect();
         let pinned: Vec<shelf::Item> = self.shelf.pinned().cloned().collect();
-        for (heading, items) in [("In transit", transit), ("Pinned", pinned)] {
+        let in_transit = format!(
+            "In transit · {} of {} · each goes once it lands",
+            transit.len(),
+            self.shelf.in_transit_max()
+        );
+        let per_row = ((width + 8.0) / (CARD + 8.0)).floor().max(1.0) as usize;
+        let gap = if per_row > 1 {
+            (width - per_row as CGFloat * CARD) / (per_row - 1) as CGFloat
+        } else {
+            0.0
+        };
+        for (heading, items) in [
+            (in_transit.as_str(), transit),
+            ("Pinned · stay until you remove them", pinned),
+        ] {
             if items.is_empty() {
                 continue;
             }
-            y -= 18.0;
+            y -= 16.0;
             content.addSubview(&self.heading(heading, rect(left + 4.0, y, width - 8.0, 14.0)));
-            y -= 4.0;
-            for item in &items {
-                y -= SHELF_ROW;
-                content.addSubview(&self.shelf_row(item, rect(left, y, width, SHELF_ROW)));
-                y -= 4.0;
+            y -= 6.0;
+            for line in items.chunks(per_row) {
+                y -= PICTURE + NAME;
+                for (i, item) in line.iter().enumerate() {
+                    let x = left + i as CGFloat * (CARD + gap);
+                    content.addSubview(&self.shelf_card(item, rect(x, y, CARD, PICTURE + NAME)));
+                }
+                y -= 8.0;
             }
             y -= 4.0;
         }
         y
+    }
+
+    /// A shelf item as a tile: its picture, or Finder's icon for it, and
+    /// its name. Remove and Copy on hover; the rest on right-click.
+    fn shelf_card(&self, item: &shelf::Item, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let card = self.shelf_item(item, frame);
+        let (w, h) = (frame.size.width, frame.size.height);
+        let picture_h = h - 19.0;
+        let well = self.box_view(
+            rect(0.0, 19.0, w, picture_h),
+            p.raised,
+            10.0_f64.min(p.row_radius),
+        );
+        card.addSubview(&well);
+        let thumb = if shelf::is_picture(&item.path) {
+            self.image_view(
+                Some(&self.thumbnail(item)),
+                rect(0.0, 19.0, w, picture_h),
+                10.0_f64.min(p.row_radius),
+            )
+        } else {
+            let icon = self.image_view(
+                Some(&self.thumbnail(item)),
+                rect(
+                    (w - 44.0) / 2.0,
+                    19.0 + (picture_h - 44.0) / 2.0,
+                    44.0,
+                    44.0,
+                ),
+                0.0,
+            );
+            if let Some(layer) = icon.layer() {
+                layer.setBackgroundColor(None);
+                layer.setBorderWidth(0.0);
+            }
+            icon
+        };
+        card.addSubview(&thumb);
+        let name = item
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let label = self.label(
+            &name,
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(0.0, 1.0, w, 15.0),
+        );
+        label.setAlignment(NSTextAlignment::Center);
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        card.addSubview(&label);
+        self.hint(
+            &card,
+            &format!(
+                "{} · {}. Drag it out to use it; right-click to pin, copy or show it.",
+                name,
+                shelf::describe(&item.path)
+            ),
+        );
+        let remove = self.item_button(&card, "xmark", "Remove", sel!(removeItem:));
+        remove.setFrame(rect(6.0, h - 6.0 - 20.0, 20.0, 20.0));
+        let copy = button(
+            self.mtm,
+            &card,
+            sel!(copyItem:),
+            rect(w - 6.0 - 46.0, 19.0 + 6.0, 46.0, 20.0),
+        );
+        copy.setTitle(ns_string!("Copy"));
+        copy.setBordered(false);
+        copy.setWantsLayer(true);
+        copy.setFont(Some(&self.font(11.0, Weight::Semibold)));
+        copy.setContentTintColor(Some(&ns_color(p.primary)));
+        for (button, radius) in [(&remove, 10.0), (&copy, 6.0)] {
+            if let Some(layer) = button.layer() {
+                layer.setBackgroundColor(Some(&cg(HINT_FILL)));
+                layer.setCornerRadius(radius);
+            }
+            button.setHidden(true);
+            let _: () = unsafe { msg_send![&**button, setIdentifier: ns_string!("hover")] };
+            card.addSubview(button);
+        }
+        let tracking = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                CGRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::ActiveAlways
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&card),
+                None,
+            )
+        };
+        card.addTrackingArea(&tracking);
+        Retained::into_super(card)
     }
 
     /// An item in the sliver: its picture, with remove and copy on hover.
@@ -3546,7 +4129,14 @@ impl Notch {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        tile.setToolTip(Some(&NSString::from_str(&name)));
+        self.name(&thumb, &name);
+        self.hint(
+            &tile,
+            &format!(
+                "{}. Drag it out to use it; right-click to pin it or copy its path.",
+                home_relative(&item.path.to_string_lossy())
+            ),
+        );
         for (symbol, description, action, x) in [
             ("xmark", "Remove", sel!(removeItem:), 3.0),
             ("doc.on.doc", "Copy", sel!(copyItem:), TILE_WIDTH - 21.0),
@@ -3574,66 +4164,6 @@ impl Notch {
         };
         tile.addTrackingArea(&tracking);
         Retained::into_super(tile)
-    }
-
-    /// An item in the Shelf tab: its picture, name and kind, and what can be
-    /// done with it.
-    fn shelf_row(&self, item: &shelf::Item, frame: CGRect) -> Retained<NSView> {
-        let p = self.palette;
-        let row = self.shelf_item(item, frame);
-        self.fill_view(&row, p.row, p.row_radius);
-        let height = frame.size.height;
-        let thumb = self.image_view(Some(&self.thumbnail(item)), rect(8.0, 6.0, 32.0, 32.0), 6.0);
-        if !shelf::is_picture(&item.path)
-            && let Some(layer) = thumb.layer()
-        {
-            layer.setBackgroundColor(None);
-            layer.setBorderWidth(0.0);
-        }
-        row.addSubview(&thumb);
-        let buttons: [(&str, &str, Sel, bool); 4] = [
-            if item.pinned {
-                ("pin.slash", "Unpin", sel!(pinItem:), self.shelf.has_room())
-            } else {
-                ("pin", "Pin", sel!(pinItem:), self.shelf.can_pin())
-            },
-            ("doc.on.doc", "Copy", sel!(copyItem:), true),
-            ("folder", "Show in Finder", sel!(revealItem:), true),
-            ("xmark", "Remove", sel!(removeItem:), true),
-        ];
-        let mut x = frame.size.width - 8.0;
-        for (symbol, description, action, enabled) in buttons.into_iter().rev() {
-            x -= 28.0;
-            let button = self.item_button(&row, symbol, description, action);
-            button.setFrame(rect(x, (height - 26.0) / 2.0, 28.0, 26.0));
-            button.setEnabled(enabled);
-            button.setToolTip(Some(&NSString::from_str(description)));
-            row.addSubview(&button);
-        }
-        let text_x = 50.0;
-        let text_w = x - text_x - 8.0;
-        let name = item
-            .path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let title = self.label(
-            &name,
-            13.0,
-            Weight::Semibold,
-            p.primary,
-            rect(text_x, height / 2.0, text_w, 17.0),
-        );
-        title.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-        row.addSubview(&title);
-        row.addSubview(&self.label(
-            &shelf::describe(&item.path),
-            11.0,
-            Weight::Regular,
-            p.secondary,
-            rect(text_x, height / 2.0 - 16.0, text_w, 14.0),
-        ));
-        Retained::into_super(row)
     }
 
     fn shelf_item(&self, item: &shelf::Item, frame: CGRect) -> Retained<ShelfItem> {
@@ -3675,6 +4205,7 @@ impl Notch {
             button.setImage(image.imageWithSymbolConfiguration(&config).as_deref());
         }
         button.setContentTintColor(Some(&ns_color(self.palette.primary)));
+        self.name(&button, description);
         button
     }
 
@@ -3720,318 +4251,6 @@ impl Notch {
         image
     }
 
-    /// Dispatch's form, in one box like a row: which project, what to do,
-    /// and how much it may do without asking. Return in the field starts it.
-    fn new_tab(&mut self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
-        const HEIGHT: CGFloat = 356.0;
-        let p = self.palette;
-        let typed = self
-            .compose
-            .prompt
-            .as_ref()
-            .map(|field| field.stringValue().to_string())
-            .unwrap_or_default();
-        let top = y - 4.0;
-        content.addSubview(&self.box_view(
-            rect(left, top - HEIGHT, width, HEIGHT),
-            p.row,
-            p.row_radius,
-        ));
-        let x0 = left + 12.0;
-        let inner = width - 24.0;
-        let mut y = top - 12.0;
-
-        y -= 14.0;
-        content.addSubview(&self.heading("Project", rect(x0, y, inner, 14.0)));
-        y -= 36.0;
-        if self.compose.projects.is_empty() {
-            content.addSubview(&self.label(
-                "No recent projects. Run Claude Code in one first.",
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(x0, y + 6.0, inner, 16.0),
-            ));
-        }
-        let font = self.font(12.0, Weight::Semibold);
-        let mut x = x0;
-        for (index, folder) in self.compose.projects.iter().enumerate() {
-            let name = crate::store::project_name(folder);
-            let chip_w = text_width(&name, &font) + 24.0;
-            if x + chip_w > x0 + inner {
-                break;
-            }
-            let picked = index == self.compose.project;
-            let chip = self.pill_button(
-                &name,
-                sel!(dispatchProject:),
-                Some(p.inset.into()),
-                if picked { p.primary } else { p.secondary },
-                rect(x, y, chip_w, 28.0),
-            );
-            chip.setFont(Some(&font));
-            if picked && let Some(layer) = chip.layer() {
-                layer.setBorderWidth(1.5);
-                layer.setBorderColor(Some(&rgb(p.primary)));
-            }
-            chip.setToolTip(Some(&NSString::from_str(folder)));
-            mark(&chip, &index.to_string(), None);
-            content.addSubview(&chip);
-            x += chip_w + 6.0;
-        }
-
-        y -= 10.0 + 14.0;
-        content.addSubview(&self.heading("What should it do?", rect(x0, y, inner, 14.0)));
-        y -= 8.0 + 56.0;
-        content.addSubview(&self.box_view(
-            rect(x0, y, inner, 56.0),
-            p.inset,
-            10.0_f64.min(p.row_radius),
-        ));
-        let field = NSTextField::initWithFrame(
-            NSTextField::alloc(self.mtm),
-            rect(x0 + 10.0, y + 6.0, inner - 20.0, 44.0),
-        );
-        field.setEditable(true);
-        field.setSelectable(true);
-        field.setBezeled(false);
-        field.setBordered(false);
-        field.setDrawsBackground(false);
-        field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&self.font(13.0, Weight::Regular)));
-        field.setTextColor(Some(&ns_color(p.primary)));
-        field.setPlaceholderString(Some(ns_string!("Fix the failing checkout tests")));
-        if let Some(cell) = field.cell() {
-            cell.setWraps(true);
-            cell.setScrollable(false);
-        }
-        field.setStringValue(&NSString::from_str(&typed));
-        let target: &AnyObject = &self.actions;
-        unsafe { field.setTarget(Some(target)) };
-        unsafe { field.setAction(Some(sel!(dispatchStart:))) };
-        content.addSubview(&field);
-
-        y -= 8.0 + 24.0;
-        let small = self.font(11.0, Weight::Semibold);
-        let mut x = x0;
-        for preset in PRESETS {
-            let chip_w = text_width(preset, &small) + 22.0;
-            if x + chip_w > x0 + inner {
-                break;
-            }
-            let chip = self.pill_button(
-                preset,
-                sel!(dispatchPreset:),
-                Some(p.inset.into()),
-                p.secondary,
-                rect(x, y, chip_w, 24.0),
-            );
-            chip.setFont(Some(&small));
-            content.addSubview(&chip);
-            x += chip_w + 6.0;
-        }
-
-        y -= 12.0 + 14.0;
-        content.addSubview(&self.heading("Permissions", rect(x0, y, inner, 14.0)));
-        y -= 8.0 + 30.0;
-        // A segmented control drawn in the panel's own colours: the
-        // system's is blue, and nothing else in the panel is.
-        content.addSubview(&self.box_view(
-            rect(x0, y, inner, 30.0),
-            p.inset,
-            8.0_f64.min(p.row_radius),
-        ));
-        let segment_w = (inner - 4.0) / crate::dispatch::MODES.len() as CGFloat;
-        for (index, (label, _, _)) in crate::dispatch::MODES.iter().enumerate() {
-            let picked = index == self.compose.mode;
-            let segment = self.pill_button(
-                label,
-                sel!(dispatchMode:),
-                picked.then_some(p.raised.into()),
-                if picked { p.primary } else { p.secondary },
-                rect(
-                    x0 + 2.0 + segment_w * index as CGFloat,
-                    y + 2.0,
-                    segment_w,
-                    26.0,
-                ),
-            );
-            segment.setFont(Some(&font));
-            if let Some(layer) = segment.layer() {
-                layer.setCornerRadius(6.0_f64.min(p.row_radius));
-            }
-            mark(&segment, &index.to_string(), None);
-            content.addSubview(&segment);
-        }
-        y -= 6.0 + 16.0;
-        let hint = crate::dispatch::MODES
-            .get(self.compose.mode)
-            .map_or("", |(_, _, hint)| hint);
-        content.addSubview(&self.label(
-            hint,
-            11.5,
-            Weight::Regular,
-            p.secondary,
-            rect(x0, y, inner, 16.0),
-        ));
-
-        y -= 12.0 + 22.0;
-        let separate = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), rect(x0, y, 38.0, 22.0));
-        separate.setState(if self.compose.separate {
-            NSControlStateValueOn
-        } else {
-            NSControlStateValueOff
-        });
-        self.target(&separate, sel!(dispatchWorktree:));
-        content.addSubview(&separate);
-        let switch_label = "Work on a separate branch";
-        let label_w = text_width(switch_label, &self.font(12.5, Weight::Regular)) + 6.0;
-        content.addSubview(&self.label(
-            switch_label,
-            12.5,
-            Weight::Regular,
-            p.primary,
-            rect(x0 + 46.0, y + 3.0, label_w, 16.0),
-        ));
-        let branch_hint = if self.compose.separate {
-            "· in a worktree, so it can't edit under your editor"
-        } else {
-            "· edits your checkout directly"
-        };
-        content.addSubview(&self.label(
-            branch_hint,
-            11.5,
-            Weight::Regular,
-            p.secondary,
-            rect(x0 + 46.0 + label_w, y + 3.5, inner - 46.0 - label_w, 16.0),
-        ));
-
-        y -= 12.0 + 30.0;
-        let start = self.pill_button(
-            "Start  ↩",
-            sel!(dispatchStart:),
-            Some(p.allow),
-            p.allow_text,
-            rect(x0, y, 86.0, 30.0),
-        );
-        content.addSubview(&start);
-        let note = match (
-            &self.compose.error,
-            self.compose.projects.get(self.compose.project),
-        ) {
-            (Some(error), _) => Some((error.clone(), p.waiting_text)),
-            (None, Some(folder)) => Some((
-                format!("Runs headless in {}", home_relative(folder)),
-                p.secondary,
-            )),
-            (None, None) => None,
-        };
-        if let Some((note, color)) = note {
-            content.addSubview(&self.label(
-                &note,
-                11.5,
-                Weight::Regular,
-                color,
-                rect(x0 + 98.0, y + 7.0, inner - 98.0, 16.0),
-            ));
-        }
-        self.compose.prompt = Some(field);
-        self.run_history(content, left, width, top - HEIGHT - 10.0)
-    }
-
-    /// Recent dispatched runs under the form, each with its way back in.
-    fn run_history(
-        &self,
-        content: &NSView,
-        left: CGFloat,
-        width: CGFloat,
-        mut y: CGFloat,
-    ) -> CGFloat {
-        const SHOWN: usize = 5;
-        let p = self.palette;
-        let runs = &self.panel_model.runs;
-        if runs.is_empty() {
-            return y;
-        }
-        y -= 4.0 + 14.0;
-        content.addSubview(&self.heading("Recent", rect(left + 4.0, y, width, 14.0)));
-        y -= 6.0;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        for run in runs.iter().take(SHOWN) {
-            y -= 34.0;
-            content.addSubview(&self.box_view(
-                rect(left, y, width, 30.0),
-                p.row,
-                10.0_f64.min(p.row_radius),
-            ));
-            let running = run.ended.is_none();
-            let status = if running {
-                "Working".to_string()
-            } else {
-                let ago = Duration::from_secs(now.saturating_sub(run.ended.unwrap_or(run.started)));
-                let ago = panel_view::age(ago);
-                let what = if run.stopped { "Stopped" } else { "Done" };
-                if ago == "just now" {
-                    format!("{what} just now")
-                } else {
-                    format!("{what} {ago} ago")
-                }
-            };
-            // The way back in: Stop while it runs, then Terminal and VS Code.
-            let mut x = left + width - 8.0;
-            let buttons: &[(&str, Sel)] = if running {
-                &[("Stop", sel!(runStop:))]
-            } else {
-                &[
-                    ("VS Code", sel!(runVsCode:)),
-                    ("Terminal", sel!(runTerminal:)),
-                ]
-            };
-            let small = self.font(11.5, Weight::Semibold);
-            for (title, action) in buttons {
-                let button_w = text_width(title, &small) + 20.0;
-                x -= button_w;
-                let button = self.pill_button(
-                    title,
-                    *action,
-                    Some(p.inset.into()),
-                    p.primary,
-                    rect(x, y + 4.0, button_w, 22.0),
-                );
-                button.setFont(Some(&small));
-                mark(&button, &run.session, None);
-                content.addSubview(&button);
-                x -= 4.0;
-            }
-            let status_w = text_width(&status, &self.font(11.5, Weight::Regular)) + 6.0;
-            x -= status_w + 4.0;
-            let state = self.label(
-                &status,
-                11.5,
-                Weight::Regular,
-                p.secondary,
-                rect(x, y + 7.0, status_w, 16.0),
-            );
-            state.setAlignment(NSTextAlignment::Right);
-            content.addSubview(&state);
-            let name = format!(
-                "{} · {}",
-                crate::store::project_name(&run.project),
-                run.prompt.lines().next().unwrap_or_default()
-            );
-            content.addSubview(&self.label(
-                &name,
-                12.5,
-                Weight::Semibold,
-                p.primary,
-                rect(left + 10.0, y + 7.0, x - left - 16.0, 16.0),
-            ));
-        }
-        y - 4.0
-    }
-
     /// A section heading in a box: small capitals, as the panel's other
     /// labels go quiet next to them.
     fn heading(&self, text: &str, frame: CGRect) -> Retained<NSTextField> {
@@ -4044,244 +4263,66 @@ impl Notch {
         )
     }
 
-    /// Keep awake's choices, in a strip under the tabs: the cup opens it
-    /// and a pick closes it. A menu would be a window of its own, and the
-    /// panel closes behind it on hover.
-    /// Wake me is on: whose news comes through, how many arrivals have
-    /// waited, and a way to stop.
-    fn wake_strip(
-        &self,
-        content: &NSView,
-        name: &str,
-        held: usize,
-        left: CGFloat,
-        width: CGFloat,
-        y: CGFloat,
-    ) -> CGFloat {
-        const HEIGHT: CGFloat = 44.0;
+    /// The camera row, either side of the camera: the counts the right wing
+    /// showed on the left; usage, keep awake, settings and close on the right.
+    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat, view: &PanelView) {
         let p = self.palette;
-        let top = y - 4.0;
-        let strip = self.box_view(rect(left, top - HEIGHT, width, HEIGHT), p.row, p.row_radius);
-        if let (Some(border), Some(layer)) = (p.row_border, strip.layer()) {
-            layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&cg(border)));
-        }
-        let moon = self.symbol_button(
-            "moon.fill",
-            "Wake me",
-            sel!(stopWake:),
-            p.primary,
-            rect(10.0, (HEIGHT - 26.0) / 2.0, 26.0, 26.0),
-        );
-        strip.addSubview(&moon);
-        let stop_w = 64.0;
-        let text_w = width - 44.0 - stop_w - 22.0;
-        strip.addSubview(&self.label(
-            &format!("Waking you when {name} is done"),
-            13.0,
-            Weight::Semibold,
-            p.primary,
-            rect(42.0, 22.0, text_w, 17.0),
-        ));
-        let note = match held {
-            0 => "Everything else waits, unless it needs Touch ID".to_string(),
-            1 => "1 arrival has waited · Touch ID still comes through".to_string(),
-            n => format!("{n} arrivals have waited · Touch ID still comes through"),
-        };
-        strip.addSubview(&self.label(
-            &note,
-            11.0,
-            Weight::Regular,
-            p.secondary,
-            rect(42.0, 6.0, text_w, 14.0),
-        ));
-        strip.addSubview(&self.pill_button(
-            "Stop",
-            sel!(stopWake:),
-            Some(p.raised.into()),
-            p.primary,
-            rect(width - 10.0 - stop_w, (HEIGHT - 28.0) / 2.0, stop_w, 28.0),
-        ));
-        content.addSubview(&strip);
-        top - HEIGHT - 4.0
-    }
-
-    fn awake_strip(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
-        const CAPTION: CGFloat = 22.0;
-        const CHIPS: CGFloat = 36.0;
-        let p = self.palette;
-        let model = &self.panel_model;
-        let current = model.awake.as_ref();
-        let timed = matches!(current, Some(AwakeRow::Left { .. }));
-        let busy: Vec<&SessionRow> = model
-            .sessions
-            .iter()
-            .filter(|s| s.state != SessionState::Finished)
-            .collect();
-        let height = CAPTION
-            + CHIPS
-            + if timed { CHIPS } else { 0.0 }
-            + if busy.is_empty() {
-                0.0
+        let y = CANVAS_HEIGHT - self.height + (self.height - 26.0) / 2.0;
+        let icon = |x: CGFloat, symbol: &str, name: &str, action: Sel, on: bool, hint: &str| {
+            let frame = rect(x, y, 28.0, 26.0);
+            let holder = if on {
+                self.box_view(frame, p.raised, 7.0)
             } else {
-                CAPTION + CHIPS
-            }
-            + CAPTION
-            + CHIPS
-            + 4.0;
-        let top = y - 4.0;
-        content.addSubview(&self.box_view(
-            rect(left, top - height, width, height),
-            p.row,
-            p.row_radius,
-        ));
-        let font = self.font(12.0, Weight::Semibold);
-        let chips = |y: CGFloat, choices: Vec<(String, String, bool)>| {
-            let mut x = left + 10.0;
-            for (title, choice, on) in choices {
-                // A chip that doesn't fit is cut short, down to 60 pt;
-                // past that the row ends.
-                let natural = text_width(&title, &font) + 24.0;
-                let room = left + width - 10.0 - x;
-                if room < natural.min(60.0) {
-                    break;
-                }
-                let chip_w = natural.min(room);
-                // The current choice is drawn like Allow: the one filled thing.
-                let chip = self.pill_button(
-                    &title,
-                    sel!(keepAwake:),
-                    Some(if on { p.allow } else { p.inset.into() }),
-                    if on { p.allow_text } else { p.secondary },
-                    rect(x, y, chip_w, 28.0),
-                );
-                chip.setFont(Some(&font));
-                if let Some(cell) = chip.cell() {
-                    cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-                }
-                mark(&chip, &choice, None);
-                content.addSubview(&chip);
-                x += chip_w + 6.0;
-            }
-        };
-        // A heading on the left, and a quiet note on its right.
-        let caption = |text: &str, note: Option<String>, y: CGFloat| {
-            content.addSubview(&self.heading(text, rect(left + 12.0, y, width / 2.0, 14.0)));
-            if let Some(note) = note {
-                let label = self.label(
-                    &note,
-                    11.0,
-                    Weight::Regular,
-                    p.secondary,
-                    rect(left + width / 2.0, y, width / 2.0 - 12.0, 14.0),
-                );
-                label.setAlignment(NSTextAlignment::Right);
-                content.addSubview(&label);
-            }
-        };
-        let choice = |title: &str, id: String, on: bool| (title.to_string(), id, on);
-
-        let mut y = top - CAPTION;
-        caption(
-            "Keep it awake for",
-            current.map(panel_view::awake_status),
-            y,
-        );
-        y -= CHIPS - 2.0;
-        let mut times = vec![choice("Off", "off".into(), current.is_none())];
-        for (title, secs) in [
-            ("15 min", 900),
-            ("30 min", 1800),
-            ("1 h", 3600),
-            ("2 h", 7200),
-            ("4 h", 14400),
-            ("8 h", 28800),
-        ] {
-            // Lit while the time running is the one picked; added time
-            // makes it a length of its own.
-            let on = matches!(current, Some(AwakeRow::Left { of, .. }) if of.as_secs() == secs);
-            times.push(choice(title, format!("for:{secs}"), on));
-        }
-        times.push(choice(
-            "Indefinitely",
-            "always".into(),
-            matches!(current, Some(AwakeRow::Always)),
-        ));
-        chips(y, times);
-        if timed {
-            y -= CHIPS;
-            chips(
-                y,
-                [("+15 min", 900), ("+1 h", 3600), ("+4 h", 14400)]
-                    .into_iter()
-                    .map(|(title, secs)| choice(title, format!("add:{secs}"), false))
-                    .collect(),
+                let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+                view.setWantsLayer(true);
+                view
+            };
+            let button = self.symbol_button(
+                symbol,
+                name,
+                action,
+                if on { p.primary } else { p.secondary },
+                rect(0.0, 0.0, 28.0, 26.0),
             );
-        }
-        if !busy.is_empty() {
-            y -= CAPTION + 6.0;
-            caption("Or until it finishes", None, y);
-            y -= CHIPS - 2.0;
-            let mut sessions: Vec<(String, String, bool)> = busy
-                .iter()
-                .map(|s| {
-                    let on = matches!(current, Some(AwakeRow::Session(id, _)) if *id == s.id);
-                    let name = crate::store::session_name(&s.folder, s.title.as_deref(), &s.id);
-                    (name, format!("session:{}", s.id), on)
-                })
-                .collect();
-            if busy.len() > 1 {
-                let on = matches!(current, Some(AwakeRow::Sessions));
-                sessions.insert(0, choice("Every session", "all".into(), on));
-            }
-            chips(y, sessions);
-        }
-        y -= CAPTION + 6.0;
-        let power = model.power;
-        let lid_note = if !model.lid_ready {
-            Some("Asks for your password once".to_string())
-        } else if model.lid == Lid::Off {
-            None
-        } else if model.lid == Lid::Charger && power.on_battery {
-            Some("Paused on battery".to_string())
-        } else {
-            power
-                .percent
-                .filter(|_| power.on_battery)
-                .map(|percent| format!("On battery · {percent}%"))
+            self.hint(&button, hint);
+            holder.addSubview(&button);
+            content.addSubview(&holder);
+            holder
         };
-        caption("With the lid closed", lid_note, y);
-        y -= CHIPS - 2.0;
-        chips(
-            y,
-            vec![
-                choice("Off", "lid:off".into(), model.lid == Lid::Off),
-                choice(
-                    "On charger",
-                    "lid:charger".into(),
-                    model.lid == Lid::Charger,
-                ),
-                choice(
-                    "On battery too",
-                    "lid:battery".into(),
-                    model.lid == Lid::Battery,
-                ),
-            ],
+        let mut x = left + width - 28.0;
+        icon(
+            x,
+            "chevron.up",
+            "Close Peal",
+            sel!(close:),
+            false,
+            "Close the panel. Nothing waiting is answered or denied.",
         );
-        top - height - 10.0
-    }
-
-    /// The open panel's top row, either side of the camera, which holds
-    /// nothing else once the wings have made way: the counts the right wing
-    /// showed on the left, keep awake, settings and close on the right. The
-    /// tabs get the row below to themselves.
-    fn toolbar(&self, content: &NSView, left: CGFloat, width: CGFloat, usage: Option<&UsageView>) {
-        let p = self.palette;
-        let y = CANVAS_HEIGHT - self.height + (self.height - 28.0) / 2.0;
+        x -= 30.0;
+        let update = self.update.is_some();
+        let gear = icon(
+            x,
+            "gearshape",
+            if update {
+                "Settings, update ready"
+            } else {
+                "Settings"
+            },
+            sel!(showSettings:),
+            false,
+            if update {
+                "Settings. A new version of Peal is ready: it's under About."
+            } else {
+                "Settings: sources, look, sounds, Guard and shortcuts."
+            },
+        );
+        if update {
+            gear.addSubview(&self.box_view(rect(19.0, 17.0, 6.0, 6.0), QUESTION, 3.0));
+        }
+        x -= 30.0;
         let awake = self.panel_model.awake.as_ref();
-        // The cup is the whole indicator: steaming while it keeps the Mac
-        // awake. The time left is in the strip it opens. Heat waves need
-        // macOS 14; before that, a filled cup.
+        // Steaming while it keeps the Mac awake. Heat waves need macOS 14;
+        // before that, a filled cup.
         let hot = awake.is_some();
         let symbol = if hot && symbol_exists("cup.and.heat.waves.fill") {
             "cup.and.heat.waves.fill"
@@ -4290,64 +4331,42 @@ impl Notch {
         } else {
             "cup.and.saucer"
         };
-        let cup = self.symbol_button(
+        let cup_hint = format!(
+            "{}. Click for how long, and what happens with the lid closed.",
+            panel_view::awake_tooltip(awake)
+        );
+        icon(
+            x,
             symbol,
             "Keep awake",
             sel!(awakeMenu:),
-            if hot { p.primary } else { p.secondary },
-            rect(left + width - 98.0, y, 30.0, 28.0),
+            hot || view.drawer == Some(Drawer::Awake),
+            &cup_hint,
         );
-        cup.setToolTip(Some(&NSString::from_str(&panel_view::awake_tooltip(awake))));
-        // The usage gauge sits left of the cup, and of its time left.
-        let mut gauge_x = left + width - 132.0;
-        // The time left, small and grey against the cup: there when you
-        // look for it, never louder than the counts.
-        if let Some(short) = awake.and_then(panel_view::awake_short) {
-            let font = self.font(10.5, Weight::Regular);
-            let text_w = text_width(&short, &font) + 6.0;
-            let mid = CANVAS_HEIGHT - self.height / 2.0;
-            let label = self.label(
-                &short,
-                10.5,
-                Weight::Regular,
-                p.secondary,
-                rect(left + width - 96.0 - text_w, mid - 6.5, text_w, 13.0),
-            );
-            label.setAlignment(NSTextAlignment::Right);
-            content.addSubview(&label);
-            gauge_x -= text_w + 2.0;
-        }
-        content.addSubview(&cup);
-        if let Some(usage) = usage {
-            let frame = rect(gauge_x, y, 30.0, 28.0);
-            let gauge = if self.usage_strip {
+        if let Some(usage) = &view.usage {
+            x -= 30.0;
+            let frame = rect(x, y, 28.0, 26.0);
+            let gauge = if view.drawer == Some(Drawer::Usage) {
                 self.box_view(frame, p.raised, 7.0)
             } else {
                 let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
                 view.setWantsLayer(true);
                 view
             };
-            gauge.addSubview(&self.dial(usage, 2.2, 1.6, false, rect(6.0, 5.0, 18.0, 18.0)));
-            let button = self.new_button("", sel!(usageMenu:), rect(0.0, 0.0, 30.0, 28.0));
+            gauge.addSubview(&self.dial(usage, 2.2, 1.6, false, rect(5.0, 4.0, 18.0, 18.0)));
+            let button = self.new_button("", sel!(usageMenu:), rect(0.0, 0.0, 28.0, 26.0));
             button.setTransparent(true);
-            button.setToolTip(Some(&NSString::from_str(&usage.tooltip)));
+            self.name(&button, "Usage");
+            self.hint(
+                &button,
+                &format!(
+                    "{}. The ring is this session's limit, the hand the week's. Click for both.",
+                    usage.tooltip
+                ),
+            );
             gauge.addSubview(&button);
             content.addSubview(&gauge);
         }
-        content.addSubview(&self.symbol_button(
-            "gearshape",
-            "Settings",
-            sel!(showSettings:),
-            p.secondary,
-            rect(left + width - 64.0, y, 30.0, 28.0),
-        ));
-        content.addSubview(&self.symbol_button(
-            "chevron.up",
-            "Close Peal",
-            sel!(close:),
-            p.secondary,
-            rect(left + width - 30.0, y, 30.0, 28.0),
-        ));
 
         let count = |state| {
             self.panel_model
@@ -4362,72 +4381,287 @@ impl Notch {
                 "waiting",
                 Tone::Clay,
                 p.waiting_text,
+                "Sessions waiting on you: a request, a question or a plan.",
             ),
             (
                 count(SessionState::Working),
                 "working",
                 Tone::Green,
                 p.working_text,
+                "Sessions in a turn right now.",
             ),
         ];
         let font = self.font(LABEL_SIZE, Weight::Semibold);
         let camera = CANVAS_WIDTH / 2.0 - self.notch_width / 2.0 - 8.0;
         let mut x = left + 4.0;
         let mid = CANVAS_HEIGHT - self.height / 2.0;
-        for (n, word, tone, color) in counts.into_iter().filter(|(n, ..)| *n > 0) {
+        for (n, word, tone, color, hint) in counts.into_iter().filter(|(n, ..)| *n > 0) {
             let text = format!("{n} {word}");
             let text_w = text_width(&text, &font);
             if x + DOT + MARK_GAP + text_w > camera {
                 break;
             }
             content.addSubview(&self.mark_view(tone, rect(x, mid - DOT / 2.0, DOT, DOT)));
-            x += DOT + MARK_GAP;
-            content.addSubview(&self.label(
+            let label = self.label(
                 &text,
                 LABEL_SIZE,
                 Weight::Semibold,
                 color,
-                rect(x - 2.0, mid - 7.0, text_w + 6.0, 14.0),
-            ));
-            x += text_w + 2.0 * PAIR_GAP;
+                rect(x + DOT + MARK_GAP - 2.0, mid - 7.0, text_w + 6.0, 14.0),
+            );
+            self.hint(&label, hint);
+            content.addSubview(&label);
+            x += DOT + MARK_GAP + text_w + 2.0 * PAIR_GAP;
         }
     }
 
-    /// A tab that reports: the Claude tab carries a badge while something
-    /// waits, the Music tab a small meter while a track plays. A transparent
-    /// button on top takes the click.
+    /// Places, then + New, then on the right a chip for each mode that's on:
+    /// wake me and keep awake. Returns where the drawer starts.
+    fn tab_row(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let y = top - 29.0;
+        let live = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Finished)
+            .count();
+        let shelved = self.shelf.transit().count() + self.shelf.pinned().count();
+        let playing = view.music.as_ref().is_some_and(|m| m.playing);
+        let mut tabs = vec![
+            (
+                "Sessions",
+                sel!(showSessions:),
+                Tab::Sessions,
+                (live > 0).then_some(live),
+                false,
+                "Every Claude Code session on this Mac, grouped by what it needs from you.",
+            ),
+            (
+                "Shelf",
+                sel!(showShelf:),
+                Tab::Shelf,
+                (shelved > 0).then_some(shelved),
+                false,
+                "Files you dropped on the notch, held while you switch apps or Spaces.",
+            ),
+        ];
+        if self.config.spotify.enabled {
+            tabs.push((
+                "Music",
+                sel!(showMusic:),
+                Tab::Music,
+                None,
+                playing,
+                "What Spotify is playing, with its controls.",
+            ));
+        }
+        let mut x = left;
+        for (title, action, tab, count, meter, hint) in tabs {
+            let item = self.tab(
+                title,
+                action,
+                view.tab == tab,
+                count,
+                meter,
+                CGPoint::new(x, y),
+            );
+            self.hint(&item, hint);
+            x += item.frame().size.width + 4.0;
+            content.addSubview(&item);
+        }
+        let new_on = view.drawer == Some(Drawer::New);
+        let font = self.font(12.0, Weight::Semibold);
+        let new_w = 10.0 + 11.0 + 4.0 + text_width("New", &font) + 10.0;
+        let new = self.dashed(
+            rect(x + 2.0, y, new_w, 28.0),
+            14.0,
+            if new_on { p.secondary } else { p.done },
+            !new_on,
+        );
+        let plus = self.symbol_button(
+            "plus",
+            "New session",
+            sel!(showNew:),
+            if new_on { p.primary } else { p.secondary },
+            rect(0.0, 0.0, new_w, 28.0),
+        );
+        plus.setTitle(ns_string!("New"));
+        plus.setFont(Some(&font));
+        plus.setImagePosition(NSCellImagePosition::ImageLeading);
+        plus.setImageHugsTitle(true);
+        let shortcut = crate::hotkey::display(&self.config.shortcuts.new_session);
+        self.hint(
+            &plus,
+            &if shortcut.is_empty() {
+                "Start a Claude Code session from here.".to_string()
+            } else {
+                format!(
+                    "Start a Claude Code session from here. {shortcut} opens this from anywhere."
+                )
+            },
+        );
+        new.addSubview(&plus);
+        content.addSubview(&new);
+
+        let mut right = left + width;
+        if let Some(awake) = &self.panel_model.awake {
+            let chip = self.chip(
+                "cup.and.saucer.fill",
+                &panel_view::awake_chip(awake),
+                sel!(awakeMenu:),
+                view.drawer == Some(Drawer::Awake),
+                right,
+                y + 1.0,
+            );
+            self.hint(
+                &chip,
+                &format!(
+                    "{}. Click to change it.",
+                    panel_view::awake_tooltip(Some(awake))
+                ),
+            );
+            let power = self.panel_model.power;
+            if power.on_battery && power.percent.is_some_and(|percent| percent < 10) {
+                self.clay(&chip);
+            }
+            right = chip.frame().origin.x - 6.0;
+            content.addSubview(&chip);
+        }
+        let wake = match (&view.wake, self.picking_wake()) {
+            (Some((name, 0)), _) => Some(name.clone()),
+            (Some((name, held)), _) => Some(format!("{name} · {held} held")),
+            (None, true) => Some("Pick a session".to_string()),
+            (None, false) => None,
+        };
+        if let Some(text) = wake {
+            let chip = self.chip(
+                "moon.fill",
+                &text,
+                sel!(wakeDrawer:),
+                view.drawer == Some(Drawer::Wake),
+                right,
+                y + 1.0,
+            );
+            self.hint(
+                &chip,
+                "Wake me: only this session's news comes through until it's done. Click to stop it.",
+            );
+            content.addSubview(&chip);
+        }
+        top - 30.0 - 8.0
+    }
+
+    /// A chip that's running out: battery under 10% while kept awake.
+    fn clay(&self, chip: &NSView) {
+        let p = self.palette;
+        if let Some(layer) = chip.layer() {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&rgb(p.waiting)));
+        }
+        for sub in chip.subviews() {
+            if let Ok(button) = sub.downcast::<NSButton>() {
+                button.setContentTintColor(Some(&ns_color(p.waiting_text)));
+            }
+        }
+    }
+
+    /// A mode that's on, as a small chip ending at `right`: its symbol and
+    /// how it stands. A click opens its drawer.
+    fn chip(
+        &self,
+        symbol: &str,
+        text: &str,
+        action: Sel,
+        on: bool,
+        right: CGFloat,
+        y: CGFloat,
+    ) -> Retained<NSView> {
+        let p = self.palette;
+        let font = self.font(11.5, Weight::Semibold);
+        let width = (9.0 + 13.0 + 5.0 + text_width(text, &font) + 9.0).min(180.0);
+        let frame = rect(right - width, y, width, 26.0);
+        let chip = self.box_view(frame, if on { p.raised } else { p.row }, 13.0);
+        if on && let Some(layer) = chip.layer() {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&rgb(p.done)));
+        }
+        let button =
+            self.symbol_button(symbol, text, action, p.primary, rect(0.0, 0.0, width, 26.0));
+        button.setTitle(&NSString::from_str(text));
+        button.setFont(Some(&font));
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        button.setImageHugsTitle(true);
+        if let Some(cell) = button.cell() {
+            cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        }
+        chip.addSubview(&button);
+        chip
+    }
+
+    /// An outline in dashes: a place to add something, not something there.
+    fn dashed(&self, frame: CGRect, radius: CGFloat, color: u32, dashes: bool) -> Retained<NSView> {
+        let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
+        view.setWantsLayer(true);
+        let shape = CAShapeLayer::new();
+        let path = CGMutablePath::new();
+        let bounds = rect(0.5, 0.5, frame.size.width - 1.0, frame.size.height - 1.0);
+        let radius = radius.min(bounds.size.height / 2.0);
+        unsafe {
+            CGMutablePath::add_rounded_rect(Some(&path), std::ptr::null(), bounds, radius, radius);
+        }
+        shape.setPath(Some(&path));
+        shape.setFillColor(None);
+        shape.setStrokeColor(Some(&rgb(color)));
+        shape.setLineWidth(1.0);
+        if dashes {
+            let dash =
+                NSArray::from_retained_slice(&[NSNumber::new_f64(3.0), NSNumber::new_f64(3.0)]);
+            shape.setLineDashPattern(Some(&dash));
+        }
+        if let Some(layer) = view.layer() {
+            layer.addSublayer(&shape);
+        }
+        view
+    }
+
+    /// A tab: a count beside its name, or a small meter while a track plays.
+    /// A transparent button on top takes the click.
     fn tab(
         &self,
         title: &str,
         action: Sel,
         selected: bool,
-        badge: Option<usize>,
+        count: Option<usize>,
         meter: bool,
         at: CGPoint,
     ) -> Retained<NSView> {
         let p = self.palette;
-        let font = self.font(13.0, Weight::Semibold);
+        let font = self.font(12.5, Weight::Semibold);
         let text = text_width(title, &font);
-        let badge_text = badge.map(|n| n.to_string());
-        let badge_font = self.font(11.0, Weight::Bold);
-        let badge_width = badge_text
+        let count_text = count.map(|n| n.to_string());
+        let count_font = self.font(11.0, Weight::Semibold);
+        let count_width = count_text
             .as_deref()
-            .map(|t| (text_width(t, &badge_font) + 10.0).max(18.0));
+            .map(|t| text_width(t, &count_font) + 2.0);
         let meter_width = 3.0 * 2.0 + 2.0 * 1.5;
-        let mut width = 12.0 + text + 12.0;
-        if let Some(w) = badge_width {
-            width += 6.0 + w;
+        let mut width = 11.0 + text + 11.0;
+        if let Some(w) = count_width {
+            width += 5.0 + w;
         }
         if meter {
             width += 6.0 + meter_width;
         }
         let height = 28.0;
         let view = if selected {
-            self.box_view(
-                rect(at.x, at.y, width, height),
-                p.raised,
-                p.button_radius.unwrap_or(height / 2.0),
-            )
+            self.box_view(rect(at.x, at.y, width, height), p.raised, height / 2.0)
         } else {
             let view =
                 NSView::initWithFrame(NSView::alloc(self.mtm), rect(at.x, at.y, width, height));
@@ -4435,31 +4669,23 @@ impl Notch {
             view
         };
         let color = if selected { p.primary } else { p.secondary };
+        // A label pads its text by a few points each side.
         view.addSubview(&self.label(
             title,
-            13.0,
+            12.5,
             Weight::Semibold,
             color,
-            // A label pads its text by a few points each side.
-            rect(9.0, (height - 17.0) / 2.0, text + 8.0, 17.0),
+            rect(8.0, (height - 16.0) / 2.0, text + 8.0, 16.0),
         ));
-        let mut x = 12.0 + text + 6.0;
-        if let (Some(layer), Some(label), Some(w)) = (view.layer(), badge_text, badge_width) {
-            let pill = CALayer::new();
-            pill.setFrame(rect(x, (height - 18.0) / 2.0, w, 18.0));
-            pill.setCornerRadius(9.0);
-            pill.setBackgroundColor(Some(&rgb(p.waiting)));
-            let count = CATextLayer::new();
-            set_font(&count, &badge_font);
-            unsafe {
-                count.setString(Some(NSString::from_str(&label).as_ref()));
-                count.setAlignmentMode(kCAAlignmentCenter);
-            }
-            count.setForegroundColor(Some(&rgb(0x1A0F0A)));
-            count.setContentsScale(self.scale());
-            count.setFrame(rect(0.0, 2.0, w, 14.0));
-            pill.addSublayer(&count);
-            layer.addSublayer(&pill);
+        let mut x = 11.0 + text + 5.0;
+        if let (Some(label), Some(w)) = (count_text, count_width) {
+            view.addSubview(&self.label(
+                &label,
+                11.0,
+                Weight::Semibold,
+                p.done,
+                rect(x - 3.0, (height - 14.0) / 2.0, w + 6.0, 14.0),
+            ));
             x += w + 6.0;
         }
         if meter && let Some(layer) = view.layer() {
@@ -4499,8 +4725,587 @@ impl Notch {
         view
     }
 
+    /// The drawer's box under the tabs, `height` tall from `top`.
+    fn drawer_box(
+        &self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+        height: CGFloat,
+    ) -> Retained<NSView> {
+        let p = self.palette;
+        let drawer = self.box_view(rect(left, top - height, width, height), p.row, p.row_radius);
+        if let (Some(border), Some(layer)) = (p.row_border, drawer.layer()) {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&cg(border)));
+        }
+        content.addSubview(&drawer);
+        drawer
+    }
+
+    /// A choice in a drawer, filled like Allow while it's the one picked.
+    /// `id` goes in its identifier. Returns its width.
     #[allow(clippy::too_many_arguments)]
-    fn claude_tab(
+    fn choice(
+        &self,
+        view: &NSView,
+        title: &str,
+        id: &str,
+        on: bool,
+        action: Sel,
+        x: CGFloat,
+        y: CGFloat,
+        room: CGFloat,
+    ) -> Option<(Retained<PealButton>, CGFloat)> {
+        let p = self.palette;
+        let font = self.font(12.0, Weight::Semibold);
+        let natural = text_width(title, &font) + 20.0;
+        // Cut short down to 60 pt; past that the line ends.
+        if room < natural.min(60.0) {
+            return None;
+        }
+        let width = natural.min(room);
+        let button = self.pill_button(
+            title,
+            action,
+            Some(if on { p.allow } else { p.inset.into() }),
+            if on { p.allow_text } else { p.working_text },
+            rect(x, y, width, 26.0),
+        );
+        round(&button);
+        button.setFont(Some(&font));
+        if let Some(cell) = button.cell() {
+            cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        }
+        mark(&button, id, None);
+        view.addSubview(&button);
+        Some((button, width))
+    }
+
+    /// All of keep awake: how long, until which session, more time while
+    /// timed, the lid, and off.
+    fn awake_drawer(
+        &self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+    ) -> CGFloat {
+        const LINE: CGFloat = 26.0;
+        const GAP: CGFloat = 10.0;
+        let p = self.palette;
+        let model = &self.panel_model;
+        let current = model.awake.as_ref();
+        let timed = matches!(current, Some(AwakeRow::Left { .. }));
+        let busy: Vec<&SessionRow> = model
+            .sessions
+            .iter()
+            .filter(|s| s.state != SessionState::Finished)
+            .collect();
+        let height = 12.0
+            + 18.0
+            + GAP
+            + LINE
+            + if busy.is_empty() { 0.0 } else { GAP + LINE }
+            + if timed { GAP + LINE } else { 0.0 }
+            + GAP
+            + 32.0
+            + if current.is_some() { GAP + 28.0 } else { 0.0 }
+            + 12.0;
+        let drawer = self.drawer_box(content, left, width, top, height);
+        let inner = width - 24.0;
+        let mut y = height - 12.0 - 18.0;
+        drawer.addSubview(
+            &self.heading("Keep the Mac awake", rect(12.0, y + 2.0, inner / 2.0, 14.0)),
+        );
+        let status = self.label(
+            &current.map_or("Off".to_string(), |awake| {
+                panel_view::awake_status(awake, crate::usage::Clock::local())
+            }),
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(12.0 + inner / 2.0, y + 1.0, inner / 2.0, 15.0),
+        );
+        status.setAlignment(NSTextAlignment::Right);
+        drawer.addSubview(&status);
+
+        // A line of choices, after a small heading when it has one.
+        let line =
+            |y: CGFloat, heading: Option<&str>, choices: Vec<(String, String, bool, &str)>| {
+                let mut x = 12.0;
+                if let Some(heading) = heading {
+                    let font = self.font(10.0, Weight::Semibold);
+                    let w = text_width(&heading.to_uppercase(), &font) + 6.0;
+                    drawer.addSubview(&self.heading(heading, rect(x, y + 6.0, w, 14.0)));
+                    x += w + 6.0;
+                }
+                for (title, id, on, hint) in choices {
+                    let Some((button, w)) = self.choice(
+                        &drawer,
+                        &title,
+                        &id,
+                        on,
+                        sel!(keepAwake:),
+                        x,
+                        y,
+                        12.0 + inner - x,
+                    ) else {
+                        break;
+                    };
+                    if !hint.is_empty() {
+                        self.hint(&button, hint);
+                    }
+                    x += w + 6.0;
+                }
+            };
+        y -= GAP + LINE;
+        let mut times = Vec::new();
+        for (title, secs) in [
+            ("15 min", 900),
+            ("30 min", 1800),
+            ("1 h", 3600),
+            ("2 h", 7200),
+            ("4 h", 14400),
+            ("8 h", 28800),
+        ] {
+            // Lit while the time running is the one picked; added time
+            // makes it a length of its own.
+            let on = matches!(current, Some(AwakeRow::Left { of, .. }) if of.as_secs() == secs);
+            times.push((title.to_string(), format!("for:{secs}"), on, ""));
+        }
+        times.push((
+            "Indefinitely".into(),
+            "always".into(),
+            matches!(current, Some(AwakeRow::Always)),
+            "Until you turn it off here.",
+        ));
+        line(y, None, times);
+        if !busy.is_empty() {
+            y -= GAP + LINE;
+            let mut sessions: Vec<(String, String, bool, &str)> = Vec::new();
+            if busy.len() > 1 {
+                sessions.push((
+                    "Every session is done".into(),
+                    "all".into(),
+                    matches!(current, Some(AwakeRow::Sessions)),
+                    "Until no session is working or waiting.",
+                ));
+            }
+            for s in &busy {
+                let on = matches!(current, Some(AwakeRow::Session(id, _)) if *id == s.id);
+                // The project says which, unless two share it.
+                let project = crate::store::project_name(&s.folder);
+                let shared = busy
+                    .iter()
+                    .filter(|other| crate::store::project_name(&other.folder) == project)
+                    .count()
+                    > 1;
+                let name = if shared {
+                    crate::store::session_name(&s.folder, s.title.as_deref(), &s.id)
+                } else {
+                    project
+                };
+                sessions.push((
+                    format!("{name} is done"),
+                    format!("session:{}", s.id),
+                    on,
+                    "Until this session finishes.",
+                ));
+            }
+            line(y, Some("Until"), sessions);
+        }
+        if timed {
+            y -= GAP + LINE;
+            line(
+                y,
+                Some("Add"),
+                [("+15 min", 900), ("+1 h", 3600), ("+4 h", 14400)]
+                    .into_iter()
+                    .map(|(title, secs)| (title.to_string(), format!("add:{secs}"), false, ""))
+                    .collect(),
+            );
+        }
+
+        y -= GAP + 32.0;
+        drawer.addSubview(&self.box_view(
+            rect(12.0, y + 32.0 + GAP / 2.0, inner, 1.0),
+            p.raised,
+            0.0,
+        ));
+        let power = model.power;
+        let lid_note = if !model.lid_ready {
+            "Asks for your password once".to_string()
+        } else if model.lid == Lid::Off {
+            "The Mac sleeps when you close it".to_string()
+        } else if model.lid == Lid::Charger && power.on_battery {
+            "Paused on battery".to_string()
+        } else {
+            power
+                .percent
+                .filter(|_| power.on_battery)
+                .map_or("Stays awake, screen off".to_string(), |percent| {
+                    format!("On battery · {percent}%")
+                })
+        };
+        drawer.addSubview(&self.label(
+            "With the lid closed",
+            12.5,
+            Weight::Semibold,
+            p.primary,
+            rect(10.0, y + 16.0, inner / 2.0, 16.0),
+        ));
+        drawer.addSubview(&self.label(
+            &lid_note,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(10.0, y, inner / 2.0, 15.0),
+        ));
+        let lids = [
+            (
+                "Off",
+                "lid:off",
+                Lid::Off,
+                "Closing the lid puts the Mac to sleep, as usual.",
+            ),
+            (
+                "On charger",
+                "lid:charger",
+                Lid::Charger,
+                "Stays awake with the lid closed while it's plugged in.",
+            ),
+            (
+                "On battery too",
+                "lid:battery",
+                Lid::Battery,
+                "Stays awake with the lid closed on battery too, down to 5%.",
+            ),
+        ];
+        let font = self.font(12.0, Weight::Semibold);
+        let widths: Vec<CGFloat> = lids
+            .iter()
+            .map(|(title, ..)| text_width(title, &font) + 20.0)
+            .collect();
+        let seg_w = widths.iter().sum::<CGFloat>() + 4.0;
+        let seg_x = 12.0 + inner - seg_w;
+        drawer.addSubview(&self.box_view(
+            rect(seg_x, y + 1.0, seg_w, 30.0),
+            p.raised,
+            8.0_f64.min(p.row_radius),
+        ));
+        let mut x = seg_x + 2.0;
+        for ((title, id, lid, hint), w) in lids.into_iter().zip(widths) {
+            let on = model.lid == lid;
+            let segment = self.pill_button(
+                title,
+                sel!(keepAwake:),
+                on.then_some(p.allow),
+                if on { p.allow_text } else { p.secondary },
+                rect(x, y + 3.0, w, 26.0),
+            );
+            segment.setFont(Some(&font));
+            if let Some(layer) = segment.layer() {
+                layer.setCornerRadius(6.0_f64.min(p.row_radius));
+            }
+            mark(&segment, id, None);
+            self.hint(&segment, hint);
+            drawer.addSubview(&segment);
+            x += w;
+        }
+        if current.is_some() {
+            y -= GAP + 28.0;
+            let off = self.pill_button(
+                "Turn off",
+                sel!(keepAwake:),
+                Some(p.raised.into()),
+                p.primary,
+                rect(12.0 + inner - 84.0, y, 84.0, 28.0),
+            );
+            off.setFont(Some(&font));
+            mark(&off, "off", None);
+            drawer.addSubview(&off);
+        }
+        top - height - 8.0
+    }
+
+    /// Wake me is on: whose news comes through, how many arrivals have
+    /// waited, and Stop. Or ⌃⌥W found several working: which one?
+    fn wake_drawer(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+    ) -> CGFloat {
+        const HEIGHT: CGFloat = 52.0;
+        let p = self.palette;
+        let (title, note, button, action) = match &view.wake {
+            Some((name, held)) => (
+                format!("Waking you when {name} is done"),
+                match held {
+                    0 => "Everything else waits, unless it needs Touch ID".to_string(),
+                    1 => "1 arrival has waited · Touch ID still comes through".to_string(),
+                    n => format!("{n} arrivals have waited · Touch ID still comes through"),
+                },
+                "Stop",
+                sel!(stopWake:),
+            ),
+            None if self.picking_wake() => {
+                let picks = view.rows.iter().filter(|row| row.pick.is_some()).count();
+                let shortcut = crate::hotkey::display(&self.config.shortcuts.wake);
+                (
+                    "Wake you when which one is done?".to_string(),
+                    format!(
+                        "{shortcut} with {picks} working: click a moon, or press 1–{}",
+                        picks.clamp(1, 4)
+                    )
+                    .trim_start()
+                    .to_string(),
+                    "Cancel",
+                    sel!(wakeDrawer:),
+                )
+            }
+            None => return top,
+        };
+        let drawer = self.drawer_box(content, left, width, top, HEIGHT);
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("moon.fill"),
+            None,
+        );
+        let moon = NSImageView::initWithFrame(
+            NSImageView::alloc(self.mtm),
+            rect(12.0, (HEIGHT - 18.0) / 2.0, 18.0, 18.0),
+        );
+        moon.setImage(image.as_deref());
+        moon.setContentTintColor(Some(&ns_color(p.primary)));
+        drawer.addSubview(&moon);
+        let button_w = text_width(button, &self.font(12.5, Weight::Semibold)) + 24.0;
+        let text_w = width - 40.0 - button_w - 22.0;
+        drawer.addSubview(&self.label(
+            &title,
+            13.0,
+            Weight::Semibold,
+            p.primary,
+            rect(38.0, 27.0, text_w, 17.0),
+        ));
+        drawer.addSubview(&self.label(
+            &note,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(38.0, 10.0, text_w, 15.0),
+        ));
+        let stop = self.pill_button(
+            button,
+            action,
+            (button == "Stop").then_some(p.raised.into()),
+            if button == "Stop" {
+                p.primary
+            } else {
+                p.secondary
+            },
+            rect(
+                width - 12.0 - button_w,
+                (HEIGHT - 28.0) / 2.0,
+                button_w,
+                28.0,
+            ),
+        );
+        stop.setFont(Some(&self.font(12.5, Weight::Semibold)));
+        if button == "Stop" {
+            self.hint(
+                &stop,
+                "Everything arrives again, starting with what waited.",
+            );
+        }
+        drawer.addSubview(&stop);
+        top - HEIGHT - 8.0
+    }
+
+    /// The New session form, in the drawer: which project, what to do, how
+    /// much it may do without asking. Return in the field starts it.
+    fn new_form(
+        &mut self,
+        content: &NSView,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let typed = self
+            .compose
+            .prompt
+            .as_ref()
+            .map(|field| field.stringValue().to_string())
+            .unwrap_or_default();
+        let note = match (
+            &self.compose.error,
+            self.compose.projects.get(self.compose.project),
+        ) {
+            (Some(error), _) => Some((error.clone(), p.waiting_text)),
+            (None, Some(folder)) => Some((
+                format!(
+                    "Runs headless in {} and shows up below as a row of its own",
+                    home_relative(folder)
+                ),
+                p.done,
+            )),
+            (None, None) => None,
+        };
+        let note_h = if note.is_some() { 8.0 + 15.0 } else { 0.0 };
+        let height = 12.0 + 26.0 + 10.0 + 14.0 + 4.0 + 30.0 + 10.0 + 26.0 + note_h + 12.0;
+        let drawer = self.drawer_box(content, left, width, top, height);
+        let inner = width - 24.0;
+        let mut y = height - 12.0 - 26.0;
+
+        let font = self.font(10.0, Weight::Semibold);
+        let start_w = text_width("START IN", &font) + 6.0;
+        drawer.addSubview(&self.heading("Start in", rect(12.0, y + 6.0, start_w, 14.0)));
+        if self.compose.projects.is_empty() {
+            drawer.addSubview(&self.label(
+                "No recent projects. Run Claude Code in one first.",
+                12.0,
+                Weight::Regular,
+                p.secondary,
+                rect(18.0 + start_w, y + 5.0, inner - start_w - 6.0, 16.0),
+            ));
+        }
+        let mut x = 18.0 + start_w;
+        for (index, folder) in self.compose.projects.iter().enumerate() {
+            let name = crate::store::project_name(folder);
+            let picked = index == self.compose.project;
+            let Some((chip, w)) = self.choice(
+                &drawer,
+                &name,
+                &index.to_string(),
+                picked,
+                sel!(dispatchProject:),
+                x,
+                y,
+                12.0 + inner - x,
+            ) else {
+                break;
+            };
+            self.hint(&chip, &home_relative(folder));
+            x += w + 6.0;
+        }
+
+        y -= 10.0 + 14.0;
+        drawer.addSubview(&self.heading("What should it do?", rect(12.0, y, inner, 14.0)));
+        y -= 4.0 + 30.0;
+        let well = self.box_view(
+            rect(12.0, y, inner, 30.0),
+            p.inset,
+            8.0_f64.min(p.row_radius),
+        );
+        if let Some(layer) = well.layer() {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&cg(p.raised)));
+        }
+        drawer.addSubview(&well);
+        let field = NSTextField::initWithFrame(
+            NSTextField::alloc(self.mtm),
+            rect(22.0, y + 6.0, inner - 20.0, 18.0),
+        );
+        field.setEditable(true);
+        field.setSelectable(true);
+        field.setBezeled(false);
+        field.setBordered(false);
+        field.setDrawsBackground(false);
+        field.setFocusRingType(NSFocusRingType::None);
+        field.setFont(Some(&self.font(13.0, Weight::Regular)));
+        field.setTextColor(Some(&ns_color(p.primary)));
+        field.setPlaceholderString(Some(ns_string!("Fix the failing checkout tests")));
+        if let Some(cell) = field.cell() {
+            cell.setScrollable(true);
+        }
+        field.setStringValue(&NSString::from_str(&typed));
+        let target: &AnyObject = &self.actions;
+        unsafe { field.setTarget(Some(target)) };
+        unsafe { field.setAction(Some(sel!(dispatchStart:))) };
+        drawer.addSubview(&field);
+
+        y -= 10.0 + 26.0;
+        let mut x = 12.0;
+        for (index, (label, _, hint)) in crate::dispatch::MODES.iter().enumerate() {
+            let Some((chip, w)) = self.choice(
+                &drawer,
+                label,
+                &index.to_string(),
+                index == self.compose.mode,
+                sel!(dispatchMode:),
+                x,
+                y,
+                200.0,
+            ) else {
+                break;
+            };
+            self.hint(&chip, hint);
+            x += w + 6.0;
+        }
+        let start_w = 74.0;
+        let start = self.pill_button(
+            "Start  ↩",
+            sel!(dispatchStart:),
+            Some(p.allow),
+            p.allow_text,
+            rect(12.0 + inner - start_w, y - 1.0, start_w, 28.0),
+        );
+        start.setFont(Some(&self.font(12.5, Weight::Semibold)));
+        drawer.addSubview(&start);
+        let worktree = "In a worktree";
+        let worktree_w = text_width(worktree, &self.font(12.0, Weight::Regular)) + 6.0;
+        let separate = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), CGRect::ZERO);
+        separate.setControlSize(NSControlSize::Small);
+        let switch: CGSize = unsafe { msg_send![&*separate, fittingSize] };
+        let switch_x = 12.0 + inner - start_w - 12.0 - worktree_w - 6.0 - switch.width;
+        separate.setFrame(rect(
+            switch_x,
+            y + (26.0 - switch.height) / 2.0,
+            switch.width,
+            switch.height,
+        ));
+        separate.setState(if self.compose.separate {
+            NSControlStateValueOn
+        } else {
+            NSControlStateValueOff
+        });
+        self.target(&separate, sel!(dispatchWorktree:));
+        let worktree_hint = "A branch of its own in a worktree, so it can't edit under your editor. Off, it edits your checkout.";
+        self.name(&separate, worktree);
+        self.hint(&separate, worktree_hint);
+        drawer.addSubview(&separate);
+        let label = self.label(
+            worktree,
+            12.0,
+            Weight::Regular,
+            p.secondary,
+            rect(switch_x + switch.width + 6.0, y + 5.0, worktree_w, 16.0),
+        );
+        self.hint(&label, worktree_hint);
+        drawer.addSubview(&label);
+
+        y -= 8.0 + 15.0;
+        if let Some((note, color)) = note {
+            drawer.addSubview(&self.label(
+                &note,
+                11.5,
+                Weight::Regular,
+                color,
+                rect(10.0, y, inner, 15.0),
+            ));
+        }
+        self.compose.prompt = Some(field);
+        top - height - 8.0
+    }
+
+    /// Sessions grouped by what they need from you: Needs you whole, then
+    /// Working and Finished up to a screenful, each with "+N more".
+    #[allow(clippy::too_many_arguments)]
+    fn sessions_tab(
         &self,
         content: &NSView,
         view: &PanelView,
@@ -4511,103 +5316,96 @@ impl Notch {
         mut y: CGFloat,
         read: &[(String, CGFloat)],
     ) -> (CGFloat, Vec<String>, Scrolled, Drawn) {
-        let p = self.palette;
         let mut too_long = Vec::new();
         let mut scrolled = Vec::new();
         let mut drawn = Vec::new();
         if view.rows.is_empty() {
-            y -= 30.0;
-            content.addSubview(&self.label(
-                "No Claude Code sessions right now",
-                13.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left + 4.0, y + 6.0, width, 18.0),
-            ));
-            return (y, too_long, scrolled, drawn);
-        }
-        if let Some(alike) = view
-            .alike
-            .as_ref()
-            .filter(|alike| alike.detail.chars().count() <= DETAIL_CHARS)
-        {
-            let strip = self.alike_strip(alike, rect(left, y, width, 0.0));
-            if opening {
-                rise(&strip, CONTENT_DELAY);
-            }
-            y = strip.frame().origin.y - 8.0;
-            content.addSubview(&strip);
+            return (
+                self.no_sessions(content, left, width, y),
+                too_long,
+                scrolled,
+                drawn,
+            );
         }
         // Every row at one line of detail, then whatever the canvas has left
         // shared among the rows with a detail.
+        // The lane says what kind of call it is; a command reads as itself.
+        let detail_of = |row: &RowView| {
+            self.question_text(row).or_else(|| {
+                let detail = row.detail.as_deref()?;
+                Some(detail.strip_prefix("Bash: ").unwrap_or(detail).to_string())
+            })
+        };
+        let groups = {
+            let mut groups: Vec<Group> = view.rows.iter().map(|row| row.group).collect();
+            groups.dedup();
+            groups
+        };
         let one_line: CGFloat = view
             .rows
             .iter()
             .map(|row| {
-                if row.compact {
-                    return COMPACT_ROW + COMPACT_GAP;
-                }
-                ROW_HEAD
-                    + 8.0
-                    + head_extra(row)
-                    + expansion_height(row)
-                    + if row.detail.is_some() { 36.0 } else { 0.0 }
-                    + approval_height(row, self.question_step(row))
-                    + run_bar_height(row)
-                    + if row.loses.is_some() { LOSES_LINE } else { 0.0 }
-                    + if row.covers.is_some() {
-                        LOSES_LINE
-                    } else {
-                        0.0
-                    }
+                let detail = if detail_of(row).is_some() { 17.0 } else { 0.0 };
+                self.row_height(row, detail, self.inline_answer(row).is_some()) + row_gap(row)
             })
             .sum::<CGFloat>()
-            + if view.more > 0 { 16.0 } else { 0.0 };
+            + groups.len() as CGFloat * GROUP_HEAD
+            + groups.len() as CGFloat * MORE_ROW
+            + KEYS_ROW;
         let with_detail = view
             .rows
             .iter()
-            .filter(|row| row.detail.is_some())
+            .filter(|row| detail_of(row).is_some())
             .count()
             .max(1);
         let spare = (y - 24.0 - one_line).max(0.0);
         let lines = (1 + (spare / DETAIL_LINE / with_detail as CGFloat) as isize).min(DETAIL_LINES);
-        let mut more = view.more;
+        let mut group = None;
+        let mut cut = 0;
         for (index, row) in view.rows.iter().enumerate() {
-            // Full rows always fit; finished ones only while the canvas
-            // has room, the rest join the count.
-            if row.compact && y - COMPACT_ROW - 32.0 < 0.0 {
-                more += view.rows.len() - index;
-                break;
+            if group != Some(row.group) {
+                if let Some(done) = group {
+                    y = self.more_button(content, view, done, left, width, y);
+                }
+                group = Some(row.group);
+                y = self.group_heading(content, view, row.group, left, width, y);
             }
-            let mut height = if row.compact { COMPACT_ROW } else { ROW_HEAD };
             let key = request_key(&row.id, row.request);
             let place = read
                 .iter()
                 .find(|(read, _)| *read == key)
                 .map_or(0.0, |(_, place)| *place);
-            let question = self.question_text(row);
-            let detail = question.as_deref().or(row.detail.as_deref()).map(|detail| {
+            let detail = detail_of(row).map(|detail| {
                 let prose = row.ask.is_some();
-                self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines, place, prose)
+                let full = self.detail_width(row, width);
+                if let Some(answer) = self.inline_answer(row) {
+                    let narrow = self.detail_text(&detail, full - answer, 1, place, prose);
+                    if narrow.height <= 17.0 && !narrow.too_long && narrow.scroll.is_none() {
+                        return Detail {
+                            inline: true,
+                            ..narrow
+                        };
+                    }
+                }
+                self.detail_text(&detail, full, lines, place, prose)
             });
+            let height = self.row_height(
+                row,
+                detail.as_ref().map_or(0.0, |d| d.height),
+                detail.as_ref().is_some_and(|d| d.inline),
+            );
+            // Past the canvas, the rest are counted.
+            if y - height < 40.0 {
+                cut = view.rows.len() - index;
+                break;
+            }
             if let Some(detail) = &detail {
-                height += detail.height + 19.0;
                 if detail.too_long && row.approval.is_some() {
                     too_long.push(row.id.clone());
                 }
                 if let Some(scroll) = &detail.scroll {
                     scrolled.push((key, scroll.clone()));
                 }
-            }
-            height += approval_height(row, self.question_step(row))
-                + run_bar_height(row)
-                + expansion_height(row)
-                + head_extra(row);
-            if row.loses.is_some() {
-                height += LOSES_LINE;
-            }
-            if row.covers.is_some() {
-                height += LOSES_LINE;
             }
             y -= height;
             let selected = view.selected == Some(index);
@@ -4620,19 +5418,335 @@ impl Notch {
             }
             content.addSubview(&row_view);
             drawn.push((row_view, frame));
-            y -= if row.compact { COMPACT_GAP } else { 8.0 };
+            y -= row_gap(row);
         }
-        if more > 0 {
+        if cut > 0 {
             y -= 16.0;
             content.addSubview(&self.label(
-                &format!("+{more} more"),
+                &format!("+{cut} more"),
                 12.0,
                 Weight::Regular,
-                p.secondary,
+                self.palette.secondary,
                 rect(left + 4.0, y, width, 16.0),
             ));
+        } else if let Some(done) = group {
+            y = self.more_button(content, view, done, left, width, y);
+        }
+        if self.keyboard && !self.composing() {
+            y = self.key_hints(content, view, left, width, y);
         }
         (y, too_long, scrolled, drawn)
+    }
+
+    /// A group's heading: what its sessions need, and how many. Needs you
+    /// carries Allow all when several ask for the same call.
+    fn group_heading(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        group: Group,
+        left: CGFloat,
+        width: CGFloat,
+        top: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let count = |state| {
+            self.panel_model
+                .sessions
+                .iter()
+                .filter(|s| s.state == state)
+                .count()
+        };
+        let (title, hint) = match group {
+            Group::NeedsYou => (
+                format!("Needs you · {}", count(SessionState::Waiting)),
+                "Waiting on you: a request to allow, a question or a plan. Always shown in full.",
+            ),
+            Group::Working => (
+                format!("Working · {}", count(SessionState::Working)),
+                "In a turn right now. The moon wakes you when one is done.",
+            ),
+            Group::Finished => (
+                "Finished".to_string(),
+                "Done with their turn. A click opens the session where it runs.",
+            ),
+        };
+        let y = top - GROUP_HEAD;
+        let font = self.font(10.0, Weight::Semibold);
+        let title_w = text_width(&title.to_uppercase(), &font) + 6.0;
+        let label = self.heading(&title, rect(left + 4.0, y + 4.0, title_w, 14.0));
+        self.hint(&label, hint);
+        content.addSubview(&label);
+        if group == Group::NeedsYou
+            && let Some(alike) = view
+                .alike
+                .as_ref()
+                .filter(|alike| alike.detail.chars().count() <= DETAIL_CHARS)
+        {
+            let button_font = self.font(12.0, Weight::Semibold);
+            let button_w = text_width(&alike.button, &button_font) + 22.0;
+            let button = self.pill_button(
+                &alike.button,
+                sel!(allowAll:),
+                Some(p.allow),
+                p.allow_text,
+                rect(left + width - button_w, y, button_w, 22.0),
+            );
+            button.setFont(Some(&button_font));
+            self.hint(
+                &button,
+                &format!(
+                    "{}: allow each once. No rule is saved, and nothing else is let through. {}.",
+                    alike.heading, alike.whose
+                ),
+            );
+            let members: Vec<String> = alike
+                .members
+                .iter()
+                .map(|(session, request)| format!("{session}\u{1f}{request}"))
+                .collect();
+            let _: () = unsafe {
+                msg_send![&*button, setIdentifier: &*NSString::from_str(&members.join("\u{1e}"))]
+            };
+            content.addSubview(&button);
+            let first = alike.detail.lines().next().unwrap_or_default();
+            let want = format!("{} want {first}", alike.members.len());
+            let want_x = left + 4.0 + title_w + 12.0;
+            let want_w = (left + width - button_w - 8.0 - want_x).max(0.0);
+            let label = self.label(
+                &want,
+                11.5,
+                Weight::Regular,
+                p.secondary,
+                rect(want_x, y + 3.0, want_w, 15.0),
+            );
+            // The command in the code face, as it reads in the rows.
+            let lead = format!("{} want ", alike.members.len());
+            let string = NSMutableAttributedString::initWithString(
+                NSMutableAttributedString::alloc(),
+                &NSString::from_str(&want),
+            );
+            let lead_len = lead.encode_utf16().count();
+            let code = NSRange::new(lead_len, want.encode_utf16().count() - lead_len);
+            unsafe {
+                string.addAttribute_value_range(
+                    NSFontAttributeName,
+                    &self.font(11.5, Weight::Regular),
+                    NSRange::new(0, lead_len),
+                );
+                string.addAttribute_value_range(
+                    NSForegroundColorAttributeName,
+                    &ns_color(p.secondary),
+                    NSRange::new(0, want.encode_utf16().count()),
+                );
+                string.addAttribute_value_range(
+                    NSFontAttributeName,
+                    &NSFont::monospacedSystemFontOfSize_weight(11.0, NSFontWeightRegular),
+                    code,
+                );
+                string.addAttribute_value_range(
+                    NSForegroundColorAttributeName,
+                    &ns_color(p.code),
+                    code,
+                );
+            }
+            label.setAttributedStringValue(&string);
+            label.setAlignment(NSTextAlignment::Right);
+            label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+            content.addSubview(&label);
+        }
+        y - 4.0
+    }
+
+    /// "+N more working" under a group cut at a screenful, or "Show fewer"
+    /// once opened.
+    fn more_button(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        group: Group,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let (more, state, cap, word) = match group {
+            Group::NeedsYou => return y,
+            Group::Working => (
+                view.more_working,
+                SessionState::Working,
+                self.config.panel.rows,
+                "working",
+            ),
+            Group::Finished => (
+                view.more_finished,
+                SessionState::Finished,
+                self.config.panel.finished_rows,
+                "finished",
+            ),
+        };
+        let total = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.state == state)
+            .count();
+        let title = if more > 0 {
+            format!("+{more} more {word}")
+        } else if self.all && total > cap {
+            "Show fewer".to_string()
+        } else {
+            return y;
+        };
+        let font = self.font(12.0, Weight::Semibold);
+        let w = text_width(&title, &font) + 24.0;
+        let button = self.pill_button(
+            &title,
+            sel!(showAll:),
+            None,
+            p.secondary,
+            rect(
+                left + (width - w) / 2.0,
+                y - MORE_ROW + 4.0,
+                w,
+                MORE_ROW - 4.0,
+            ),
+        );
+        button.setFont(Some(&font));
+        content.addSubview(&button);
+        y - MORE_ROW
+    }
+
+    /// While the keyboard has the panel: what its keys do.
+    fn key_hints(
+        &self,
+        content: &NSView,
+        view: &PanelView,
+        left: CGFloat,
+        width: CGFloat,
+        y: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let selected = view.selected.and_then(|at| view.rows.get(at));
+        let ret = match selected.map(|row| (&row.ask, row.request.is_some())) {
+            Some((Some(Ask::Questions(_)), true)) => Some("picks, then sends"),
+            Some((_, true)) => Some("allows"),
+            _ => None,
+        };
+        let mut hints: Vec<(Vec<&str>, &str)> = vec![(vec!["↑", "↓"], "move")];
+        if self.picking_wake() {
+            hints.push((vec!["1–4"], "wakes you for that one"));
+        } else if let Some(ret) = ret {
+            hints.push((vec!["Return"], ret));
+        }
+        hints.push((vec!["Esc"], "closes, nothing denied"));
+        let key_font = self.font(10.5, Weight::Semibold);
+        let text_font = self.font(11.0, Weight::Regular);
+        let widths: Vec<CGFloat> = hints
+            .iter()
+            .map(|(keys, text)| {
+                keys.iter()
+                    .map(|key| text_width(key, &key_font) + 14.0 + 3.0)
+                    .sum::<CGFloat>()
+                    + 2.0
+                    + text_width(text, &text_font)
+            })
+            .collect();
+        let total = widths.iter().sum::<CGFloat>() + 14.0 * (hints.len() - 1) as CGFloat;
+        let mut x = left + (width - total) / 2.0;
+        let line_y = y - KEYS_ROW + 4.0;
+        for ((keys, text), w) in hints.iter().zip(widths) {
+            let mut kx = x;
+            for key in keys {
+                let key_w = text_width(key, &key_font) + 14.0;
+                let cap = self.box_view(rect(kx, line_y, key_w, 16.0), p.raised, 4.0);
+                cap.addSubview(&self.label(
+                    key,
+                    10.5,
+                    Weight::Semibold,
+                    p.primary,
+                    rect(0.0, 1.0, key_w, 14.0),
+                ));
+                if let Some(label) = cap.subviews().firstObject()
+                    && let Ok(label) = label.downcast::<NSTextField>()
+                {
+                    label.setAlignment(NSTextAlignment::Center);
+                }
+                content.addSubview(&cap);
+                kx += key_w + 3.0;
+            }
+            content.addSubview(&self.label(
+                text,
+                11.0,
+                Weight::Regular,
+                p.done,
+                rect(kx, line_y + 1.0, w - (kx - x) + 6.0, 15.0),
+            ));
+            x += w + 14.0;
+        }
+        y - KEYS_ROW
+    }
+
+    /// No sessions: what the tab is for, and the way to start one here.
+    fn no_sessions(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) -> CGFloat {
+        let p = self.palette;
+        let shortcut = crate::hotkey::display(&self.config.shortcuts.new_session);
+        let foot = if shortcut.is_empty() { 0.0 } else { 8.0 + 15.0 };
+        let height = 22.0 + 18.0 + 8.0 + 30.0 + 8.0 + 28.0 + foot + 22.0;
+        let card = self.box_view(rect(left, y - height, width, height), p.row, p.row_radius);
+        let centered = |label: Retained<NSTextField>| {
+            label.setAlignment(NSTextAlignment::Center);
+            card.addSubview(&label);
+        };
+        let mut top = height - 22.0 - 18.0;
+        centered(self.label(
+            "No sessions right now",
+            13.5,
+            Weight::Semibold,
+            p.primary,
+            rect(0.0, top, width, 18.0),
+        ));
+        for line in [
+            "Start Claude Code in a terminal or VS Code and it appears here.",
+            "Or start one from here.",
+        ] {
+            top -= if line.starts_with("Or") {
+                15.0
+            } else {
+                8.0 + 15.0
+            };
+            centered(self.label(
+                line,
+                11.5,
+                Weight::Regular,
+                p.secondary,
+                rect(0.0, top, width, 15.0),
+            ));
+        }
+        top -= 8.0 + 28.0;
+        let title = "+ New session";
+        let w = text_width(title, &self.font(12.5, Weight::Semibold)) + 24.0;
+        let button = self.pill_button(
+            title,
+            sel!(showNew:),
+            Some(p.allow),
+            p.allow_text,
+            rect((width - w) / 2.0, top, w, 28.0),
+        );
+        button.setFont(Some(&self.font(12.5, Weight::Semibold)));
+        card.addSubview(&button);
+        if !shortcut.is_empty() {
+            top -= 8.0 + 15.0;
+            centered(self.label(
+                &format!("{shortcut} from anywhere"),
+                11.5,
+                Weight::Regular,
+                p.done,
+                rect(0.0, top, width, 15.0),
+            ));
+        }
+        content.addSubview(&card);
+        y - height - 8.0
     }
 
     /// Every tool call changes a working row's status line, and rebuilding
@@ -4648,7 +5762,7 @@ impl Notch {
             rows: Vec::new(),
             ..structure(v)
         };
-        if shown.tab != Tab::Claude
+        if shown.tab != Tab::Sessions
             || shown.rows.len() != view.rows.len()
             || rest(shown) != rest(view)
         {
@@ -4718,6 +5832,7 @@ impl Notch {
             return Detail {
                 view: Retained::into_super(Retained::into_super(text)),
                 height: whole,
+                inline: false,
                 too_long,
                 scroll: None,
             };
@@ -4745,6 +5860,7 @@ impl Notch {
         Detail {
             view: Retained::into_super(scroll.clone()),
             height: most,
+            inline: false,
             too_long,
             scroll: Some(scroll),
         }
@@ -4776,6 +5892,10 @@ impl Notch {
         Retained::into_super(string)
     }
 
+    /// A session in three lines at most: name and model; title and status;
+    /// a quiet line for helpers, background work and Guard. The moon and
+    /// the arrow are its only buttons. Under them, what it asks, its run's
+    /// buttons, and opened, Now, Plan, Helpers and Guard in one grid.
     fn session_row(
         &self,
         row: &RowView,
@@ -4786,6 +5906,7 @@ impl Notch {
         let p = self.palette;
         let clickable = row.open_label.is_some() || row.expandable();
         let view = self.row_box(frame, clickable.then_some(row.id.as_str()));
+        self.name(&view, &row.spoken());
         if let Some(layer) = view.layer() {
             if selected {
                 layer.setBorderWidth(1.5);
@@ -4803,10 +5924,12 @@ impl Notch {
             self.compact_row(&view, row, w, h);
             return view;
         }
+        let head = head_height(row);
+        let mid = h - head / 2.0;
         let glyph = self.image_view(
             self.claude_glyph.as_deref(),
-            rect(14.0, h - 13.0 - 32.0, 32.0, 32.0),
-            8.0,
+            rect(12.0, mid - GLYPH / 2.0, GLYPH, GLYPH),
+            7.0,
         );
         if row.tone == Tone::Clay
             && let Some(layer) = glyph.layer()
@@ -4815,437 +5938,589 @@ impl Notch {
             layer.setBorderColor(Some(&rgb(p.waiting)));
         }
         view.addSubview(&glyph);
-        // Started from the notch: a small arrow on the glyph's corner.
         if row.run.is_some() {
             let badge = self.box_view(
-                rect(14.0 + 32.0 - 10.0, h - 13.0 - 32.0 - 3.0, 14.0, 14.0),
-                Fill::from(p.primary),
-                7.0,
+                rect(12.0 + GLYPH - 7.0, mid - GLYPH / 2.0 - 3.0, 10.0, 10.0),
+                Fill {
+                    rgb: RUN_BLUE,
+                    alpha: 1.0,
+                },
+                5.0,
             );
-            badge.addSubview(&self.label(
-                "↗",
-                9.5,
-                Weight::Bold,
-                0x000000,
-                rect(0.5, 0.0, 14.0, 13.0),
-            ));
-            if let Some(layer) = badge.layer() {
-                layer.setBorderWidth(1.5);
-                layer.setBorderColor(Some(&rgb(0x000000)));
-            }
+            let config =
+                NSImageSymbolConfiguration::configurationWithPointSize_weight(6.0, unsafe {
+                    NSFontWeightBold
+                });
+            let arrow = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("arrow.up.right"),
+                None,
+            )
+            .and_then(|image| image.imageWithSymbolConfiguration(&config));
+            let arrow = NSImageView::imageViewWithImage(&arrow.unwrap_or_default(), self.mtm);
+            arrow.setFrame(rect(0.0, 0.0, 10.0, 10.0));
+            arrow.setContentTintColor(Some(&ns_color(0xFFFFFF)));
+            badge.addSubview(&arrow);
             view.addSubview(&badge);
         }
 
-        let button_width = if row.open_label.is_some() { 34.0 } else { 0.0 };
-        let wake_width = if row.wake.is_some() { 30.0 } else { 0.0 };
-        // Says a click opens the row, and that it's open.
-        let chevron_width = if row.expandable() { 18.0 } else { 0.0 };
-        let text_w = w - 56.0 - 14.0 - button_width - wake_width - chevron_width;
-        if row.expandable() {
-            let chevron = self.label(
-                if row.expanded { "⌄" } else { "›" },
-                13.0,
-                Weight::Semibold,
-                p.done,
-                rect(56.0 + text_w + 2.0, h - (ROW_HEAD + 17.0) / 2.0, 14.0, 17.0),
+        let mut right = w - 10.0;
+        if let Some(open) = row.open_label {
+            right -= ACT;
+            let arrow = self.act_button(
+                "arrow.up.forward",
+                open,
+                sel!(openSession:),
+                false,
+                rect(right, mid - ACT / 2.0, ACT, ACT),
             );
-            chevron.setAlignment(NSTextAlignment::Center);
-            view.addSubview(&chevron);
-        }
-        self.name_line(&view, row, rect(56.0, h - 30.0, text_w, 17.0));
-        // The status shares the title's line, flush right. It gets up to
-        // half the line and is cut at its end; the title takes the rest.
-        let line_y = h - 47.0;
-        let status_w =
-            (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(text_w / 2.0);
-        let status_x = 56.0 + text_w - status_w;
-        let mark_x = status_x - 3.0 - DOT;
-        view.addSubview(&self.label(
-            &row.title,
-            12.0,
-            Weight::Regular,
-            p.secondary,
-            rect(56.0, line_y, mark_x - 12.0 - 56.0, 16.0),
-        ));
-        let color = match row.tone {
-            Tone::Clay => p.waiting_text,
-            Tone::Grey | Tone::Green => p.secondary,
-        };
-        view.addSubview(&self.mark_view(row.tone, rect(mark_x, line_y + 5.0, DOT, DOT)));
-        view.addSubview(&self.label(
-            &row.status,
-            12.0,
-            Weight::Regular,
-            color,
-            rect(status_x, line_y, status_w, 16.0),
-        ));
-
-        let mut bottom = 12.0;
-        let cut = detail.as_ref().is_some_and(|detail| detail.too_long);
-        if let Some(run) = row.run.as_ref().filter(|_| row.approval.is_none()) {
-            let mut x = 56.0;
-            let buttons: Vec<(&str, Sel, bool)> = if run.running {
-                vec![("Stop", sel!(runStop:), false)]
-            } else {
-                vec![
-                    ("Continue in Terminal", sel!(runTerminal:), true),
-                    ("Open in VS Code", sel!(runVsCode:), false),
-                    (
-                        if run.branch.is_some() {
-                            "Show the branch"
-                        } else {
-                            "Show the folder"
-                        },
-                        sel!(runReveal:),
-                        false,
-                    ),
-                ]
-            };
-            for (title, action, filled) in buttons {
-                let button_w = text_width(title, &self.font(13.0, Weight::Semibold)) + 28.0;
-                let button = self.pill_button(
-                    title,
-                    action,
-                    Some(if filled { p.allow } else { p.raised.into() }),
-                    if filled { p.allow_text } else { p.primary },
-                    rect(x, bottom, button_w, 30.0),
-                );
-                mark(&button, &row.id, None);
-                view.addSubview(&button);
-                x += button_w + 6.0;
-            }
-            bottom += 40.0;
-        }
-        if let (Some(approval), Some(ask)) = (&row.approval, &row.ask) {
-            bottom = self.ask_bar(&view, row, ask, approval, w, bottom);
-        }
-        if let Some(approval) = row.approval.as_ref().filter(|_| row.ask.is_none()) {
-            // Deny is safe whatever the command says; Allow only for what
-            // you can read. Allow is the one filled thing in the row.
-            let deny_x = if cut {
-                view.addSubview(&self.label(
-                    "Too long to show · allow in the editor",
-                    12.0,
-                    Weight::Regular,
-                    p.secondary,
-                    rect(122.0, bottom + 8.0, 240.0, 16.0),
-                ));
-                50.0
-            } else {
-                let allow = self.pill_button(
-                    "Allow  ↩",
-                    sel!(allow:),
-                    Some(p.allow),
-                    p.allow_text,
-                    rect(56.0, bottom, 86.0, 32.0),
-                );
-                mark(&allow, &row.id, row.request);
-                view.addSubview(&allow);
-                let mut x = 146.0;
-                if let Some(rule) = &row.always {
-                    let title = format!("Always  {rule}");
-                    let width = (text_width(&title, &self.font(13.0, Weight::Semibold)) + 28.0)
-                        .min(ALWAYS_MAX_WIDTH);
-                    let always = self.pill_button(
-                        &title,
-                        sel!(allowAlways:),
-                        Some(p.raised.into()),
-                        p.primary,
-                        rect(x, bottom, width, 32.0),
-                    );
-                    always.setToolTip(Some(&NSString::from_str(
-                        "Allow, and stop asking for this in the project",
-                    )));
-                    if let Some(cell) = always.cell() {
-                        cell.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
-                    }
-                    mark(&always, &row.id, row.request);
-                    view.addSubview(&always);
-                    x += width + 4.0;
-                }
-                x
-            };
-            let deny = self.pill_button(
-                "Deny",
-                sel!(deny:),
-                None,
-                p.secondary,
-                rect(deny_x, bottom, 64.0, 32.0),
+            self.hint(
+                &arrow,
+                &format!("{open}: back to the session where it runs."),
             );
-            mark(&deny, &row.id, row.request);
-            view.addSubview(&deny);
-            let left_w = text_width(&approval.left, &self.font(12.0, Weight::Regular)) + 6.0;
-            let left_x = w - 14.0 - 22.0 - left_w;
-            let left = self.label(
-                &approval.left,
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left_x, bottom + 8.0, left_w, 16.0),
-            );
-            left.setAlignment(NSTextAlignment::Right);
-            view.addSubview(&left);
-            // A cut command already says to answer it in the editor.
-            let guard_x = deny_x + 64.0 + 12.0;
-            // Beside Allow always there may be no room left for the lane.
-            let room = left_x - 12.0 - guard_x;
-            if let Some(guard) = row.guard.as_ref().filter(|_| !cut && room >= 60.0) {
-                let label = self.label(
-                    guard,
-                    12.0,
-                    Weight::Semibold,
-                    if row.loses.is_some() {
-                        p.waiting_text
-                    } else {
-                        p.secondary
-                    },
-                    rect(guard_x, bottom + 8.0, room, 16.0),
-                );
-                view.addSubview(&label);
-            }
-            view.addSubview(&self.countdown_ring(
-                approval.fraction,
-                approval.seconds,
-                rect(w - 14.0 - 14.0, bottom + 9.0, 14.0, 14.0),
-            ));
-            bottom += 44.0;
-        }
-        if let Some(loses) = &row.loses {
-            view.addSubview(&self.label(
-                loses,
-                12.0,
-                Weight::Regular,
-                p.waiting_text,
-                rect(60.0, bottom, w - 60.0 - 14.0, 16.0),
-            ));
-            bottom += LOSES_LINE;
-        }
-        if let Some(covers) = &row.covers {
-            view.addSubview(&self.label(
-                covers,
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(60.0, bottom, w - 60.0 - 14.0, 16.0),
-            ));
-            bottom += LOSES_LINE;
-        }
-        if let Some(detail) = detail {
-            let code_w = w - 56.0 - 14.0;
-            let code = self.box_view(
-                rect(56.0, bottom, code_w, detail.height + 9.0),
-                p.inset,
-                8.0_f64.min(p.row_radius),
-            );
-            code.addSubview(&detail.view);
-            view.addSubview(&code);
-        }
-        let top = self.helper_lines(&view, row, w, h - ROW_HEAD);
-        if row.expanded {
-            let height = expansion_height(row);
-            self.expansion(
-                &view,
-                row,
-                rect(56.0, top - height + 4.0, w - 56.0 - 14.0, height - 4.0),
-            );
+            mark(&arrow, &row.id, None);
+            view.addSubview(&arrow);
+            right -= 6.0;
         }
         if let Some(woken) = row.wake {
-            let moon = self.symbol_button(
-                if woken { "moon.fill" } else { "moon.zzz" },
+            right -= ACT;
+            let moon = self.act_button(
+                "moon.fill",
                 if woken {
                     "Stop waiting"
                 } else {
                     "Wake me when done"
                 },
                 sel!(wakeMe:),
-                if woken { p.primary } else { p.secondary },
-                rect(
-                    w - 14.0 - button_width - 28.0,
-                    h - (ROW_HEAD + 26.0) / 2.0,
-                    26.0,
-                    26.0,
-                ),
+                woken,
+                rect(right, mid - ACT / 2.0, ACT, ACT),
             );
-            moon.setWantsLayer(true);
-            if woken && let Some(layer) = moon.layer() {
-                layer.setBackgroundColor(Some(&cg(p.raised)));
-                layer.setCornerRadius(13.0);
-            }
             let wake = crate::hotkey::display(&self.config.shortcuts.wake);
-            moon.setToolTip(Some(&NSString::from_str(&if woken {
-                "Stop waiting: everything arrives again".to_string()
-            } else if wake.is_empty() {
-                "Wake me when done: everything else waits until this finishes or needs you"
-                    .to_string()
-            } else {
-                format!(
-                    "Wake me when done: everything else waits until this finishes or needs you ({wake})"
-                )
-            })));
+            self.hint(
+                &moon,
+                &if woken {
+                    "Waking you when this one is done. Click to stop: everything arrives again."
+                        .to_string()
+                } else if wake.is_empty() {
+                    "Wake me when done: everything else waits until this finishes or needs you."
+                        .to_string()
+                } else {
+                    format!(
+                        "Wake me when done: everything else waits until this finishes or needs you. {wake} does it from anywhere."
+                    )
+                },
+            );
             mark(&moon, &row.id, None);
             view.addSubview(&moon);
-        }
-        // The whole row opens the session; this is the visible way in.
-        if let Some(open) = row.open_label {
-            let button = self.symbol_button(
-                "arrow.up.forward",
-                open,
-                sel!(openSession:),
-                p.primary,
-                rect(w - 14.0 - 26.0, h - (ROW_HEAD + 26.0) / 2.0, 26.0, 26.0),
-            );
-            button.setWantsLayer(true);
-            if let Some(layer) = button.layer() {
-                layer.setBackgroundColor(Some(&cg(p.raised)));
-                layer.setCornerRadius(13.0);
+            if let Some(pick) = row.pick {
+                let badge = self.box_view(rect(right - 4.0, mid + 6.0, 14.0, 14.0), p.primary, 7.0);
+                let number = self.label(
+                    &pick.to_string(),
+                    9.5,
+                    Weight::Bold,
+                    0x000000,
+                    rect(0.0, 0.0, 14.0, 13.0),
+                );
+                number.setAlignment(NSTextAlignment::Center);
+                badge.addSubview(&number);
+                view.addSubview(&badge);
             }
-            button.setToolTip(Some(&NSString::from_str(open)));
-            mark(&button, &row.id, None);
-            view.addSubview(&button);
+            right -= 6.0;
+        }
+        let text_w = right - TEXT_X - 4.0;
+        self.name_line(&view, row, rect(TEXT_X, h - 10.0 - 17.0, text_w, 17.0));
+        // The status shares the title's line, flush right. It gets up to
+        // half the line and is cut at its end; the title takes the rest.
+        let line_y = h - 10.0 - 17.0 - 1.0 - 16.0;
+        let status_w =
+            (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(text_w / 2.0);
+        let status = self.label(
+            &row.status,
+            12.0,
+            Weight::Regular,
+            if row.tone == Tone::Clay {
+                p.waiting_text
+            } else {
+                p.secondary
+            },
+            rect(TEXT_X + text_w - status_w, line_y, status_w, 16.0),
+        );
+        status.setAlignment(NSTextAlignment::Right);
+        view.addSubview(&status);
+        view.addSubview(&self.label(
+            &row.title,
+            12.0,
+            Weight::Regular,
+            p.secondary,
+            rect(
+                TEXT_X - 2.0,
+                line_y,
+                (text_w - status_w - 6.0).max(0.0),
+                16.0,
+            ),
+        ));
+        if shows_quiet(row) {
+            self.quiet_line(&view, row, rect(TEXT_X, line_y - 2.0 - 14.0, text_w, 14.0));
+        }
+
+        let mut top = h - head;
+        let cut = detail.as_ref().is_some_and(|detail| detail.too_long);
+        let inline = detail.as_ref().is_some_and(|d| d.inline);
+        let box_h = self.ask_height(row, detail.as_ref().map_or(0.0, |d| d.height), inline);
+        if box_h > 0.0 {
+            let bw = w - 20.0;
+            let inner = box_h - 10.0;
+            let ask_box = self.box_view(
+                rect(10.0, top - inner, bw, inner),
+                p.inset,
+                10.0_f64.min(p.row_radius),
+            );
+            let mut b = BOX_PAD;
+            match (&row.approval, &row.ask) {
+                (Some(_), _) if inline => {
+                    self.answer_buttons(&ask_box, row, cut, bw, b);
+                    b += (28.0 - 17.0) / 2.0;
+                }
+                (Some(approval), Some(ask)) => self.ask_bar(&ask_box, row, ask, approval, bw, b),
+                (Some(approval), None) => self.allow_bar(&ask_box, row, approval, cut, bw, b),
+                (None, _) => {}
+            }
+            if row.approval.is_some() && !inline {
+                b += self.bar_height(row) + 6.0;
+            }
+            if let Some(loses) = &row.loses {
+                ask_box.addSubview(&self.label(
+                    loses,
+                    11.5,
+                    Weight::Regular,
+                    p.waiting_text,
+                    rect(8.0, b, bw - 16.0, BOX_LINE),
+                ));
+                b += BOX_LINE + 6.0;
+            }
+            if let Some(detail) = detail {
+                if let Some(lane) = self.lane(row) {
+                    let lane_label = self.label(
+                        &lane.to_uppercase(),
+                        10.0,
+                        Weight::Bold,
+                        if row.loses.is_some() {
+                            p.waiting_text
+                        } else {
+                            p.secondary
+                        },
+                        rect(8.0, b + detail.height - 15.0, LANE_MAX, 14.0),
+                    );
+                    self.hint(
+                        &lane_label,
+                        "Guard's lane for this call: what kind of thing it does. Settings › Guard says what each lane may do alone.",
+                    );
+                    ask_box.addSubview(&lane_label);
+                }
+                let x = self.command_x(row);
+                let holder = NSView::initWithFrame(
+                    NSView::alloc(self.mtm),
+                    rect(x - 8.0, b - 4.0, bw - x + 8.0, detail.height + 8.0),
+                );
+                holder.addSubview(&detail.view);
+                ask_box.addSubview(&holder);
+            }
+            view.addSubview(&ask_box);
+            top -= box_h;
+        }
+        if let Some(run) = row.run.as_ref().filter(|_| row.approval.is_none()) {
+            let mut buttons: Vec<(&str, Sel, &str)> = Vec::new();
+            if run.running {
+                buttons.push((
+                    "Stop",
+                    sel!(runStop:),
+                    "End the run. What it changed stays, on its branch if it has one.",
+                ));
+            }
+            buttons.push((
+                "Continue in Terminal",
+                sel!(runTerminal:),
+                "Open Terminal in its folder and resume this session there.",
+            ));
+            buttons.push((
+                "Open in VS Code",
+                sel!(runVsCode:),
+                "Open its folder in VS Code.",
+            ));
+            buttons.push(if run.branch.is_some() {
+                (
+                    "Show the branch",
+                    sel!(runReveal:),
+                    "Show its worktree in Finder.",
+                )
+            } else {
+                (
+                    "Show the folder",
+                    sel!(runReveal:),
+                    "Show its folder in Finder.",
+                )
+            });
+            let font = self.font(11.5, Weight::Semibold);
+            let mut x = TEXT_X;
+            for (title, action, hint) in buttons {
+                let bw = text_width(title, &font) + 18.0;
+                if x + bw > w - 10.0 {
+                    break;
+                }
+                let button = self.pill_button(
+                    title,
+                    action,
+                    Some(p.raised.into()),
+                    p.primary,
+                    rect(x, top - 24.0, bw, 24.0),
+                );
+                button.setFont(Some(&font));
+                mark(&button, &row.id, None);
+                self.hint(&button, hint);
+                view.addSubview(&button);
+                x += bw + 6.0;
+            }
+            top -= RUN_BAR;
+        }
+        if row.expanded {
+            let height = expansion_height(row);
+            self.expansion(
+                &view,
+                row,
+                rect(TEXT_X, top - height, w - TEXT_X - 12.0, height),
+            );
         }
         view
     }
 
-    /// Under the head: a line per helper while its chip is open, then what
-    /// Guard allowed. Returns where the rest of the row starts.
-    fn helper_lines(&self, view: &NSView, row: &RowView, w: CGFloat, mut top: CGFloat) -> CGFloat {
-        let p = self.palette;
-        if row.helpers_open {
-            let bold = self.font(12.0, Weight::Semibold);
-            let kind_w = row
-                .helpers
-                .iter()
-                .map(|(kind, _, _)| text_width(kind, &bold) + 6.0)
-                .fold(64.0, CGFloat::max)
-                .min(150.0);
-            let x = 56.0;
-            let shown = row.helpers.iter().take(HELPER_LINES);
-            for (i, (kind, call, age)) in shown.enumerate() {
-                let line_y = top - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
-                view.addSubview(&self.mark_view(Tone::Green, rect(x, line_y + 4.5, DOT, DOT)));
-                view.addSubview(&self.label(
-                    kind,
-                    12.0,
-                    Weight::Semibold,
-                    p.primary,
-                    rect(x + DOT + 6.0, line_y, kind_w, 16.0),
-                ));
-                let call_x = x + DOT + 6.0 + kind_w + 4.0;
-                view.addSubview(&self.label(
-                    call,
-                    12.0,
-                    Weight::Regular,
-                    p.secondary,
-                    rect(call_x, line_y, w - 14.0 - 50.0 - call_x, 16.0),
-                ));
-                let age = self.label(
-                    age,
-                    12.0,
-                    Weight::Regular,
-                    p.done,
-                    rect(w - 14.0 - 48.0, line_y, 48.0, 16.0),
-                );
-                age.setAlignment(NSTextAlignment::Right);
-                view.addSubview(&age);
-            }
-            if row.helpers.len() > HELPER_LINES {
-                let line_y = top - (HELPER_LINES + 1) as CGFloat * TRAIL_LINE + 2.0;
-                view.addSubview(&self.label(
-                    &format!("+{} more", row.helpers.len() - HELPER_LINES),
-                    12.0,
-                    Weight::Regular,
-                    p.done,
-                    rect(x + DOT + 6.0, line_y, 200.0, 16.0),
-                ));
-            }
-            top -= helpers_height(row);
-        }
-        if let Some(trace) = &row.guarded {
-            let label = self.label(
-                trace,
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(56.0, top - LOSES_LINE + 2.0, w - 56.0 - 14.0, 16.0),
-            );
-            label.setToolTip(Some(&NSString::from_str(trace)));
-            view.addSubview(&label);
-            top -= LOSES_LINE;
-        }
-        top
+    /// Guard's lane for a request, when there's one to show.
+    fn lane<'a>(&self, row: &'a RowView) -> Option<&'a str> {
+        row.guard.as_deref().filter(|_| row.ask.is_none())
     }
 
-    /// A question's options, one button each, or a plan's three answers, in
-    /// place of Allow and Deny; the time left stays at the bottom right.
-    /// Returns the new bottom.
+    /// Where a request's command starts in its box: after the lane.
+    fn command_x(&self, row: &RowView) -> CGFloat {
+        match self.lane(row) {
+            Some(lane) => {
+                let font = self.font(10.0, Weight::Bold);
+                8.0 + (text_width(&lane.to_uppercase(), &font) + 4.0).min(LANE_MAX) + 8.0
+            }
+            None => 8.0,
+        }
+    }
+
+    /// How wide a row's command or question wraps.
+    fn detail_width(&self, row: &RowView, width: CGFloat) -> CGFloat {
+        width - 20.0 - self.command_x(row) - 8.0
+    }
+
+    /// Allow and Deny under a request, with Always between them when it's
+    /// offered, and how long the notch can still answer on the left.
+    fn allow_bar(
+        &self,
+        ask_box: &NSView,
+        row: &RowView,
+        approval: &ApprovalView,
+        cut: bool,
+        bw: CGFloat,
+        b: CGFloat,
+    ) {
+        let x = self.answer_buttons(ask_box, row, cut, bw, b);
+        match &row.covers {
+            Some(covers) if !cut => {
+                let label = self.label(
+                    covers,
+                    11.5,
+                    Weight::Regular,
+                    self.palette.secondary,
+                    rect(8.0, b + 6.0, (x - 16.0).max(0.0), 15.0),
+                );
+                label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+                self.hint(&label, covers);
+                ask_box.addSubview(&label);
+            }
+            _ => self.time_left(ask_box, approval, cut, b, x - 8.0),
+        }
+    }
+
+    /// Deny, Always when it's offered, and Allow, from the right edge in.
+    /// Where they start, for what goes on their left.
+    fn answer_buttons(
+        &self,
+        ask_box: &NSView,
+        row: &RowView,
+        cut: bool,
+        bw: CGFloat,
+        b: CGFloat,
+    ) -> CGFloat {
+        let p = self.palette;
+        let font = self.font(12.5, Weight::Semibold);
+        let mut x = bw - 8.0;
+        // Deny is safe whatever the command says; Allow only for what
+        // you can read.
+        if !cut {
+            let title = "Allow";
+            let allow_w = text_width(title, &font) + 26.0;
+            x -= allow_w;
+            let allow = self.pill_button(
+                title,
+                sel!(allow:),
+                Some(p.allow),
+                p.allow_text,
+                rect(x, b, allow_w, 28.0),
+            );
+            allow.setFont(Some(&font));
+            mark(&allow, &row.id, row.request);
+            self.hint(&allow, "Let it do this, once.");
+            ask_box.addSubview(&allow);
+            x -= 6.0;
+            if let Some(rule) = &row.always {
+                let title = format!("Always: {rule}");
+                let always_w = (text_width(&title, &font) + 24.0).min(ALWAYS_MAX_WIDTH);
+                x -= always_w;
+                let always = self.pill_button(
+                    &title,
+                    sel!(allowAlways:),
+                    Some(p.raised.into()),
+                    p.primary,
+                    rect(x, b, always_w, 28.0),
+                );
+                always.setFont(Some(&font));
+                if let Some(cell) = always.cell() {
+                    cell.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+                }
+                mark(&always, &row.id, row.request);
+                self.hint(
+                    &always,
+                    &format!(
+                        "Allow, and save the rule {rule} so this project stops asking for it."
+                    ),
+                );
+                ask_box.addSubview(&always);
+                x -= 6.0;
+            }
+        }
+        let deny_w = text_width("Deny", &font) + 18.0;
+        x -= deny_w;
+        let deny = self.pill_button(
+            "Deny",
+            sel!(deny:),
+            None,
+            p.secondary,
+            rect(x, b, deny_w, 28.0),
+        );
+        deny.setFont(Some(&font));
+        mark(&deny, &row.id, row.request);
+        self.hint(
+            &deny,
+            "Tell it no. It carries on without this, or asks another way.",
+        );
+        ask_box.addSubview(&deny);
+        x
+    }
+
+    /// Room Deny and Allow take beside a one-line command, when nothing
+    /// else needs the bar under it: no Always, nothing it would also allow
+    /// or can't undo.
+    fn inline_answer(&self, row: &RowView) -> Option<CGFloat> {
+        if row.approval.is_none()
+            || row.ask.is_some()
+            || row.always.is_some()
+            || row.covers.is_some()
+            || row.loses.is_some()
+        {
+            return None;
+        }
+        let font = self.font(12.5, Weight::Semibold);
+        Some(text_width("Deny", &font) + 18.0 + 6.0 + text_width("Allow", &font) + 26.0 + 8.0)
+    }
+
+    /// How long the notch can still answer: the ring runs down by itself.
+    fn time_left(
+        &self,
+        ask_box: &NSView,
+        approval: &ApprovalView,
+        cut: bool,
+        b: CGFloat,
+        end: CGFloat,
+    ) {
+        let p = self.palette;
+        let ring = self.countdown_ring(
+            approval.fraction,
+            approval.seconds,
+            rect(8.0, b + 7.0, 14.0, 14.0),
+        );
+        ask_box.addSubview(&ring);
+        let text = if cut {
+            format!("{} · too long to show, allow in the editor", approval.left)
+        } else {
+            approval.left.clone()
+        };
+        let label = self.label(
+            &text,
+            11.5,
+            Weight::Regular,
+            p.secondary,
+            rect(26.0, b + 6.0, (end - 26.0).max(0.0), 15.0),
+        );
+        self.hint(
+            &label,
+            "How long Peal can still answer this. After that, answer it where the session runs.",
+        );
+        ask_box.addSubview(&label);
+    }
+
+    /// The quiet third line: each piece explains itself on hover; plan
+    /// progress carries a short bar.
+    fn quiet_line(&self, view: &NSView, row: &RowView, frame: CGRect) {
+        let p = self.palette;
+        let font = self.font(11.0, Weight::Regular);
+        let end = frame.origin.x + frame.size.width;
+        let mut x = frame.origin.x;
+        let dot_w = text_width(" · ", &font);
+        for (i, part) in row.quiet.iter().enumerate() {
+            if i > 0 {
+                if end - x < dot_w + 30.0 {
+                    break;
+                }
+                view.addSubview(&self.label(
+                    " · ",
+                    11.0,
+                    Weight::Regular,
+                    p.done,
+                    rect(x - 2.0, frame.origin.y, dot_w + 4.0, 14.0),
+                ));
+                x += dot_w;
+            }
+            let room = end - x;
+            if room < 30.0 {
+                break;
+            }
+            let text_w = (text_width(&part.text, &font) + 2.0).min(room);
+            let label = self.label(
+                &part.text,
+                11.0,
+                Weight::Regular,
+                p.done,
+                rect(x - 2.0, frame.origin.y, text_w + 4.0, 14.0),
+            );
+            self.hint(&label, &part.hint);
+            view.addSubview(&label);
+            x += text_w;
+            if let Some(fraction) = part.bar
+                && end - x > 50.0
+            {
+                view.addSubview(&self.bar(
+                    fraction,
+                    p.working,
+                    rect(x + 5.0, frame.origin.y + 5.5, 40.0, 3.0),
+                ));
+                x += 50.0;
+            }
+        }
+    }
+
+    /// A round button beside a row's text: the moon or the arrow. Lit, it
+    /// takes Allow's fill.
+    fn act_button(
+        &self,
+        symbol: &str,
+        description: &str,
+        action: Sel,
+        on: bool,
+        frame: CGRect,
+    ) -> Retained<PealButton> {
+        let p = self.palette;
+        let button = self.symbol_button(
+            symbol,
+            description,
+            action,
+            if on { p.allow_text } else { p.working_text },
+            frame,
+        );
+        if let Some(image) = button.image() {
+            let config =
+                NSImageSymbolConfiguration::configurationWithPointSize_weight(12.0, unsafe {
+                    NSFontWeightSemibold
+                });
+            button.setImage(image.imageWithSymbolConfiguration(&config).as_deref());
+        }
+        button.setWantsLayer(true);
+        if let Some(layer) = button.layer() {
+            let fill = match (on, p.allow) {
+                (true, Paint::Fill(fill)) => cg(fill),
+                (true, Paint::SystemAccent) => accent_color(),
+                (false, _) => cg(p.raised),
+            };
+            layer.setBackgroundColor(Some(&fill));
+            layer.setCornerRadius(frame.size.height / 2.0);
+        }
+        button
+    }
+
+    /// A question's options, one button each, with Back, Next and the time
+    /// left under them; or a plan's three answers. In the request's box,
+    /// from `b` up.
     fn ask_bar(
         &self,
-        view: &NSView,
+        ask_box: &NSView,
         row: &RowView,
         ask: &Ask,
         approval: &ApprovalView,
-        w: CGFloat,
-        mut bottom: CGFloat,
-    ) -> CGFloat {
+        bw: CGFloat,
+        b: CGFloat,
+    ) {
         let p = self.palette;
-        let left_w = text_width(&approval.left, &self.font(12.0, Weight::Regular)) + 6.0;
-        let left_x = w - 14.0 - 22.0 - left_w;
-        let time_left = |y: CGFloat| {
-            let left = self.label(
-                &approval.left,
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left_x, y + 8.0, left_w, 16.0),
-            );
-            left.setAlignment(NSTextAlignment::Right);
-            view.addSubview(&left);
-            view.addSubview(&self.countdown_ring(
-                approval.fraction,
-                approval.seconds,
-                rect(w - 14.0 - 14.0, y + 9.0, 14.0, 14.0),
-            ));
-        };
+        let right = bw - 8.0;
+        let font = self.font(12.5, Weight::Semibold);
         match ask {
             Ask::Questions(questions) => {
                 let state = self.answering_of(&row.id, row.request, questions.len());
                 let question = &questions[state.step];
                 let picked = &state.picked[state.step];
-                time_left(bottom - 4.0);
-                let mut text_x = 60.0;
-                if state.step > 0 {
-                    let back = self.pill_button(
-                        "Back",
-                        sel!(questionBack:),
-                        None,
-                        p.secondary,
-                        rect(52.0, bottom + 2.0, 52.0, 22.0),
-                    );
-                    mark(&back, &row.id, row.request);
-                    view.addSubview(&back);
-                    text_x = 108.0;
-                }
-                let mut text_right = left_x - 12.0;
+                let text_x: CGFloat = 26.0;
+                let mut x = right;
                 if question.multi || !picked.is_empty() {
                     let last = state.step + 1 == questions.len();
                     let title = if last { "Send  ↩" } else { "Next  ↩" };
-                    let next_w = text_width(title, &self.font(12.0, Weight::Semibold)) + 24.0;
+                    let next_w = text_width(title, &font) + 24.0;
                     let ready = !picked.is_empty();
+                    x -= next_w;
                     let next = self.pill_button(
                         title,
                         sel!(questionNext:),
                         Some(if ready { p.allow } else { p.raised.into() }),
                         if ready { p.allow_text } else { p.secondary },
-                        rect(left_x - 10.0 - next_w, bottom + 2.0, next_w, 22.0),
+                        rect(x, b, next_w, 28.0),
                     );
+                    next.setFont(Some(&font));
                     next.setEnabled(ready);
                     mark(&next, &row.id, row.request);
-                    view.addSubview(&next);
-                    text_right = left_x - 18.0 - next_w;
+                    ask_box.addSubview(&next);
+                    x -= 6.0;
                 }
+                if state.step > 0 {
+                    let back_w = text_width("Back", &font) + 18.0;
+                    x -= back_w;
+                    let back = self.pill_button(
+                        "Back",
+                        sel!(questionBack:),
+                        None,
+                        p.secondary,
+                        rect(x, b, back_w, 28.0),
+                    );
+                    back.setFont(Some(&font));
+                    mark(&back, &row.id, row.request);
+                    ask_box.addSubview(&back);
+                    x -= 6.0;
+                }
+                ask_box.addSubview(&self.countdown_ring(
+                    approval.fraction,
+                    approval.seconds,
+                    rect(8.0, b + 7.0, 14.0, 14.0),
+                ));
                 let hint = match (questions.len(), question.multi) {
-                    (1, false) => "Pick an answer, or answer in the editor".to_string(),
-                    (1, true) => "Pick any, then send".to_string(),
+                    (1, false) => format!("{} · or answer in the editor", approval.left),
+                    (1, true) => format!("{} · pick any, then send", approval.left),
                     (n, multi) => {
                         let mut hint = format!("{} of {n}", state.step + 1);
                         if !question.header.is_empty() {
@@ -5254,259 +6529,283 @@ impl Notch {
                         if multi {
                             hint += " · pick any";
                         }
-                        hint
+                        hint + &format!(" · {}", approval.left)
                     }
                 };
-                view.addSubview(&self.label(
+                ask_box.addSubview(&self.label(
                     &hint,
-                    12.0,
+                    11.5,
                     Weight::Regular,
                     p.secondary,
-                    rect(text_x, bottom + 4.0, (text_right - text_x).max(0.0), 16.0),
+                    rect(text_x, b + 6.0, (x - 6.0 - text_x).max(0.0), 15.0),
                 ));
-                bottom += QUESTION_FOOT;
-                let font = self.font(12.5, Weight::Semibold);
+                let mut y = b + QUESTION_FOOT;
+                let option_font = self.font(12.5, Weight::Semibold);
                 for (index, (label, description)) in question.options.iter().enumerate().rev() {
                     let chosen = picked.contains(&index);
                     // A left-aligned button title starts at its edge.
                     let lead = if chosen { " ✓ " } else { "   " };
-                    let title = if description.is_empty() {
-                        format!("{lead}{label}")
+                    let number = if index < 4 && self.keyboard {
+                        format!("{}  ", index + 1)
                     } else {
-                        format!("{lead}{label}  ·  {description}")
+                        String::new()
+                    };
+                    let title = if description.is_empty() {
+                        format!("{lead}{number}{label}")
+                    } else {
+                        format!("{lead}{number}{label}  ·  {description}")
                     };
                     let option = self.pill_button(
                         &title,
                         sel!(answerQuestion:),
-                        Some(if chosen {
-                            p.raised.into()
-                        } else {
-                            p.inset.into()
-                        }),
+                        Some(Paint::from(if chosen { p.raised } else { p.row })),
                         p.primary,
-                        rect(56.0, bottom, w - 56.0 - 14.0, OPTION_HEIGHT),
+                        rect(8.0, y, right - 8.0, OPTION_HEIGHT),
                     );
-                    option.setFont(Some(&font));
+                    option.setFont(Some(&option_font));
                     option.setAlignment(NSTextAlignment::Left);
                     if let Some(layer) = option.layer() {
-                        layer.setCornerRadius(10.0_f64.min(p.row_radius));
+                        layer.setCornerRadius(8.0_f64.min(p.row_radius));
                     }
                     if let Some(cell) = option.cell() {
                         cell.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
                     }
+                    if !description.is_empty() {
+                        self.hint(&option, &format!("{label}: {description}"));
+                    }
                     option.setTag(index as isize);
                     mark(&option, &row.id, row.request);
-                    view.addSubview(&option);
-                    bottom += OPTION_HEIGHT + OPTION_GAP;
+                    ask_box.addSubview(&option);
+                    y += OPTION_HEIGHT + OPTION_GAP;
                 }
-                bottom + 4.0
             }
             Ask::Plan(_) => {
-                let approve = self.pill_button(
-                    "Approve  ↩",
-                    sel!(allow:),
-                    Some(p.allow),
-                    p.allow_text,
-                    rect(56.0, bottom, 104.0, 32.0),
-                );
-                mark(&approve, &row.id, row.request);
-                view.addSubview(&approve);
-                let edits_title = "Approve, accept edits";
-                let edits_w = text_width(edits_title, &self.font(13.0, Weight::Semibold)) + 28.0;
-                let edits = self.pill_button(
-                    edits_title,
-                    sel!(approveAcceptEdits:),
-                    Some(p.raised.into()),
-                    p.primary,
-                    rect(164.0, bottom, edits_w, 32.0),
-                );
-                mark(&edits, &row.id, row.request);
-                view.addSubview(&edits);
-                let keep_x = 164.0 + edits_w + 4.0;
-                let keep = self.pill_button(
-                    "Keep planning",
-                    sel!(keepPlanning:),
-                    None,
-                    p.secondary,
-                    rect(keep_x, bottom, (left_x - 8.0 - keep_x).min(120.0), 32.0),
-                );
-                mark(&keep, &row.id, row.request);
-                view.addSubview(&keep);
-                time_left(bottom);
-                bottom + 44.0
+                let mut x = right;
+                let buttons: [(&str, Sel, Option<Paint>, u32, &str); 3] = [
+                    (
+                        "Approve  ↩",
+                        sel!(allow:),
+                        Some(p.allow),
+                        p.allow_text,
+                        "Start on the plan, asking before each edit as before.",
+                    ),
+                    (
+                        "Approve, accept edits",
+                        sel!(approveAcceptEdits:),
+                        Some(p.raised.into()),
+                        p.primary,
+                        "Start on the plan, and let it edit files without asking.",
+                    ),
+                    (
+                        "Keep planning",
+                        sel!(keepPlanning:),
+                        None,
+                        p.secondary,
+                        "Send it back to plan more. Say what to change in the editor.",
+                    ),
+                ];
+                for (title, action, fill, tint, hint) in buttons {
+                    let button_w = text_width(title, &font) + 22.0;
+                    x -= button_w;
+                    if x < 26.0 {
+                        break;
+                    }
+                    let button =
+                        self.pill_button(title, action, fill, tint, rect(x, b, button_w, 28.0));
+                    button.setFont(Some(&font));
+                    mark(&button, &row.id, row.request);
+                    self.hint(&button, hint);
+                    ask_box.addSubview(&button);
+                    x -= 6.0;
+                }
+                ask_box.addSubview(&self.countdown_ring(
+                    approval.fraction,
+                    approval.seconds,
+                    rect(8.0, b + 7.0, 14.0, 14.0),
+                ));
             }
         }
     }
 
-    /// A finished session on one line: glyph, name, title, and the status
-    /// flush right. The whole row opens it, so it has no arrow.
+    /// How tall the answering line of a request is: Allow and Deny, a
+    /// plan's answers, or a question's options over its footer.
+    fn bar_height(&self, row: &RowView) -> CGFloat {
+        match &row.ask {
+            Some(Ask::Questions(questions)) => {
+                let options = questions
+                    .get(self.question_step(row))
+                    .or(questions.last())
+                    .map_or(0, |question| question.options.len());
+                QUESTION_FOOT + (OPTION_HEIGHT + OPTION_GAP) * options as CGFloat - OPTION_GAP
+            }
+            _ => 28.0,
+        }
+    }
+
+    /// The request's box: what it asks on top, then Always' reach and what
+    /// can't be undone, then the answers.
+    fn ask_height(&self, row: &RowView, detail: CGFloat, inline: bool) -> CGFloat {
+        if inline {
+            return BOX_PAD * 2.0 + 28.0 + 10.0;
+        }
+        let mut items: Vec<CGFloat> = Vec::new();
+        if row.approval.is_some() {
+            items.push(self.bar_height(row));
+        }
+        items.extend(row.loses.iter().map(|_| BOX_LINE));
+        if detail > 0.0 {
+            items.push(detail);
+        }
+        if items.is_empty() {
+            return 0.0;
+        }
+        BOX_PAD * 2.0 + items.iter().sum::<CGFloat>() + 6.0 * (items.len() - 1) as CGFloat + 10.0
+    }
+
+    fn row_height(&self, row: &RowView, detail: CGFloat, inline: bool) -> CGFloat {
+        if row.compact {
+            return COMPACT_ROW;
+        }
+        head_height(row)
+            + self.ask_height(row, detail, inline)
+            + run_bar_height(row)
+            + expansion_height(row)
+    }
+
+    /// A finished session on one line: a grey dot, the name, the title and
+    /// how long ago. The whole row opens it.
     fn compact_row(&self, view: &NSView, row: &RowView, w: CGFloat, h: CGFloat) {
         let p = self.palette;
-        let text_y = (h - 17.0) / 2.0;
-        view.addSubview(&self.image_view(
-            self.claude_glyph.as_deref(),
-            rect(14.0, (h - 22.0) / 2.0, 22.0, 22.0),
-            6.0,
-        ));
-        let text_x = 46.0;
-        let room = w - text_x - 14.0;
-        let status_w =
-            (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(room / 2.0);
-        let status_x = w - 14.0 - status_w;
-        let mark_x = status_x - 3.0 - DOT;
-        view.addSubview(&self.mark_view(row.tone, rect(mark_x, text_y + 5.0, DOT, DOT)));
-        view.addSubview(&self.label(
+        let mid = h / 2.0;
+        view.addSubview(&self.mark_view(Tone::Grey, rect(12.0, mid - DOT / 2.0, DOT, DOT)));
+        let x = 26.0;
+        let status_font = self.font(12.0, Weight::Regular);
+        let status_w = (text_width(&row.status, &status_font) + 6.0).min((w - x) / 2.0);
+        let status = self.label(
             &row.status,
             12.0,
             Weight::Regular,
-            p.secondary,
-            rect(status_x, text_y, status_w, 16.0),
-        ));
-        let left_room = mark_x - 12.0 - text_x;
-        let name_w = (text_width(&row.name, &self.font(13.0, Weight::Bold)) + 6.0).min(left_room);
+            p.done,
+            rect(w - 12.0 - status_w, mid - 8.0, status_w, 16.0),
+        );
+        status.setAlignment(NSTextAlignment::Right);
+        view.addSubview(&status);
+        let room = w - 12.0 - status_w - 10.0 - x;
+        let name_w = (text_width(&row.name, &self.font(12.5, Weight::Semibold)) + 6.0).min(room);
         view.addSubview(&self.label(
             &row.name,
-            13.0,
-            Weight::Bold,
-            p.primary,
-            rect(text_x, text_y, name_w, 17.0),
+            12.5,
+            Weight::Semibold,
+            p.working_text,
+            rect(x - 2.0, mid - 8.0, name_w, 16.0),
         ));
-        let title_x = text_x + name_w + 4.0;
-        if left_room - name_w > 40.0 {
+        let title_x = x + name_w + 6.0;
+        if room - name_w > 40.0 {
             view.addSubview(&self.label(
                 &row.title,
                 12.0,
                 Weight::Regular,
                 p.secondary,
-                rect(title_x, text_y, mark_x - 12.0 - title_x, 16.0),
+                rect(title_x, mid - 8.0, x + room - title_x, 16.0),
             ));
         }
     }
 
-    /// The name, then the model, subagent and background chips. The panel
-    /// never widens: the chips keep their size and the name is cut short,
-    /// and if even they don't fit, they go from the right, the model last.
+    /// The name, then the model with its context ring, or a run's branch.
+    /// The panel never widens: the chips keep their size and the name is
+    /// cut short; if even they don't fit, they go.
     fn name_line(&self, view: &NSView, row: &RowView, frame: CGRect) {
         let p = self.palette;
-        let font = self.font(11.0, Weight::Semibold);
-        // The model chip carries how full the context is, as a ring.
-        let model_mark = row.context.as_ref().map_or(ChipMark::None, |(share, tip)| {
-            ChipMark::Context(*share, tip)
-        });
-        let mut chips: Vec<(&str, ChipMark, CGFloat)> = row
-            .model
-            .iter()
-            .map(|model| (model.as_str(), model_mark))
-            .chain(
-                row.plan
-                    .iter()
-                    .map(|plan| (plan.progress.as_str(), ChipMark::Progress(plan.fraction))),
-            )
-            .chain(
-                row.subagents
-                    .iter()
-                    .map(|n| (n.as_str(), ChipMark::Working)),
-            )
-            .chain(
-                row.background
-                    .iter()
-                    .map(|n| (n.as_str(), ChipMark::Working)),
-            )
-            .chain(
-                row.run
-                    .iter()
-                    .filter_map(|run| run.branch.as_deref())
-                    .map(|branch| (branch, ChipMark::None)),
-            )
-            .map(|(text, mark)| {
-                let room = match mark {
-                    ChipMark::None => 0.0,
-                    ChipMark::Working => DOT + 5.0,
-                    ChipMark::Context(..) => CONTEXT_RING + 5.0,
-                    ChipMark::Progress(_) => PROGRESS_BAR + 5.0,
-                };
-                (text, mark, 7.0 + room + text_width(text, &font) + 7.0)
-            })
-            .collect();
-        let room = |chips: &[(&str, ChipMark, CGFloat)]| {
-            frame.size.width - chips.iter().map(|(_, _, w)| w + 6.0).sum::<CGFloat>()
+        let font = self.font(10.5, Weight::Semibold);
+        let mono = NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { NSFontWeightSemibold });
+        let branch = row.run.as_ref().and_then(|run| run.branch.as_deref());
+        // A run's branch says more than its model.
+        let chip: Option<(&str, bool)> = match (branch, &row.model) {
+            (Some(branch), _) => Some((branch, true)),
+            (None, Some(model)) if !row.short => Some((model.as_str(), false)),
+            _ => None,
         };
-        while !chips.is_empty() && room(&chips) < 60.0 {
-            chips.pop();
-        }
+        let chip = chip.map(|(text, is_branch)| {
+            let ring = if is_branch || row.context.is_none() {
+                0.0
+            } else {
+                CONTEXT_RING + 4.0
+            };
+            let text_w = text_width(text, if is_branch { &mono } else { &font });
+            (text, is_branch, ring, 6.0 + ring + text_w + 6.0)
+        });
+        let chip = chip.filter(|(.., width)| frame.size.width - width - 6.0 >= 60.0);
+        let room = frame.size.width - chip.map_or(0.0, |(.., width)| width + 6.0);
         // A label pads its text by a few points each side.
-        let name_w =
-            (text_width(&row.name, &self.font(13.0, Weight::Bold)) + 6.0).min(room(&chips));
+        let name_w = (text_width(&row.name, &self.font(13.0, Weight::Semibold)) + 6.0).min(room);
         view.addSubview(&self.label(
             &row.name,
             13.0,
-            Weight::Bold,
+            Weight::Semibold,
             p.primary,
-            rect(frame.origin.x, frame.origin.y, name_w, frame.size.height),
+            rect(
+                frame.origin.x - 2.0,
+                frame.origin.y,
+                name_w,
+                frame.size.height,
+            ),
         ));
-        let mut x = frame.origin.x + name_w + 4.0;
+        let Some((text, is_branch, ring, width)) = chip else {
+            return;
+        };
+        let x = frame.origin.x + name_w + 2.0;
         let y = frame.origin.y + (frame.size.height - CHIP_HEIGHT) / 2.0;
-        for (text, chip_mark, width) in chips {
-            let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), p.inset, CHIP_HEIGHT / 2.0);
-            let mark = chip_mark;
-            let mut text_x = 7.0;
-            match mark {
-                ChipMark::None => {}
-                ChipMark::Working => {
-                    chip.addSubview(
-                        &self
-                            .mark_view(Tone::Green, rect(7.0, (CHIP_HEIGHT - DOT) / 2.0, DOT, DOT)),
-                    );
-                    text_x += DOT + 5.0;
-                }
-                ChipMark::Context(share, tip) => {
-                    // Clay once it's close to compacting.
-                    let color = if share >= CONTEXT_WARN {
-                        p.waiting
-                    } else {
-                        p.secondary
-                    };
-                    let ring_y = (CHIP_HEIGHT - CONTEXT_RING) / 2.0;
-                    chip.addSubview(&self.ring(
-                        share,
-                        0.0,
-                        color,
-                        rect(7.0, ring_y, CONTEXT_RING, CONTEXT_RING),
-                    ));
-                    chip.setToolTip(Some(&NSString::from_str(tip)));
-                    text_x += CONTEXT_RING + 5.0;
-                }
-                ChipMark::Progress(fraction) => {
-                    let bar_y = (CHIP_HEIGHT - 4.0) / 2.0;
-                    chip.addSubview(&self.bar(
-                        fraction,
-                        p.working,
-                        rect(8.0, bar_y, PROGRESS_BAR, 4.0),
-                    ));
-                    chip.setToolTip(Some(ns_string!("Steps of its to-do list done")));
-                    text_x += PROGRESS_BAR + 5.0;
-                }
+        let fill = if is_branch {
+            Fill {
+                rgb: BRANCH_FILL,
+                alpha: 1.0,
             }
-            chip.addSubview(&self.label(
-                text,
-                11.0,
-                Weight::Semibold,
-                p.secondary,
-                rect(text_x - 3.0, 2.0, width - text_x + 1.0, 14.0),
+        } else {
+            p.inset
+        };
+        let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), fill, 5.0);
+        if ring > 0.0
+            && let Some((share, tip)) = &row.context
+        {
+            // Clay once it's close to compacting.
+            let color = if *share >= self.config.warnings.clay() {
+                p.waiting
+            } else {
+                p.working_text
+            };
+            let ring_y = (CHIP_HEIGHT - CONTEXT_RING) / 2.0;
+            chip.addSubview(&self.ring(
+                *share,
+                0.0,
+                color,
+                rect(6.0, ring_y, CONTEXT_RING, CONTEXT_RING),
             ));
-            // The helpers chip opens a line per helper. Over its label, so
-            // the click isn't the row's.
-            if !row.helpers.is_empty() && row.subagents.as_deref() == Some(text) {
-                let button =
-                    self.new_button("", sel!(toggleHelpers:), rect(0.0, 0.0, width, CHIP_HEIGHT));
-                button.setTransparent(true);
-                button.setToolTip(Some(ns_string!("What each helper is on")));
-                self::mark(&button, &row.id, None);
-                chip.addSubview(&button);
-            }
-            view.addSubview(&chip);
-            x += width + 6.0;
+            self.hint(
+                &chip,
+                &format!("{tip}. The ring fills as the conversation grows; clay means it will compact soon."),
+            );
+        } else if is_branch {
+            self.hint(
+                &chip,
+                "The branch this run works on, in a worktree of its own.",
+            );
         }
+        let label = self.label(
+            text,
+            10.5,
+            Weight::Semibold,
+            if is_branch {
+                BRANCH_TEXT
+            } else {
+                p.working_text
+            },
+            rect(6.0 + ring - 2.0, 1.5, width - 6.0 - ring - 2.0, 14.0),
+        );
+        if is_branch {
+            label.setFont(Some(&mono));
+        }
+        chip.addSubview(&label);
+        view.addSubview(&chip);
     }
 
     /// A row's status mark: the clay dot waits, the turning ring works, a
@@ -5553,52 +6852,142 @@ impl Notch {
         y: CGFloat,
     ) -> CGFloat {
         let Some(music) = music else {
-            content.addSubview(&self.label(
-                "Nothing playing in Spotify",
-                13.0,
+            let p = self.palette;
+            let height = 22.0 + 44.0 + 8.0 + 18.0 + 8.0 + 15.0 + 8.0 + 28.0 + 22.0;
+            let card = self.box_view(rect(left, y - height, width, height), p.row, p.row_radius);
+            let mut top = height - 22.0 - 44.0;
+            card.addSubview(&self.box_view(
+                rect((width - 44.0) / 2.0, top, 44.0, 44.0),
+                p.inset,
+                10.0,
+            ));
+            let centered = |label: Retained<NSTextField>| {
+                label.setAlignment(NSTextAlignment::Center);
+                card.addSubview(&label);
+            };
+            top -= 8.0 + 18.0;
+            centered(self.label(
+                "Spotify isn't open",
+                13.5,
+                Weight::Semibold,
+                p.primary,
+                rect(0.0, top, width, 18.0),
+            ));
+            top -= 8.0 + 15.0;
+            centered(self.label(
+                "Start something there and it shows here, with art in the wing.",
+                11.5,
                 Weight::Regular,
-                self.palette.secondary,
-                rect(left + 4.0, y - 26.0, width - 120.0, 18.0),
+                p.secondary,
+                rect(0.0, top, width, 15.0),
             ));
-            content.addSubview(&self.push_button(
-                "Open Spotify",
+            top -= 8.0 + 28.0;
+            let title = "Open Spotify";
+            let w = text_width(title, &self.font(12.5, Weight::Semibold)) + 24.0;
+            let button = self.pill_button(
+                title,
                 sel!(openSpotify:),
-                rect(left + width - 112.0, y - 31.0, 112.0, 28.0),
-            ));
-            return y - 34.0;
+                Some(p.inset.into()),
+                p.primary,
+                rect((width - w) / 2.0, top, w, 28.0),
+            );
+            button.setFont(Some(&self.font(12.5, Weight::Semibold)));
+            card.addSubview(&button);
+            content.addSubview(&card);
+            return y - height - 8.0;
         };
-        let top = y;
+        let p = self.palette;
+        let card = self.box_view(rect(left, y - 108.0, width, 108.0), p.row, p.row_radius);
         let art = music.art.as_deref().and_then(image);
-        content.addSubview(&self.image_view(
-            art.as_deref(),
-            rect(left, top - 104.0, 104.0, 104.0),
-            14.0,
-        ));
-        let x = left + 120.0;
-        let w = width - 120.0;
-        content.addSubview(&self.label(
+        card.addSubview(&self.image_view(art.as_deref(), rect(12.0, 12.0, 84.0, 84.0), 12.0));
+        let open = self.new_button("", sel!(openSpotify:), rect(12.0, 12.0, 84.0, 84.0));
+        open.setBordered(false);
+        self.name(&open, "Open Spotify");
+        self.hint(&open, "Open Spotify");
+        card.addSubview(&open);
+
+        let (play, play_label) = if music.playing {
+            ("pause.fill", "Pause")
+        } else {
+            ("play.fill", "Play")
+        };
+        let controls = width - 12.0 - (34.0 + 8.0 + 42.0 + 8.0 + 34.0);
+        for (symbol, label, action, x, size, big) in [
+            (
+                "backward.fill",
+                "Previous track",
+                sel!(previousTrack:),
+                controls,
+                34.0,
+                false,
+            ),
+            (
+                play,
+                play_label,
+                sel!(playPause:),
+                controls + 42.0,
+                42.0,
+                true,
+            ),
+            (
+                "forward.fill",
+                "Next track",
+                sel!(nextTrack:),
+                controls + 92.0,
+                34.0,
+                false,
+            ),
+        ] {
+            let frame = rect(x, 54.0 - size / 2.0, size, size);
+            let disc = self.box_view(
+                frame,
+                if big {
+                    Fill {
+                        rgb: p.primary,
+                        alpha: 1.0,
+                    }
+                } else {
+                    p.inset
+                },
+                size / 2.0,
+            );
+            let button = self.symbol_button(
+                symbol,
+                label,
+                action,
+                if big { 0x000000 } else { p.primary },
+                rect(0.0, 0.0, size, size),
+            );
+            disc.addSubview(&button);
+            card.addSubview(&disc);
+        }
+
+        let x = 12.0 + 84.0 + 14.0;
+        let w = controls - 14.0 - x;
+        card.addSubview(&self.label(
             &music.name,
-            16.0,
-            Weight::Bold,
-            self.palette.primary,
-            rect(x, top - 22.0, w, 20.0),
+            15.0,
+            Weight::Semibold,
+            p.primary,
+            rect(x, 68.0, w, 18.0),
         ));
-        content.addSubview(&self.label(
+        card.addSubview(&self.label(
             &music.byline,
-            13.0,
+            11.5,
             Weight::Regular,
-            self.palette.secondary,
-            rect(x, top - 41.0, w, 17.0),
+            p.secondary,
+            rect(x, 53.0, w, 15.0),
         ));
 
-        let track = NSView::initWithFrame(NSView::alloc(self.mtm), rect(x, top - 56.0, w, 4.0));
+        let track = NSView::initWithFrame(NSView::alloc(self.mtm), rect(x, 43.0, w, 4.0));
         let base = CALayer::new();
-        base.setBackgroundColor(Some(&cg(self.palette.raised)));
+        base.setBackgroundColor(Some(&cg(p.inset)));
         base.setCornerRadius(2.0);
+        base.setMasksToBounds(true);
         track.setLayer(Some(&base));
         track.setWantsLayer(true);
         let fill = CALayer::new();
-        fill.setBackgroundColor(Some(&rgb(self.palette.primary)));
+        fill.setBackgroundColor(Some(&rgb(p.code)));
         fill.setCornerRadius(2.0);
         fill.setAnchorPoint(CGPoint::new(0.0, 0.5));
         fill.setFrame(rect(0.0, 0.0, w * music.fraction, 4.0));
@@ -5615,25 +7004,26 @@ impl Notch {
             fill.addAnimation_forKey(&grow, Some(ns_string!("progress")));
         }
         base.addSublayer(&fill);
-        content.addSubview(&track);
+        card.addSubview(&track);
 
         let elapsed = self.label(
             &music.elapsed,
-            11.0,
+            11.5,
             Weight::Regular,
-            self.palette.secondary,
-            rect(x, top - 74.0, 60.0, 14.0),
+            p.secondary,
+            rect(x, 22.0, 60.0, 15.0),
         );
-        content.addSubview(&elapsed);
+        card.addSubview(&elapsed);
         let total = self.label(
             &music.total,
-            11.0,
+            11.5,
             Weight::Regular,
-            self.palette.secondary,
-            rect(x + w - 60.0, top - 74.0, 60.0, 14.0),
+            p.secondary,
+            rect(x + w - 60.0, 22.0, 60.0, 15.0),
         );
         total.setAlignment(NSTextAlignment::Right);
-        content.addSubview(&total);
+        card.addSubview(&total);
+        content.addSubview(&card);
         if music.playing {
             let position = self
                 .panel_model
@@ -5645,40 +7035,7 @@ impl Notch {
             self.tick = token();
             self.after(Duration::from_secs(1), Event::Tick(self.tick));
         }
-
-        let controls_y = top - 112.0;
-        let (play, play_label) = if music.playing {
-            ("pause.fill", "Pause")
-        } else {
-            ("play.fill", "Play")
-        };
-        content.addSubview(&self.symbol_button(
-            "backward.fill",
-            "Previous track",
-            sel!(previousTrack:),
-            self.palette.primary,
-            rect(x - 6.0, controls_y, 36.0, 32.0),
-        ));
-        content.addSubview(&self.symbol_button(
-            play,
-            play_label,
-            sel!(playPause:),
-            self.palette.primary,
-            rect(x + 32.0, controls_y, 36.0, 32.0),
-        ));
-        content.addSubview(&self.symbol_button(
-            "forward.fill",
-            "Next track",
-            sel!(nextTrack:),
-            self.palette.primary,
-            rect(x + 70.0, controls_y, 36.0, 32.0),
-        ));
-        content.addSubview(&self.push_button(
-            "Open Spotify",
-            sel!(openSpotify:),
-            rect(x + w - 112.0, controls_y + 2.0, 112.0, 28.0),
-        ));
-        controls_y
+        y - 108.0 - 8.0
     }
 
     /// Keeps the elapsed time counting while the player is open, without
@@ -5703,26 +7060,57 @@ impl Notch {
     /// notch. Every control writes through [`Notch::change`].
     /// The title, General / Guard, and Done: the same on both pages.
     fn settings_header(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) {
-        content.addSubview(&self.label(
-            "Settings",
-            13.0,
-            Weight::Bold,
-            self.palette.primary,
-            rect(left + 4.0, y + 5.0, 100.0, 18.0),
-        ));
-        content.addSubview(&self.segmented(
-            &["General", "Guard", "Commands"],
-            self.settings_page,
-            sel!(pickSettingsPage:),
-            rect(left + (width - 270.0) / 2.0, y + 1.0, 270.0, 26.0),
-        ));
-        content.addSubview(&self.pill_button(
+        let p = self.palette;
+        let track = self.box_view(rect(0.0, 0.0, 0.0, 32.0), p.row, 16.0);
+        let mut x = 2.0;
+        for (page, title) in SETTINGS_PAGES.into_iter().enumerate() {
+            let tab = self.tab(
+                title,
+                sel!(pickSettingsPage:),
+                page == self.settings_page,
+                None,
+                false,
+                CGPoint::new(x, 2.0),
+            );
+            if let Some(button) = tab.subviews().lastObject()
+                && let Ok(button) = button.downcast::<NSControl>()
+            {
+                button.setTag(page as isize);
+            }
+            let w = tab.frame().size.width;
+            track.addSubview(&tab);
+            // A gold dot on About while a new version waits there.
+            if page == ABOUT_PAGE && self.update.is_some() {
+                track.addSubview(&self.box_view(rect(x + w - 9.0, 20.0, 6.0, 6.0), QUESTION, 3.0));
+            }
+            x += w;
+        }
+        // Six tabs leave room for the title only in some fonts: it's the
+        // first thing to go.
+        let room = width - 64.0 - 8.0;
+        let track_x = if x + 2.0 <= room - 82.0 {
+            content.addSubview(&self.label(
+                "Settings",
+                13.0,
+                Weight::Bold,
+                p.primary,
+                rect(left + 4.0, y + 5.0, 100.0, 18.0),
+            ));
+            left + 82.0
+        } else {
+            left
+        };
+        track.setFrame(rect(track_x, y - 2.0, x + 2.0, 32.0));
+        content.addSubview(&track);
+        let done = self.pill_button(
             "Done",
             sel!(doneSettings:),
             Some(self.palette.raised.into()),
             self.palette.primary,
             rect(left + width - 64.0, y, 64.0, 28.0),
-        ));
+        );
+        round(&done);
+        content.addSubview(&done);
     }
 
     /// One row per lane: what falls in it, and what Allow does there.
@@ -5800,8 +7188,8 @@ impl Notch {
         let trace = self.switch_group(
             &[(
                 Switch::GuardTrace,
-                "Say what Allow let through",
-                "A quiet line per row for this turn: Looks: git status, ls ×2",
+                "Show what Guard allowed",
+                "A count on each row; the list when you open it",
             )],
             width,
         );
@@ -5809,20 +7197,14 @@ impl Notch {
         trace.setFrameOrigin(CGPoint::new(left, y));
         content.addSubview(&trace);
 
-        for line in [
-            "Allow answers at once, with no drop-down. Touch ID is asked for Allow, not Deny.",
-            "Anything Guard can't read, such as $(…), sh -c or an MCP tool, always asks.",
-            "Claude Code's own allow and deny rules come first: only what it asks reaches here.",
-        ] {
-            y -= 22.0;
-            content.addSubview(&self.label(
-                line,
-                11.0,
-                Weight::Regular,
-                p.secondary,
-                rect(left + 4.0, y, width - 8.0, 14.0),
-            ));
-        }
+        y -= 22.0;
+        content.addSubview(&self.label(
+            "Anything Guard can't read for sure always asks. Can't undo never allows on its own.",
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(left + 4.0, y, width - 8.0, 14.0),
+        ));
         y -= 12.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
@@ -5837,31 +7219,86 @@ impl Notch {
         let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
         self.settings_header(&content, left, width, y);
 
-        y -= 28.0;
-        content.addSubview(&self.section("Slow commands", rect(left + 4.0, y, width, 14.0)));
-        y -= 8.0;
-        let switches = self.switch_group(
-            &[
-                (
-                    Switch::SlowCommands,
-                    "Tell me when a slow command ends",
-                    "Only while its terminal isn't in front; a click brings its tab back",
-                ),
-                (
-                    Switch::PassSound,
-                    "A sound when one passes",
-                    "A failure always sounds",
-                ),
-            ],
-            width,
-        );
-        y -= switches.frame().size.height;
-        switches.setFrameOrigin(CGPoint::new(left, y));
-        content.addSubview(&switches);
+        let hooked = shell_hooked();
+        y -= 18.0;
+        let row_h = 46.0;
+        y -= 3.0 * row_h;
+        let group = self.box_view(rect(left, y, width, 3.0 * row_h), p.row, 16.0);
+        content.addSubview(&group);
+        let switch_x = width - 14.0 - 38.0;
+        let row_y = |i: usize| (2 - i) as CGFloat * row_h;
+        for i in 1..3 {
+            group.addSubview(&self.box_view(
+                rect(14.0, row_y(i) + row_h, width - 14.0, 1.0),
+                p.inset,
+                0.0,
+            ));
+        }
+        let text = |group: &NSView, i: usize, title: &str, detail: Option<&str>, w: CGFloat| {
+            let title_y = if detail.is_some() { 23.0 } else { 15.0 };
+            group.addSubview(&self.label(
+                title,
+                13.0,
+                Weight::Regular,
+                p.primary,
+                rect(14.0, row_y(i) + title_y, w, 17.0),
+            ));
+            if let Some(detail) = detail {
+                group.addSubview(&self.label(
+                    detail,
+                    11.0,
+                    Weight::Regular,
+                    p.secondary,
+                    rect(14.0, row_y(i) + 8.0, w, 14.0),
+                ));
+            }
+        };
 
-        y -= 18.0 + 14.0;
-        content.addSubview(&self.section("When it ran at least", rect(left + 4.0, y, width, 14.0)));
-        y -= 8.0 + 26.0;
+        let (button, action, detail) = if hooked {
+            (
+                "Remove from zsh",
+                sel!(removeShell:),
+                "Added to ~/.zshrc · two marked lines",
+            )
+        } else {
+            (
+                "Add to zsh",
+                sel!(addShell:),
+                "Not in zsh yet. Add it, then open a new terminal window",
+            )
+        };
+        let button_w = text_width(button, &self.font(12.0, Weight::Semibold)) + 24.0;
+        let shell = self.pill_button(
+            button,
+            action,
+            Some(p.raised.into()),
+            p.primary,
+            rect(switch_x - 12.0 - button_w, row_y(0) + 10.0, button_w, 26.0),
+        );
+        shell.setFont(Some(&self.font(12.0, Weight::Semibold)));
+        self.hint(
+            &shell,
+            if hooked {
+                "Takes Peal's two lines out of ~/.zshrc. Open terminals keep reporting until they close."
+            } else {
+                "Adds two marked lines to ~/.zshrc that tell Peal when a command ends. Nothing else in the file changes."
+            },
+        );
+        group.addSubview(&shell);
+        text(
+            &group,
+            0,
+            "Slow commands",
+            Some(detail),
+            switch_x - 12.0 - button_w - 26.0,
+        );
+        group.addSubview(&self.switch(
+            Switch::SlowCommands,
+            "Slow commands",
+            rect(switch_x, row_y(0) + 12.0, 38.0, 22.0),
+        ));
+
+        text(&group, 1, "Report after", None, 200.0);
         let after = config::SLOW_AFTER
             .iter()
             .position(|secs| *secs == self.config.commands.after_secs);
@@ -5869,27 +7306,38 @@ impl Notch {
             &["30 s", "1 min", "5 min"],
             after.unwrap_or(0),
             sel!(pickSlowAfter:),
-            rect(left, y, 240.0, 26.0),
+            rect(width - 14.0 - 200.0, row_y(1) + 10.0, 200.0, 26.0),
         );
         // Another value set in the file: none of these is it.
         if after.is_none() {
             control.setSelectedSegment(-1);
         }
-        content.addSubview(&control);
+        self.hint(
+            &control,
+            "Only commands that ran at least this long arrive. Only while their terminal isn't in front; a click brings its tab back.",
+        );
+        group.addSubview(&control);
+
+        text(
+            &group,
+            2,
+            "Sound when one passes",
+            Some("A failure always sounds"),
+            switch_x - 26.0,
+        );
+        group.addSubview(&self.switch(
+            Switch::PassSound,
+            "Sound when one passes",
+            rect(switch_x, row_y(2) + 12.0, 38.0, 22.0),
+        ));
 
         y -= 18.0 + 14.0;
-        content.addSubview(
-            &self.section("Never for these programs", rect(left + 4.0, y, width, 14.0)),
-        );
-        y -= 8.0 + 34.0;
-        content.addSubview(&self.box_view(
-            rect(left, y, width, 34.0),
-            p.inset,
-            10.0_f64.min(p.row_radius),
-        ));
+        content.addSubview(&self.section("Never report", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0 + 40.0;
+        content.addSubview(&self.box_view(rect(left, y, width, 40.0), p.row, 16.0));
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(self.mtm),
-            rect(left + 10.0, y + 8.0, width - 20.0, 18.0),
+            rect(left + 14.0, y + 11.0, width - 28.0, 18.0),
         );
         field.setEditable(true);
         field.setSelectable(true);
@@ -5897,7 +7345,10 @@ impl Notch {
         field.setBordered(false);
         field.setDrawsBackground(false);
         field.setFocusRingType(NSFocusRingType::None);
-        field.setFont(Some(&self.font(13.0, Weight::Regular)));
+        field.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
+            12.0,
+            unsafe { NSFontWeightRegular },
+        )));
         field.setTextColor(Some(&ns_color(p.primary)));
         field.setStringValue(&NSString::from_str(&self.config.commands.ignore.join(", ")));
         if let Some(cell) = field.cell() {
@@ -5907,50 +7358,22 @@ impl Notch {
         let target: &AnyObject = &self.actions;
         unsafe { field.setTarget(Some(target)) };
         unsafe { field.setAction(Some(sel!(editIgnore:))) };
+        self.name(&field, "Never report");
         content.addSubview(&field);
         y -= 20.0;
         content.addSubview(&self.label(
-            "Programs you live in, such as an editor or ssh, run as long as you use them.",
+            "Programs you live in, such as an editor or ssh. Click the list to edit it.",
             11.0,
             Weight::Regular,
             p.secondary,
             rect(left + 4.0, y, width - 8.0, 14.0),
         ));
-
-        y -= 18.0 + 14.0;
-        content.addSubview(&self.section("Your shell", rect(left + 4.0, y, width, 14.0)));
-        let (status, detail) = if shell_hooked() {
-            (
-                "zsh reports to Peal",
-                "Added to ~/.zshrc by peal install-shell; peal uninstall-shell takes it out",
-            )
-        } else {
-            (
-                "Not set up yet",
-                "Run peal install-shell in a terminal, then open a new window",
-            )
-        };
-        y -= 8.0 + 46.0;
-        let shell = self.box_view(rect(left, y, width, 46.0), p.row, 16.0);
-        shell.addSubview(&self.label(
-            status,
-            13.0,
-            Weight::Regular,
-            p.primary,
-            rect(14.0, 23.0, width - 28.0, 17.0),
-        ));
-        shell.addSubview(&self.label(
-            detail,
-            11.0,
-            Weight::Regular,
-            p.secondary,
-            rect(14.0, 8.0, width - 28.0, 14.0),
-        ));
-        content.addSubview(&shell);
         y -= 12.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
+    /// General: what shows in the notch, and how. Nothing about Claude's
+    /// behaviour: that's the next page.
     fn settings_view(&self) -> (Retained<NSView>, CGFloat) {
         let config = &self.config;
         let content = self.blank_canvas();
@@ -5971,21 +7394,29 @@ impl Notch {
             None,
         );
         let tiles = [
-            (Switch::Spotify, "Spotify", "Art, meter and player", music),
             (
                 Switch::Claude,
                 "Claude Code",
                 "Terminal and VS Code",
                 self.claude_glyph.clone(),
+                "Sessions in any terminal or VS Code: their requests, questions and plans.",
+            ),
+            (
+                Switch::Spotify,
+                "Spotify",
+                "Art, meter, Music tab",
+                music,
+                "The album art and a meter on the closed notch, and the Music tab.",
             ),
             (
                 Switch::Scripts,
-                "Other scripts",
-                "Anything run by peal notify",
+                "Scripts",
+                "peal notify",
                 self.default_glyph.clone(),
+                "Anything you run that calls peal notify: builds, deploys, your own scripts.",
             ),
         ];
-        for (i, (switch, name, detail, glyph)) in tiles.into_iter().enumerate() {
+        for (i, (switch, name, detail, glyph, hint)) in tiles.into_iter().enumerate() {
             let x = left + i as CGFloat * (tile_width + 10.0);
             let tile = self.box_view(rect(x, y, tile_width, tile_height), self.palette.row, 16.0);
             let icon = self.image_view(
@@ -5997,6 +7428,7 @@ impl Notch {
             tile.addSubview(&icon);
             tile.addSubview(&self.switch(
                 switch,
+                name,
                 rect(
                     tile_width - 12.0 - 38.0,
                     tile_height - 12.0 - 22.0,
@@ -6018,6 +7450,7 @@ impl Notch {
                 self.palette.secondary,
                 rect(12.0, 12.0, tile_width - 24.0, 14.0),
             ));
+            self.hint(&tile, hint);
             if !switch.get(config) {
                 tile.setAlphaValue(0.5);
             }
@@ -6026,28 +7459,50 @@ impl Notch {
 
         y -= 18.0 + 14.0;
         content.addSubview(&self.section("Look", rect(left + 4.0, y, column, 14.0)));
-        content.addSubview(&self.section("Allow button", rect(right + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section("Opens when you", rect(right + 4.0, y, column, 14.0)));
         y -= 8.0;
-        content.addSubview(&self.theme_popup(rect(left, y - 24.0, column, 24.0)));
+        let look = self.box_view(rect(left, y - 84.0, column, 84.0), self.palette.row, 16.0);
+        look.addSubview(&self.label(
+            "Theme",
+            13.0,
+            Weight::Regular,
+            self.palette.primary,
+            rect(14.0, 52.0, 90.0, 17.0),
+        ));
+        look.addSubview(&self.theme_popup(rect(column - 14.0 - 140.0, 49.0, 140.0, 24.0)));
+        look.addSubview(&self.box_view(
+            rect(14.0, 42.0, column - 14.0, 1.0),
+            self.palette.inset,
+            0.0,
+        ));
+        let allow_label = self.label(
+            "Allow button",
+            13.0,
+            Weight::Regular,
+            self.palette.primary,
+            rect(14.0, 13.0, 100.0, 17.0),
+        );
+        self.hint(
+            &allow_label,
+            "Allow in the theme's own colour, or in the accent colour set in System Settings.",
+        );
+        look.addSubview(&allow_label);
         let accent = ACCENTS.iter().position(|a| *a == config.look.accent);
-        content.addSubview(&self.segmented(
-            &["Theme colour", "System accent"],
+        look.addSubview(&self.segmented(
+            &["Theme", "Accent"],
             accent.unwrap_or(0),
             sel!(pickAccent:),
-            rect(right, y - 26.0, column, 26.0),
+            rect(column - 14.0 - 140.0, 9.0, 140.0, 24.0),
         ));
-        y -= 26.0;
+        content.addSubview(&look);
 
-        y -= 18.0 + 14.0;
-        content.addSubview(&self.section("Opens when you", rect(left + 4.0, y, column, 14.0)));
-        content.addSubview(&self.section("Claude Code", rect(right + 4.0, y, column, 14.0)));
-        y -= 8.0;
+        let opens = self.box_view(rect(right, y - 84.0, column, 84.0), self.palette.row, 16.0);
         let open_on = OPEN_ON.iter().position(|o| *o == config.notch.open_on);
-        content.addSubview(&self.segmented(
+        opens.addSubview(&self.segmented(
             &["Hover", "Click", "Shortcut"],
             open_on.unwrap_or(0),
             sel!(pickOpenOn:),
-            rect(left, y - 26.0, column, 26.0),
+            rect(14.0, 46.0, column - 28.0, 26.0),
         ));
         let shortcut = crate::hotkey::display(&config.shortcuts.open);
         let reach = if shortcut.is_empty() {
@@ -6055,55 +7510,275 @@ impl Notch {
         } else {
             format!("{shortcut} opens it from anywhere")
         };
-        content.addSubview(&self.label(
+        opens.addSubview(&self.label(
             &reach,
-            11.0,
+            12.0,
             Weight::Regular,
             self.palette.secondary,
-            rect(left + 4.0, y - 26.0 - 22.0, column - 8.0, 14.0),
+            rect(14.0, 14.0, column - 28.0, 16.0),
         ));
-        let claude_rows = [
+        content.addSubview(&opens);
+        y -= 84.0;
+
+        y -= 14.0;
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    /// Alerts: how long arrivals stay and where, and when Peal speaks up on
+    /// its own. Each picker offers a few values; config.json takes any.
+    fn alerts_view(&self) -> (Retained<NSView>, CGFloat) {
+        let p = self.palette;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
+
+        let no_notch = NO_NOTCH
+            .iter()
+            .position(|n| *n == self.config.notch.no_notch);
+        let screens = self.segmented(
+            &["Pill", "Banners", "Nothing"],
+            no_notch.unwrap_or(0),
+            sel!(pickNoNotch:),
+            rect(0.0, 0.0, 0.0, 24.0),
+        );
+        screens.sizeToFit();
+        let groups: [(&str, Vec<ControlRow>); 3] = [
             (
-                Switch::ApproveFromNotch,
-                "Allow and Deny here",
-                "The editor's prompt stays up too",
+                "Arrivals",
+                vec![
+                    (
+                        "Stays on the notch",
+                        "Requests, questions, commands, your scripts",
+                        self.alert_picker(AlertPicker::Seconds),
+                        "How long an arrival stays down from the notch. Hovering holds it.",
+                    ),
+                    (
+                        "A finished session",
+                        "News, not a question, so it goes sooner",
+                        self.alert_picker(AlertPicker::FinishedSeconds),
+                        "How long a session that finished stays down.",
+                    ),
+                    (
+                        "Screens without a notch",
+                        "A second display, or a Mac without one",
+                        Retained::into_super(Retained::into_super(screens)),
+                        "A pill at the top of each such screen, a banner in Notification Center, or nothing there at all.",
+                    ),
+                    (
+                        "The pill stays",
+                        "On those screens",
+                        self.alert_picker(AlertPicker::PillSeconds),
+                        "How long the pill stays on a screen without a notch.",
+                    ),
+                    (
+                        "Follow Focus modes",
+                        "Arrivals become banners, which Focus can silence",
+                        Retained::into_super(Retained::into_super(self.switch(
+                            Switch::FollowFocus,
+                            "Follow Focus modes",
+                            rect(0.0, 0.0, 38.0, 22.0),
+                        ))),
+                        "Peal can't read Focus itself, so it hands arrivals to Notification Center, which follows it.",
+                    ),
+                ],
             ),
             (
-                Switch::QuietWhenInFront,
-                "Stay quiet when it's in front",
-                "Its app is already the front app",
+                "Usage left",
+                vec![
+                    (
+                        "Near the session limit",
+                        "Of the five-hour window, once each",
+                        self.alert_picker(AlertPicker::Session),
+                        "An arrival as the session passes each one you pick. None picked, none at all.",
+                    ),
+                    (
+                        "Near the week limit",
+                        "Once each per week",
+                        self.alert_picker(AlertPicker::Week),
+                        "An arrival as the week passes each one you pick. None picked, none at all.",
+                    ),
+                    (
+                        "Running out early",
+                        "When the week's pace ends it before it resets",
+                        Retained::into_super(Retained::into_super(self.switch(
+                            Switch::PaceWarning,
+                            "Running out early",
+                            rect(0.0, 0.0, 38.0, 22.0),
+                        ))),
+                        "From half the week used, when it would run out 12 hours or more before the reset. Both numbers are in config.json.",
+                    ),
+                ],
             ),
             (
-                Switch::OnlyWhenNeeded,
-                "Only when it needs me",
-                "No drop-down for Finished",
-            ),
-            (
-                Switch::Subagents,
-                "Subagents finishing",
-                "A soft sound and a ripple",
+                "Battery and rings",
+                vec![
+                    (
+                        "Battery while kept awake",
+                        "On battery, once each per discharge",
+                        self.alert_picker(AlertPicker::Battery),
+                        "An arrival as the battery passes each one you pick, only while Peal keeps the Mac awake.",
+                    ),
+                    (
+                        "A closed lid sleeps again at",
+                        "So a dead battery isn't the price",
+                        self.alert_picker(AlertPicker::LidSleepsAt),
+                        "With the lid closed and kept awake on battery, below this the Mac sleeps after all.",
+                    ),
+                    (
+                        "Rings turn clay at",
+                        "The context ring and the session ring",
+                        self.alert_picker(AlertPicker::ClayAt),
+                        "The context ring in a row's model chip, and the session ring by the cup.",
+                    ),
+                ],
             ),
         ];
-        let group = self.switch_group(&claude_rows, column);
-        let group_height = group.frame().size.height;
-        group.setFrameOrigin(CGPoint::new(right, y - group_height));
-        content.addSubview(&group);
-
-        // From here each column stacks on its own, so the taller Claude
-        // Code group leaves no hole under the shortcut hint.
-        let mut left_y = y - 26.0 - 22.0 - 18.0 - 14.0;
-        let mut right_y = y - group_height - 18.0 - 14.0;
-        content.addSubview(&self.section("Sounds", rect(left + 4.0, left_y, column, 14.0)));
-        content.addSubview(&self.section(
-            "Screens without a notch",
-            rect(right + 4.0, right_y, column, 14.0),
+        for (title, rows) in groups {
+            y -= 18.0 + 14.0;
+            content.addSubview(&self.section(title, rect(left + 4.0, y, width, 14.0)));
+            y -= 8.0;
+            let group = self.control_group(rows, width);
+            y -= group.frame().size.height;
+            group.setFrameOrigin(CGPoint::new(left, y));
+            content.addSubview(&group);
+        }
+        y -= 8.0 + 14.0;
+        content.addSubview(&self.label(
+            "config.json takes any value, and more: rows before +N more, the shelf's size, the pace.",
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(left + 4.0, y, width - 8.0, 14.0),
         ));
-        left_y -= 8.0;
-        right_y -= 8.0;
+        y -= 12.0;
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    /// One of the Alerts pickers, sized to its choices, its tag saying which.
+    fn alert_picker(&self, picker: AlertPicker) -> Retained<NSView> {
+        let choices = picker.choices(&self.config);
+        let current = picker.current(&self.config);
+        let labels: Vec<String> = choices.iter().map(|v| picker.label(*v)).collect();
+        let labels: Vec<_> = labels.iter().map(|l| NSString::from_str(l)).collect();
+        let target: &AnyObject = &self.actions;
+        let control = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&labels),
+                if picker.multi() {
+                    NSSegmentSwitchTracking::SelectAny
+                } else {
+                    NSSegmentSwitchTracking::SelectOne
+                },
+                Some(target),
+                Some(sel!(pickAlert:)),
+                self.mtm,
+            )
+        };
+        for (i, choice) in choices.iter().enumerate() {
+            control.setSelected_forSegment(current.contains(choice), i as isize);
+        }
+        let tag = AlertPicker::ALL
+            .iter()
+            .position(|p| *p == picker)
+            .unwrap_or(0);
+        control.setTag(tag as isize);
+        control.sizeToFit();
+        Retained::into_super(Retained::into_super(control))
+    }
+
+    /// Rows of a title, a quiet line and a control on the right, in one
+    /// group, each row explained on hover.
+    fn control_group(&self, rows: Vec<ControlRow>, width: CGFloat) -> Retained<NSView> {
+        let p = self.palette;
+        let row_height = 46.0;
+        let height = row_height * rows.len() as CGFloat;
+        let group = self.box_view(rect(0.0, 0.0, width, height), p.row, 16.0);
+        for (i, (title, detail, control, hint)) in rows.into_iter().enumerate() {
+            let row_y = height - (i + 1) as CGFloat * row_height;
+            if i > 0 {
+                group.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_height, width - 14.0, 1.0),
+                    p.inset,
+                    0.0,
+                ));
+            }
+            let size = control.frame().size;
+            control.setFrameOrigin(CGPoint::new(
+                width - 14.0 - size.width,
+                row_y + (row_height - size.height) / 2.0,
+            ));
+            let text_width = width - 14.0 - size.width - 36.0;
+            let label = self.label(
+                title,
+                13.0,
+                Weight::Regular,
+                p.primary,
+                rect(14.0, row_y + 23.0, text_width, 17.0),
+            );
+            self.hint(&label, hint);
+            group.addSubview(&label);
+            group.addSubview(&self.label(
+                detail,
+                11.0,
+                Weight::Regular,
+                p.secondary,
+                rect(14.0, row_y + 8.0, text_width, 14.0),
+            ));
+            self.hint(&control, hint);
+            group.addSubview(&control);
+        }
+        group
+    }
+
+    /// Claude: how the notch answers, and how it sounds.
+    fn claude_view(&self) -> (Retained<NSView>, CGFloat) {
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let column = (width - 10.0) / 2.0;
+        let right = left + column + 10.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
+
+        y -= 28.0;
+        content.addSubview(&self.section("Answering", rect(left + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section("Sounds", rect(right + 4.0, y, column, 14.0)));
+        y -= 8.0;
+        let answering = self.switch_group(
+            &[
+                (
+                    Switch::ApproveFromNotch,
+                    "Allow and Deny here",
+                    "The editor's prompt stays up too",
+                ),
+                (
+                    Switch::QuietWhenInFront,
+                    "Quiet when it's in front",
+                    "Its app is already the front app",
+                ),
+                (
+                    Switch::OnlyWhenNeeded,
+                    "Only when it needs me",
+                    "No drop-down for Finished",
+                ),
+                (
+                    Switch::Subagents,
+                    "Helpers finishing",
+                    "A soft sound and a ripple",
+                ),
+            ],
+            column,
+        );
+        let left_y = y - answering.frame().size.height;
+        answering.setFrameOrigin(CGPoint::new(left, left_y));
+        content.addSubview(&answering);
+
         let row_height = 36.0;
         let sounds_height = row_height * SOUND_KINDS.len() as CGFloat;
         let sounds = self.box_view(
-            rect(left, left_y - sounds_height, column, sounds_height),
+            rect(right, y - sounds_height, column, sounds_height),
             self.palette.row,
             16.0,
         );
@@ -6136,111 +7811,233 @@ impl Notch {
                 self.palette.secondary,
                 rect(column - 14.0 - 28.0, row_y + 4.0, 28.0, 28.0),
             );
+            self.hint(&preview, "Play it.");
             preview.setTag(i as isize);
             sounds.addSubview(&preview);
         }
         content.addSubview(&sounds);
+        y = left_y.min(y - sounds_height) - 14.0;
+        (content, CANVAS_HEIGHT - y + 14.0)
+    }
 
-        let no_notch = NO_NOTCH.iter().position(|n| *n == config.notch.no_notch);
-        content.addSubview(&self.segmented(
-            &["Pill at the top", "Banners only"],
-            no_notch.unwrap_or(0),
-            sel!(pickNoNotch:),
-            rect(right, right_y - 26.0, column, 26.0),
-        ));
-        let focus = self.switch_group(
-            &[(
-                Switch::FollowFocus,
-                "Follow Focus modes",
-                "Focus can silence arrivals",
-            )],
-            column,
+    /// About: the version and its update, the shortcuts, the settings file
+    /// and Quit.
+    fn about_view(&self) -> (Retained<NSView>, CGFloat) {
+        let p = self.palette;
+        let content = self.blank_canvas();
+        let left = EAR + 16.0;
+        let width = PANEL_WIDTH - 32.0;
+        let column = (width - 10.0) / 2.0;
+        let right = left + column + 10.0;
+        let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
+        self.settings_header(&content, left, width, y);
+
+        y -= 14.0 + 64.0;
+        let about = self.box_view(rect(left, y, width, 64.0), p.row, 16.0);
+        let icon =
+            NSImageView::initWithFrame(NSImageView::alloc(self.mtm), rect(14.0, 12.0, 40.0, 40.0));
+        icon.setImage(
+            NSApplication::sharedApplication(self.mtm)
+                .applicationIconImage()
+                .as_deref(),
         );
-        right_y -= 26.0 + 10.0 + focus.frame().size.height;
-        focus.setFrameOrigin(CGPoint::new(right, right_y));
-        content.addSubview(&focus);
-        left_y -= sounds_height;
-        left_y -= 18.0 + 14.0;
-        content.addSubview(&self.section("Usage left", rect(left + 4.0, left_y, column, 14.0)));
-        left_y -= 8.0;
-        let usage = self.switch_group(
-            &[
-                (
-                    Switch::SessionWarning,
-                    "Near the session limit",
-                    "One arrival at 90%",
-                ),
-                (
-                    Switch::WeekWarning,
-                    "Near the week limit",
-                    "At 75%, 90%, and a fast pace",
-                ),
-            ],
-            column,
-        );
-        left_y -= usage.frame().size.height;
-        usage.setFrameOrigin(CGPoint::new(left, left_y));
-        content.addSubview(&usage);
-        y = left_y.min(right_y);
-
-        y -= 16.0 + 20.0;
-        content.addSubview(&self.label(
-            "Saved as you go to ~/.config/peal/config.json",
-            11.0,
-            Weight::Regular,
-            self.palette.secondary,
-            rect(left + 4.0, y + 4.0, width - 220.0, 14.0),
-        ));
-        content.addSubview(&self.pill_button(
-            "Reveal in Finder",
-            sel!(revealConfig:),
-            None,
-            self.palette.secondary,
-            rect(left + width - 208.0, y, 128.0, 22.0),
-        ));
-        content.addSubview(&self.pill_button(
-            "Quit Peal",
-            sel!(quit:),
-            Some(self.palette.raised.into()),
-            self.palette.primary,
-            rect(left + width - 76.0, y, 76.0, 22.0),
-        ));
-
-        y -= 10.0 + 22.0;
+        about.addSubview(&icon);
         let current = env!("CARGO_PKG_VERSION");
-        let status = match &self.update {
-            Some((version, false)) => match &self.update_failed {
-                Some(reason) => format!("Couldn't install Peal {version}: {reason}"),
-                None => format!("Peal {version} is out. You have {current}."),
-            },
-            Some((version, true)) => format!("Installing Peal {version}…"),
-            None => format!("Peal {current}"),
-        };
-        content.addSubview(&self.label(
-            &status,
-            11.0,
-            Weight::Regular,
-            self.palette.secondary,
-            rect(left + 4.0, y + 4.0, width - 220.0, 14.0),
+        about.addSubview(&self.label(
+            &format!("Peal {current}"),
+            13.5,
+            Weight::Semibold,
+            p.primary,
+            rect(64.0, 34.0, 240.0, 18.0),
         ));
-        if let Some((_, installing)) = &self.update {
-            content.addSubview(&self.pill_button(
-                "What's new",
-                sel!(releaseNotes:),
-                None,
-                self.palette.secondary,
-                rect(left + width - 184.0, y, 104.0, 22.0),
-            ));
-            let update = self.pill_button(
-                "Update",
-                sel!(update:),
-                Some(self.palette.allow),
-                self.palette.allow_text,
-                rect(left + width - 76.0, y, 76.0, 22.0),
-            );
-            update.setEnabled(!installing);
-            content.addSubview(&update);
+        let checked = crate::update::last_checked().map(|at| {
+            let ago = at.elapsed().unwrap_or_default();
+            match panel_view::age(ago).as_str() {
+                "just now" => "checked just now".to_string(),
+                age => format!("checked {age} ago"),
+            }
+        });
+        let line = match (&self.update, &self.update_failed, self.checking) {
+            (Some((version, true)), ..) => format!("Installing {version}…"),
+            (Some((version, false)), Some(reason), _) => {
+                format!("Couldn't install {version}: {reason}")
+            }
+            (Some((version, false)), None, _) => match &checked {
+                Some(checked) => format!("{version} is out · {checked}"),
+                None => format!("{version} is out"),
+            },
+            (None, _, true) => "Checking…".to_string(),
+            (None, ..) => match &checked {
+                Some(checked) => format!("Up to date · {checked}"),
+                None => "Checks once a day".to_string(),
+            },
+        };
+        about.addSubview(&self.label(
+            &line,
+            12.0,
+            Weight::Regular,
+            p.secondary,
+            rect(64.0, 14.0, width - 64.0 - 230.0, 16.0),
+        ));
+        let font = self.font(12.5, Weight::Semibold);
+        let mut x = width - 14.0;
+        let mut buttons: Vec<(&str, Sel, bool, &str)> = Vec::new();
+        match &self.update {
+            Some((_, installing)) => {
+                buttons.push((
+                    "Update",
+                    sel!(update:),
+                    !installing,
+                    "Download it, swap it in and restart Peal. Settings stay.",
+                ));
+                buttons.push((
+                    "What's new",
+                    sel!(releaseNotes:),
+                    true,
+                    "The release notes, on GitHub.",
+                ));
+            }
+            None => buttons.push((
+                "Check now",
+                sel!(checkUpdate:),
+                !self.checking,
+                "Look for a newer Peal now, not tomorrow.",
+            )),
         }
+        for (i, (title, action, enabled, hint)) in buttons.into_iter().enumerate() {
+            let w = text_width(title, &font) + 24.0;
+            x -= w;
+            let primary = i == 0 && action == sel!(update:);
+            let button = self.pill_button(
+                title,
+                action,
+                Some(if primary { p.allow } else { p.raised.into() }),
+                if primary { p.allow_text } else { p.primary },
+                rect(x, 18.0, w, 28.0),
+            );
+            button.setFont(Some(&font));
+            button.setEnabled(enabled);
+            self.hint(&button, hint);
+            about.addSubview(&button);
+            x -= 6.0;
+        }
+        content.addSubview(&about);
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Shortcuts", rect(left + 4.0, y, column, 14.0)));
+        content.addSubview(&self.section("Peal", rect(right + 4.0, y, column, 14.0)));
+        y -= 8.0;
+        let row_height = 46.0;
+        let shortcuts = [
+            ("Open Peal", &self.config.shortcuts.open),
+            ("New session", &self.config.shortcuts.new_session),
+            ("Wake me when done", &self.config.shortcuts.wake),
+        ];
+        let keys_height = row_height * shortcuts.len() as CGFloat;
+        let keys = self.box_view(
+            rect(left, y - keys_height, column, keys_height),
+            p.row,
+            16.0,
+        );
+        let key_font = self.font(11.5, Weight::Semibold);
+        for (i, (name, combo)) in shortcuts.into_iter().enumerate() {
+            let row_y = keys_height - (i + 1) as CGFloat * row_height;
+            if i > 0 {
+                keys.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_height, column - 14.0, 1.0),
+                    p.inset,
+                    0.0,
+                ));
+            }
+            keys.addSubview(&self.label(
+                name,
+                13.0,
+                Weight::Regular,
+                p.primary,
+                rect(14.0, row_y + 14.0, column - 120.0, 17.0),
+            ));
+            let shown = crate::hotkey::display(combo);
+            let shown = if shown.is_empty() {
+                "Off".to_string()
+            } else {
+                shown
+            };
+            let w = text_width(&shown, &key_font) + 14.0;
+            let cap = self.box_view(
+                rect(column - 14.0 - w, row_y + 12.0, w, 22.0),
+                p.raised,
+                6.0,
+            );
+            let label = self.label(
+                &shown,
+                11.5,
+                Weight::Semibold,
+                p.primary,
+                rect(0.0, 3.0, w, 15.0),
+            );
+            label.setAlignment(NSTextAlignment::Center);
+            cap.addSubview(&label);
+            keys.addSubview(&cap);
+        }
+        self.hint(
+            &keys,
+            "Change them under \"shortcuts\" in the settings file.",
+        );
+        content.addSubview(&keys);
+
+        let peal_height = row_height * 2.0;
+        let peal = self.box_view(
+            rect(right, y - peal_height, column, peal_height),
+            p.row,
+            16.0,
+        );
+        for (i, (title, detail, button, action)) in [
+            (
+                "Settings file",
+                "~/.config/peal/config.json",
+                "Reveal",
+                sel!(revealConfig:),
+            ),
+            ("Quit Peal", "Back at your next login", "Quit", sel!(quit:)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row_y = peal_height - (i + 1) as CGFloat * row_height;
+            if i > 0 {
+                peal.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_height, column - 14.0, 1.0),
+                    p.inset,
+                    0.0,
+                ));
+            }
+            peal.addSubview(&self.label(
+                title,
+                13.0,
+                Weight::Regular,
+                p.primary,
+                rect(14.0, row_y + 23.0, column - 110.0, 17.0),
+            ));
+            peal.addSubview(&self.label(
+                detail,
+                11.0,
+                Weight::Regular,
+                p.secondary,
+                rect(14.0, row_y + 8.0, column - 110.0, 14.0),
+            ));
+            let w = text_width(button, &font) + 24.0;
+            let control = self.pill_button(
+                button,
+                action,
+                Some(p.raised.into()),
+                p.primary,
+                rect(column - 14.0 - w, row_y + 9.0, w, 28.0),
+            );
+            control.setFont(Some(&font));
+            peal.addSubview(&control);
+        }
+        content.addSubview(&peal);
+        y -= keys_height.max(peal_height) + 14.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
@@ -6283,15 +8080,18 @@ impl Notch {
                 self.palette.secondary,
                 rect(14.0, row_y + 8.0, text_width, 14.0),
             ));
-            group.addSubview(
-                &self.switch(*switch, rect(width - 14.0 - 38.0, row_y + 12.0, 38.0, 22.0)),
-            );
+            group.addSubview(&self.switch(
+                *switch,
+                title,
+                rect(width - 14.0 - 38.0, row_y + 12.0, 38.0, 22.0),
+            ));
         }
         group
     }
 
-    fn switch(&self, switch: Switch, frame: CGRect) -> Retained<NSSwitch> {
+    fn switch(&self, switch: Switch, name: &str, frame: CGRect) -> Retained<NSSwitch> {
         let control = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), frame);
+        self.name(&control, name);
         control.setState(if switch.get(&self.config) {
             NSControlStateValueOn
         } else {
@@ -6466,20 +8266,9 @@ impl Notch {
         label
     }
 
-    fn scale(&self) -> CGFloat {
-        self.panel.backingScaleFactor()
-    }
-
     fn new_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
         let button = button(self.mtm, &self.actions, action, frame);
         button.setTitle(&NSString::from_str(title));
-        button
-    }
-
-    fn push_button(&self, title: &str, action: Sel, frame: CGRect) -> Retained<PealButton> {
-        let button = self.new_button(title, action, frame);
-        button.setBezelStyle(NSBezelStyle::Push);
-        button.setControlSize(NSControlSize::Small);
         button
     }
 
@@ -6604,7 +8393,7 @@ impl Notch {
         }
         let ring = if usage.session_over {
             p.done
-        } else if usage.session >= crate::usage::HOT {
+        } else if usage.session >= self.config.warnings.clay() {
             p.waiting
         } else {
             p.primary
@@ -6719,82 +8508,69 @@ impl Notch {
         width: CGFloat,
         y: CGFloat,
     ) -> CGFloat {
-        const HEIGHT: CGFloat = 132.0;
-        const DIAL: CGFloat = 84.0;
+        const HEIGHT: CGFloat =
+            12.0 + 13.0 + 6.0 + 22.0 + 6.0 + 6.0 + 6.0 + 15.0 + 10.0 + 14.0 + 12.0;
         let p = self.palette;
         let top = y - 4.0;
         let strip = self.box_view(rect(left, top - HEIGHT, width, HEIGHT), p.row, p.row_radius);
-        strip.addSubview(&self.dial(
-            usage,
-            8.0,
-            5.0,
-            true,
-            rect(12.0, HEIGHT - 12.0 - DIAL, DIAL, DIAL),
-        ));
         let (ring, hand) = self.dial_colors(usage);
         let grey = |color: u32| if usage.stale { p.done } else { color };
-        let column_x = 12.0 + DIAL + 18.0;
-        let column_w = (width - column_x - 12.0 - 16.0) / 2.0;
+        let column_w = (width - 24.0 - 16.0) / 2.0;
         let columns = [
             (
-                "This session · the ring",
+                "This session",
                 &usage.session_pct,
                 usage.session,
                 &usage.session_reset,
                 ring,
-                if usage.session >= crate::usage::HOT && !usage.session_over {
+                if usage.session >= self.config.warnings.clay() && !usage.session_over {
                     p.waiting_text
                 } else {
                     grey(p.primary)
                 },
+                "The five-hour session: the ring on the dial.",
             ),
             (
-                "This week · the hand",
+                "The week",
                 &usage.week_pct,
                 usage.week,
                 &usage.week_reset,
                 hand,
                 hand,
+                "The week: the hand on the dial.",
             ),
         ];
-        let big = self.font(20.0, Weight::Semibold);
         let small = self.font(11.5, Weight::Regular);
-        for (i, (heading, pct, share, reset, color, text)) in columns.into_iter().enumerate() {
+        for (i, (heading, pct, share, reset, color, text, hint)) in columns.into_iter().enumerate()
+        {
             // "· in 3 days" goes first when the line is too long: the day
             // already says when.
             let reset = match reset.split_once(" · in ") {
                 Some((when, _)) if text_width(reset, &small) > column_w + 4.0 => when,
                 _ => reset.as_str(),
             };
-            let x = column_x + i as CGFloat * (column_w + 16.0);
-            strip.addSubview(&self.box_view(rect(x, HEIGHT - 26.0 + 3.0, 8.0, 8.0), color, 4.0));
-            strip.addSubview(&self.heading(
-                heading,
-                rect(x + 12.0, HEIGHT - 26.0, column_w - 12.0, 14.0),
-            ));
-            let pct_w = text_width(pct, &big) + 6.0;
-            let number = self.label(
+            let x = 12.0 + i as CGFloat * (column_w + 16.0);
+            let mut y = HEIGHT - 12.0 - 13.0;
+            let label = self.heading(heading, rect(x, y, column_w, 13.0));
+            self.hint(&label, hint);
+            strip.addSubview(&label);
+            y -= 6.0 + 22.0;
+            strip.addSubview(&self.label(
                 pct,
-                20.0,
+                18.0,
                 Weight::Semibold,
                 text,
-                rect(x - 2.0, HEIGHT - 60.0, pct_w, 26.0),
-            );
-            strip.addSubview(&number);
-            strip.addSubview(&self.label(
-                "used",
-                11.5,
-                Weight::Regular,
-                p.secondary,
-                rect(x + pct_w, HEIGHT - 57.0, 40.0, 15.0),
+                rect(x - 2.0, y, column_w, 22.0),
             ));
-            strip.addSubview(&self.bar(share, color, rect(x, HEIGHT - 72.0, column_w, 6.0)));
+            y -= 6.0 + 6.0;
+            strip.addSubview(&self.bar(share, color, rect(x, y, column_w, 6.0)));
+            y -= 6.0 + 15.0;
             strip.addSubview(&self.label(
                 reset,
                 11.5,
                 Weight::Regular,
                 p.secondary,
-                rect(x - 2.0, HEIGHT - 94.0, column_w + 4.0, 15.0),
+                rect(x - 2.0, y, column_w + 4.0, 15.0),
             ));
         }
         strip.addSubview(&self.label(
@@ -6802,146 +8578,87 @@ impl Notch {
             11.0,
             Weight::Regular,
             p.done,
-            rect(column_x - 2.0, 12.0, width - column_x - 10.0, 14.0),
+            rect(10.0, 12.0, width - 20.0, 14.0),
         ));
         content.addSubview(&strip);
         top - HEIGHT - 10.0
     }
 
-    /// One Allow for the sessions waiting on the same call: what it is,
-    /// whose they are, and the button. `frame`'s top is where it hangs from.
-    fn alike_strip(&self, alike: &AlikeView, frame: CGRect) -> Retained<NSView> {
-        const HEIGHT: CGFloat = 120.0;
-        let p = self.palette;
-        let w = frame.size.width;
-        let strip = self.box_view(
-            rect(frame.origin.x, frame.origin.y - HEIGHT, w, HEIGHT),
-            p.row,
-            p.row_radius,
-        );
-        strip.addSubview(&self.heading(&alike.heading, rect(14.0, HEIGHT - 26.0, w - 28.0, 14.0)));
-        // One line of it: each row below shows the whole of what it allows.
-        let first = alike.detail.lines().next().unwrap_or_default();
-        let shown = if first.len() < alike.detail.len() {
-            format!("{first} …")
-        } else {
-            first.to_string()
-        };
-        let detail = self.label(
-            &shown,
-            12.0,
-            Weight::Regular,
-            p.code,
-            rect(12.0, HEIGHT - 48.0, w - 24.0, 17.0),
-        );
-        detail.setAttributedStringValue(&self.command(&shown));
-        detail.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
-        strip.addSubview(&detail);
-        strip.addSubview(&self.label(
-            &alike.whose,
-            11.5,
-            Weight::Regular,
-            p.secondary,
-            rect(12.0, HEIGHT - 68.0, w - 24.0, 15.0),
-        ));
-        let button = self.pill_button(
-            &alike.button,
-            sel!(allowAll:),
-            Some(p.allow),
-            p.allow_text,
-            rect(12.0, 12.0, w - 24.0, 32.0),
-        );
-        button.setToolTip(Some(ns_string!(
-            "Allow each once: no rule is saved, and nothing else is let through"
-        )));
-        let members: Vec<String> = alike
-            .members
-            .iter()
-            .map(|(session, request)| format!("{session}\u{1f}{request}"))
-            .collect();
-        let _: () = unsafe {
-            msg_send![&*button, setIdentifier: &*NSString::from_str(&members.join("\u{1e}"))]
-        };
-        strip.addSubview(&button);
-        strip
-    }
-
-    /// An opened row: its plan, with the step being done bright, beside
-    /// its last steps, newest first.
+    /// An opened row: Now, Plan, Helpers and Guard, two to a line, each a
+    /// heading over a few lines.
     fn expansion(&self, view: &NSView, row: &RowView, frame: CGRect) {
         let p = self.palette;
-        let top = frame.origin.y + frame.size.height;
-        let plan = row.plan.as_ref();
-        let column_w = if plan.is_some() {
-            (frame.size.width - 18.0) / 2.0
-        } else {
-            frame.size.width
-        };
-        let mut x = frame.origin.x;
-        if let Some(plan) = plan {
-            view.addSubview(&self.heading("Plan", rect(x, top - 14.0, column_w, 14.0)));
-            for (i, (step, state)) in plan_window(&plan.steps).iter().enumerate() {
-                let line_y = top - 14.0 - 6.0 - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
-                let dot = rect(x, line_y + 2.0, 12.0, 12.0);
-                match state {
-                    TodoState::Done => view.addSubview(&self.box_view(dot, p.working, 6.0)),
-                    TodoState::Doing => view.addSubview(&self.ring(0.75, 0.0, p.working, dot)),
-                    TodoState::Pending => view.addSubview(&self.ring(0.0, 0.0, p.done, dot)),
+        let cells = expansion_cells(row);
+        let column_w = (frame.size.width - 16.0) / 2.0;
+        let bold = self.font(11.5, Weight::Semibold);
+        let mut top = frame.origin.y + frame.size.height - 2.0;
+        for pair in cells.chunks(2) {
+            for (i, (heading, lines)) in pair.iter().enumerate() {
+                let x = frame.origin.x + i as CGFloat * (column_w + 16.0);
+                view.addSubview(&self.heading(heading, rect(x, top - 13.0, column_w, 13.0)));
+                for (j, line) in lines.iter().enumerate() {
+                    let y = top - 13.0 - 4.0 - (j + 1) as CGFloat * CELL_LINE;
+                    let text = |text: &str, color: u32, x: CGFloat, w: CGFloat, weight: Weight| {
+                        view.addSubview(&self.label(
+                            text,
+                            11.5,
+                            weight,
+                            color,
+                            rect(x - 2.0, y, w + 4.0, 15.0),
+                        ));
+                    };
+                    match line {
+                        CellLine::Trail(age, tool, argument) => {
+                            text(age, p.done, x, 36.0, Weight::Regular);
+                            let tool_w = (text_width(tool, &bold) + 2.0).min(column_w / 2.0);
+                            text(tool, p.primary, x + 40.0, tool_w, Weight::Semibold);
+                            let arg_x = x + 40.0 + tool_w + 4.0;
+                            text(
+                                argument,
+                                p.secondary,
+                                arg_x,
+                                x + column_w - arg_x,
+                                Weight::Regular,
+                            );
+                        }
+                        CellLine::Step(state, step) => {
+                            let dot = rect(x, y + 2.5, 10.0, 10.0);
+                            match state {
+                                TodoState::Done => {
+                                    view.addSubview(&self.box_view(dot, p.working, 5.0))
+                                }
+                                TodoState::Doing => {
+                                    view.addSubview(&self.ring(0.75, 0.0, p.working, dot))
+                                }
+                                TodoState::Pending => {
+                                    view.addSubview(&self.ring(0.0, 0.0, p.done, dot))
+                                }
+                            }
+                            let color = if *state == TodoState::Doing {
+                                p.primary
+                            } else {
+                                p.secondary
+                            };
+                            text(step, color, x + 16.0, column_w - 16.0, Weight::Regular);
+                        }
+                        CellLine::Pair(first, rest) => {
+                            let first_w = (text_width(first, &bold) + 2.0).min(column_w / 2.0);
+                            text(first, p.primary, x, first_w, Weight::Semibold);
+                            let rest_x = x + first_w + 6.0;
+                            text(
+                                rest,
+                                p.secondary,
+                                rest_x,
+                                x + column_w - rest_x,
+                                Weight::Regular,
+                            );
+                        }
+                        CellLine::Quiet(note) => text(note, p.done, x, column_w, Weight::Regular),
+                    }
                 }
-                view.addSubview(&self.label(
-                    step,
-                    12.0,
-                    Weight::Regular,
-                    if *state == TodoState::Doing {
-                        p.primary
-                    } else {
-                        p.secondary
-                    },
-                    rect(x + 18.0, line_y, column_w - 18.0, 16.0),
-                ));
             }
-            x += column_w + 18.0;
-        }
-        view.addSubview(&self.heading("Last steps", rect(x, top - 14.0, column_w, 14.0)));
-        let bold = self.font(12.0, Weight::Semibold);
-        let tool_w = row
-            .trail
-            .iter()
-            .map(|(_, tool, _)| text_width(tool, &bold) + 4.0)
-            .fold(64.0, CGFloat::max)
-            .min(column_w / 2.0);
-        for (i, (age, tool, argument)) in row.trail.iter().enumerate() {
-            let line_y = top - 14.0 - 6.0 - (i + 1) as CGFloat * TRAIL_LINE + 2.0;
-            view.addSubview(&self.label(
-                age,
-                12.0,
-                Weight::Regular,
-                p.done,
-                rect(x - 2.0, line_y, 44.0, 16.0),
-            ));
-            view.addSubview(&self.label(
-                tool,
-                12.0,
-                Weight::Semibold,
-                p.primary,
-                rect(x + 42.0, line_y, tool_w, 16.0),
-            ));
-            view.addSubview(&self.label(
-                argument,
-                12.0,
-                Weight::Regular,
-                p.secondary,
-                rect(x + 44.0 + tool_w, line_y, column_w - 44.0 - tool_w, 16.0),
-            ));
-        }
-        if row.trail.is_empty() {
-            view.addSubview(&self.label(
-                "Nothing yet",
-                12.0,
-                Weight::Regular,
-                p.done,
-                rect(x - 2.0, top - 14.0 - 6.0 - TRAIL_LINE + 2.0, column_w, 16.0),
-            ));
+            let lines = pair.iter().map(|(_, lines)| lines.len()).max().unwrap_or(0);
+            top -= 13.0 + 4.0 + lines as CGFloat * CELL_LINE + 12.0;
         }
     }
 
@@ -6961,6 +8678,7 @@ impl Notch {
         );
         button.setImage(image.as_deref());
         button.setContentTintColor(Some(&ns_color(tint)));
+        self.name(&button, description);
         button
     }
 }
@@ -7215,11 +8933,12 @@ fn shelf_menu(view: &ShelfItem) -> Option<Retained<NSMenu>> {
     let pin = if flags.contains('p') {
         "Unpin"
     } else {
-        "Pin to Shelf"
+        "Pin to the shelf"
     };
     for (title, action, enabled) in [
         (Some(pin), sel!(pinItem:), flags.contains('t')),
         (Some("Copy"), sel!(copyItem:), true),
+        (Some("Copy path"), sel!(copyPath:), true),
         (Some("Show in Finder"), sel!(revealItem:), true),
         (None, sel!(removeItem:), true),
         (Some("Remove"), sel!(removeItem:), true),
@@ -7304,8 +9023,17 @@ fn same_shape(old: &RowView, new: &RowView) -> bool {
     head_swapped.context.clone_from(&old.context);
     head_swapped.mid_turn = old.mid_turn;
     head_swapped.wake = old.wake;
+    // The quiet line's words change in place; whether there is one changes
+    // the row's height.
+    if old.quiet.is_empty() == new.quiet.is_empty() {
+        head_swapped.quiet.clone_from(&old.quiet);
+    }
     if !old.expanded && !new.expanded {
         head_swapped.trail.clone_from(&old.trail);
+        head_swapped.plan.clone_from(&old.plan);
+        head_swapped.helpers.clone_from(&old.helpers);
+        head_swapped.guarded.clone_from(&old.guarded);
+        head_swapped.guarded_total = old.guarded_total;
     }
     head_swapped == *old
 }
@@ -7342,15 +9070,63 @@ pub fn overlay(panel: &NSPanel) {
 }
 
 /// What an arrival shows beside its text: album art, or the source's glyph.
-pub fn picture(
-    banner: &Banner,
-    claude: &Option<Retained<NSImage>>,
-    default: &Option<Retained<NSImage>>,
-) -> Option<Retained<NSImage>> {
+pub fn picture(banner: &Banner, glyphs: &Glyphs) -> Option<Retained<NSImage>> {
     match &banner.image {
         Some(Image::File(path)) => image(path),
-        Some(Image::Glyph(Glyph::Claude)) => claude.clone(),
-        Some(Image::Glyph(Glyph::Default)) | None => default.clone(),
+        Some(Image::Glyph(Glyph::Claude)) => glyphs.claude.clone(),
+        Some(Image::Glyph(Glyph::Peal)) => glyphs.peal.clone(),
+        Some(Image::Glyph(Glyph::Default)) | None => glyphs.default.clone(),
+    }
+}
+
+/// The arrival glyphs, read once from the bundle.
+pub struct Glyphs {
+    pub claude: Option<Retained<NSImage>>,
+    pub default: Option<Retained<NSImage>>,
+    pub peal: Option<Retained<NSImage>>,
+}
+
+impl Glyphs {
+    pub fn load(resources: Option<&Path>) -> Self {
+        let glyph = |name: &str| resources.and_then(|dir| image(&dir.join("Glyphs").join(name)));
+        Self {
+            claude: glyph("claude.png"),
+            default: glyph("default.png"),
+            peal: glyph("peal.png"),
+        }
+    }
+}
+
+/// VoiceOver says an arrival once, as the pill or notch shows it; what
+/// needs you interrupts whatever it was reading.
+pub fn speak(banner: &Banner) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let line = banner.line();
+    let text = match (banner.urgent(), line.is_empty()) {
+        (true, true) => format!("{} needs you", banner.title),
+        (true, false) => format!("{} needs you: {line}", banner.title),
+        (false, true) => banner.title.clone(),
+        (false, false) => format!("{}. {line}", banner.title),
+    };
+    let priority = if banner.urgent() {
+        NSAccessibilityPriorityLevel::High
+    } else {
+        NSAccessibilityPriorityLevel::Medium
+    };
+    let text = NSString::from_str(&text);
+    let priority = NSNumber::new_isize(priority.0);
+    unsafe {
+        let info = NSDictionary::<NSString, AnyObject>::from_slices(
+            &[NSAccessibilityAnnouncementKey, NSAccessibilityPriorityKey],
+            &[text.as_ref(), priority.as_ref()],
+        );
+        NSAccessibilityPostNotificationWithUserInfo(
+            &NSApplication::sharedApplication(mtm),
+            NSAccessibilityAnnouncementRequestedNotification,
+            Some(&info),
+        );
     }
 }
 
@@ -7365,6 +9141,14 @@ pub fn play(sound: Sound) {
     }
 }
 
+/// Places, choices and Done are capsules in every theme; actions take the
+/// theme's corner.
+fn round(button: &NSView) {
+    if let Some(layer) = button.layer() {
+        layer.setCornerRadius(button.frame().size.height / 2.0);
+    }
+}
+
 fn symbol_exists(name: &str) -> bool {
     NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)
         .is_some()
@@ -7375,86 +9159,109 @@ const OPTION_HEIGHT: CGFloat = 30.0;
 const OPTION_GAP: CGFloat = 4.0;
 const QUESTION_FOOT: CGFloat = 28.0;
 
-/// How tall a row's answering part is: Allow and Deny, a plan's three
-/// answers, or one button per option of the question on screen.
-fn approval_height(row: &RowView, step: usize) -> CGFloat {
-    match (&row.approval, &row.ask) {
-        (None, _) => 0.0,
-        (Some(_), Some(Ask::Questions(questions))) => {
-            let options = questions
-                .get(step)
-                .or(questions.last())
-                .map_or(0, |question| question.options.len());
-            QUESTION_FOOT + (OPTION_HEIGHT + OPTION_GAP) * options as CGFloat + 4.0
-        }
-        (Some(_), _) => 44.0,
+/// A line in an opened row's grid.
+enum CellLine<'a> {
+    /// How long ago, the tool, and on what.
+    Trail(&'a str, &'a str, &'a str),
+    Step(TodoState, &'a str),
+    /// Something bold, then what it's on: a helper, or a Guard lane.
+    Pair(&'a str, &'a str),
+    Quiet(String),
+}
+
+/// The most lines a cell of the opened grid lists; past them, a count.
+const CELL_LINES: usize = 4;
+const CELL_LINE: CGFloat = 16.0;
+/// The plan steps an opened row lists; past them, the window follows the
+/// step being done.
+const PLAN_LINES: usize = 5;
+
+/// An opened row's cells, in order: Now always, then Plan, Helpers and
+/// Guard when it has them.
+fn expansion_cells(row: &RowView) -> Vec<(String, Vec<CellLine<'_>>)> {
+    let mut cells = Vec::new();
+    let mut now: Vec<CellLine> = row
+        .trail
+        .iter()
+        .take(CELL_LINES)
+        .map(|(age, tool, argument)| CellLine::Trail(age, tool, argument))
+        .collect();
+    if now.is_empty() {
+        now.push(CellLine::Quiet("Nothing yet".into()));
     }
+    cells.push(("Now".to_string(), now));
+    if let Some(plan) = &row.plan {
+        cells.push((
+            format!("Plan · {}", plan.progress),
+            plan_window(&plan.steps)
+                .iter()
+                .map(|(step, state)| CellLine::Step(*state, step))
+                .collect(),
+        ));
+    }
+    let counted = |lines: &mut Vec<CellLine>, total: usize| {
+        if total > CELL_LINES {
+            lines.push(CellLine::Quiet(format!("+{} more", total - CELL_LINES)));
+        }
+    };
+    if !row.helpers.is_empty() {
+        let mut lines: Vec<CellLine> = row
+            .helpers
+            .iter()
+            .take(CELL_LINES)
+            .map(|(kind, call, _)| CellLine::Pair(kind, call))
+            .collect();
+        counted(&mut lines, row.helpers.len());
+        cells.push((format!("Helpers · {}", row.helpers.len()), lines));
+    }
+    if !row.guarded.is_empty() {
+        let total = row.guarded_total;
+        let mut lines: Vec<CellLine> = row
+            .guarded
+            .iter()
+            .take(CELL_LINES)
+            .map(|(lane, calls)| CellLine::Pair(lane, calls))
+            .collect();
+        counted(&mut lines, row.guarded.len());
+        cells.push((format!("Guard allowed {total}"), lines));
+    }
+    cells
+}
+
+/// The space between a row and the next.
+fn row_gap(row: &RowView) -> CGFloat {
+    if row.compact { COMPACT_GAP } else { ROW_GAP }
+}
+
+/// The quiet third line shows unless the list is busy.
+fn shows_quiet(row: &RowView) -> bool {
+    !row.short && !row.quiet.is_empty()
+}
+
+fn head_height(row: &RowView) -> CGFloat {
+    ROW_HEAD + if shows_quiet(row) { QUIET_LINE } else { 0.0 }
 }
 
 /// A dispatched session's buttons, when it isn't waiting on you.
 fn run_bar_height(row: &RowView) -> CGFloat {
     if row.run.is_some() && row.approval.is_none() {
-        40.0
+        RUN_BAR
     } else {
         0.0
     }
-}
-
-/// What a chip shows before its text.
-#[derive(Clone, Copy)]
-enum ChipMark<'a> {
-    None,
-    /// The turning ring of something working.
-    Working,
-    /// How full the context is, and its tooltip.
-    Context(f64, &'a str),
-    /// How far through its to-do list.
-    Progress(f64),
-}
-
-/// The short bar in the plan's chip.
-const PROGRESS_BAR: CGFloat = 16.0;
-/// The plan steps an opened row lists; past them, the window follows the
-/// step being done.
-const PLAN_LINES: usize = 7;
-const TRAIL_LINE: CGFloat = 20.0;
-
-/// The opened part of a row: its plan beside its trail, a heading and a
-/// line per step.
-/// The most helpers listed by name; the rest are counted.
-const HELPER_LINES: usize = 5;
-
-fn helpers_height(row: &RowView) -> CGFloat {
-    if !row.helpers_open {
-        return 0.0;
-    }
-    let lines = row.helpers.len().min(HELPER_LINES) + usize::from(row.helpers.len() > HELPER_LINES);
-    lines as CGFloat * TRAIL_LINE + 4.0
-}
-
-/// What the row adds under its head: helpers and the Guard trace.
-fn head_extra(row: &RowView) -> CGFloat {
-    if row.compact {
-        return 0.0;
-    }
-    helpers_height(row)
-        + if row.guarded.is_some() {
-            LOSES_LINE
-        } else {
-            0.0
-        }
 }
 
 fn expansion_height(row: &RowView) -> CGFloat {
     if !row.expanded {
         return 0.0;
     }
-    let plan = row
-        .plan
-        .as_ref()
-        .map_or(0, |plan| plan.steps.len().min(PLAN_LINES));
-    let lines = plan.max(row.trail.len()).max(1);
-    8.0 + 14.0 + 6.0 + lines as CGFloat * TRAIL_LINE + 4.0
+    2.0 + expansion_cells(row)
+        .chunks(2)
+        .map(|pair| {
+            let lines = pair.iter().map(|(_, lines)| lines.len()).max().unwrap_or(0);
+            13.0 + 4.0 + lines as CGFloat * CELL_LINE + 12.0
+        })
+        .sum::<CGFloat>()
 }
 
 /// The steps of a plan worth showing: all of them, or a window that keeps
@@ -7467,14 +9274,12 @@ fn plan_window(steps: &[(String, TodoState)]) -> &[(String, TodoState)] {
         .iter()
         .position(|(_, state)| *state != TodoState::Done)
         .unwrap_or(steps.len() - 1);
-    let start = doing.saturating_sub(2).min(steps.len() - PLAN_LINES);
+    let start = doing.saturating_sub(1).min(steps.len() - PLAN_LINES);
     &steps[start..start + PLAN_LINES]
 }
 
 /// The context ring in the model chip.
 const CONTEXT_RING: CGFloat = 9.0;
-/// Past this share, the ring turns clay: the session is near compacting.
-const CONTEXT_WARN: f64 = 0.8;
 
 /// What the New session tab has picked and typed.
 struct Compose {
@@ -7501,13 +9306,6 @@ impl Default for Compose {
     }
 }
 
-/// The prompts most worth a click, offered under the field.
-const PRESETS: [&str; 3] = [
-    "Run the tests and fix what fails",
-    "Review my uncommitted changes",
-    "Write the commit message",
-];
-
 /// Scrolling commands, keyed by row and request.
 type Scrolled = Vec<(String, Retained<NSScrollView>)>;
 
@@ -7530,6 +9328,8 @@ type Drawn = Vec<(Retained<NSView>, CGRect)>;
 struct Detail {
     view: Retained<NSView>,
     height: CGFloat,
+    /// One line with Deny and Allow beside it.
+    inline: bool,
     /// Longer than the notch lays out: Allow isn't offered.
     too_long: bool,
     /// Set when it is taller than its box and scrolls.
@@ -7699,6 +9499,16 @@ enum Side {
 
 /// A hairline around art and glyphs, so a dark cover keeps its edge on the
 /// black notch.
+/// How long the cursor rests before a hint shows, and how wide it wraps.
+/// Opening Settings looks for a release again once the last look is older.
+const UPDATE_RECHECK: Duration = Duration::from_secs(60 * 60);
+const HINT_DELAY: Duration = Duration::from_millis(600);
+const HINT_WIDTH: CGFloat = 260.0;
+const HINT_FILL: Fill = Fill {
+    rgb: 0x2C2C2E,
+    alpha: 0.98,
+};
+
 const HAIRLINE: Fill = Fill {
     rgb: 0xFFFFFF,
     alpha: 0.18,
@@ -7758,6 +9568,7 @@ fn status_layers(root: &CALayer, scale: CGFloat) -> StatusLayers {
         count: text(),
         second: text(),
         word: text(),
+        held: text(),
     }
 }
 
@@ -8006,19 +9817,6 @@ pub fn resources_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_finished_session_drops_down_briefly_and_anything_else_stays_longer() {
-        assert_eq!(
-            arrival_time(Origin::Claude(Kind::Finished)),
-            Duration::from_secs(2)
-        );
-        assert_eq!(
-            arrival_time(Origin::Claude(Kind::Approval)),
-            Duration::from_secs(4)
-        );
-        assert_eq!(arrival_time(Origin::Spotify), Duration::from_secs(4));
-    }
 
     #[test]
     fn the_program_of_a_shell_command_is_found_in_utf16() {

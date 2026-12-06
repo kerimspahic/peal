@@ -400,6 +400,9 @@ pub enum Left {
     /// A moon in place of Claude's mark while wake me holds everything
     /// else back.
     Asleep,
+    /// The shelf's tray and how many items are in transit. The notch adds
+    /// it: only it holds the shelf.
+    Shelf(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -410,6 +413,8 @@ pub enum Right {
     Claude(Status),
     /// Keep awake's minutes left; `None` when it has no end.
     Awake(Option<u64>),
+    /// Nothing: only the left wing has something to say.
+    Empty,
 }
 
 /// What Claude's wing counts. `done` is only counted when nothing is waiting
@@ -487,10 +492,6 @@ pub struct Power {
     pub percent: Option<u8>,
 }
 
-/// Below this, on battery, the lid closing lets the Mac sleep again: a
-/// laptop that dies in a bag loses more than the session it was kept for.
-pub const LID_FLOOR: u8 = 5;
-
 /// How long the Mac is kept from sleeping.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepAwake {
@@ -533,6 +534,10 @@ pub struct Store {
     lid: Lid,
     lid_ready: bool,
     power: Power,
+    /// Below this, on battery, the lid closing lets the Mac sleep again: a
+    /// laptop that dies in a bag loses more than the session it was kept
+    /// for. Settings' "Lid sleeps at"; 5% until it's set.
+    lid_floor: Option<u8>,
     runs: Vec<Run>,
     /// Wake me: the session whose news alone comes through, and how many
     /// arrivals have been held back meanwhile.
@@ -948,47 +953,53 @@ impl Store {
     /// Claude has the right wing whenever a session is live, in priority
     /// order: waiting, working, then just finished. Music keeps the left
     /// wing, and its meter moves beside the art while Claude has the right.
+    /// The wings, each showing one thing. The left, in order: something
+    /// needs you, wake me, music, keep awake, then Claude working (the
+    /// notch puts the shelf before that). The right: Claude while a session
+    /// is live, else the music's meter, else keep awake's minutes.
     pub fn model(&self, now: Instant) -> NotchModel {
         let status = self.status(now);
         let music = self.music.as_ref().filter(|m| m.visible(now));
-        match (music, status.any()) {
-            (Some(music), true) => NotchModel::Wings {
-                left: Left::ArtAndMeter {
+        let awake = self.awake(now);
+        let left = if status.waiting > 0 {
+            Some(Left::Claude { needs_you: true })
+        } else if self.wake.is_some() && status.any() {
+            Some(Left::Asleep)
+        } else if let Some(music) = music {
+            Some(if status.any() {
+                Left::ArtAndMeter {
                     art: music.art.clone(),
                     playing: music.track.playing,
-                },
-                right: Right::Claude(status),
-            },
-            (Some(music), false) => NotchModel::Wings {
-                left: Left::Art(music.art.clone()),
-                right: if music.track.playing {
-                    Right::Meter
-                } else {
-                    Right::Paused
-                },
-            },
-            (None, true) => NotchModel::Wings {
-                left: if self.wake.is_some() {
-                    Left::Asleep
-                } else {
-                    Left::Claude {
-                        needs_you: status.waiting > 0,
-                    }
-                },
-                right: Right::Claude(status),
-            },
-            // The notch is the notch's height and no more, so keep awake
-            // shows on the wings it already has, as a session would.
-            (None, false) => match self.awake(now) {
-                Some(awake) => NotchModel::Wings {
-                    left: Left::Awake,
-                    right: Right::Awake(match awake {
-                        KeepAwake::For { until, .. } => Some((*until - now).as_secs().div_ceil(60)),
-                        _ => None,
-                    }),
-                },
-                None => NotchModel::Idle,
-            },
+                }
+            } else {
+                Left::Art(music.art.clone())
+            })
+        } else if awake.is_some() {
+            Some(Left::Awake)
+        } else if status.any() {
+            Some(Left::Claude { needs_you: false })
+        } else {
+            None
+        };
+        let right = if status.any() {
+            Right::Claude(status)
+        } else if let Some(music) = music {
+            if music.track.playing {
+                Right::Meter
+            } else {
+                Right::Paused
+            }
+        } else if let Some(awake) = awake {
+            Right::Awake(match awake {
+                KeepAwake::For { until, .. } => Some((*until - now).as_secs().div_ceil(60)),
+                _ => None,
+            })
+        } else {
+            Right::Empty
+        };
+        match left {
+            Some(left) => NotchModel::Wings { left, right },
+            None => NotchModel::Idle,
         }
     }
 
@@ -1045,10 +1056,17 @@ impl Store {
         self.power = power;
     }
 
+    pub fn set_lid_floor(&mut self, percent: u8) {
+        self.lid_floor = Some(percent);
+    }
+
     /// Whether the lid closing should leave the Mac running now.
     pub fn lid_wanted(&self, now: Instant) -> bool {
         let power = self.power;
-        let low = power.on_battery && power.percent.is_some_and(|p| p <= LID_FLOOR);
+        let low = power.on_battery
+            && power
+                .percent
+                .is_some_and(|p| p <= self.lid_floor.unwrap_or(5));
         self.awake(now).is_some()
             && !low
             && match self.lid {
@@ -1757,10 +1775,11 @@ mod tests {
             store.model(now),
             wings(art_and_meter(true), claude(0, 1, 0))
         );
+        // Something that needs you takes the left wing from the music.
         store.apply(event("a", "/p/peal"), Activity::Waiting, now);
         assert_eq!(
             store.model(now),
-            wings(art_and_meter(true), claude(1, 0, 0))
+            wings(Left::Claude { needs_you: true }, claude(1, 0, 0))
         );
         store.apply(event("a", "/p/peal"), Activity::Finished, now);
         assert_eq!(
@@ -1769,6 +1788,24 @@ mod tests {
         );
         let later = now + DONE_SHOWN;
         assert_eq!(store.model(later), wings(Left::Art(None), Right::Meter));
+    }
+
+    #[test]
+    fn the_left_wing_shows_one_thing_in_order() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        store.keep_awake(Some(KeepAwake::Always));
+        assert_eq!(store.model(now), wings(Left::Awake, Right::Awake(None)));
+        store.set_track(track("t1", false), now);
+        assert_eq!(store.model(now), wings(Left::Art(None), Right::Paused));
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.set_wake(Some("a".into()));
+        assert_eq!(store.model(now), wings(Left::Asleep, claude(0, 1, 0)));
+        store.apply(event("a", "/p/peal"), Activity::Waiting, now);
+        assert_eq!(
+            store.model(now),
+            wings(Left::Claude { needs_you: true }, claude(1, 0, 0))
+        );
     }
 
     #[test]
@@ -2222,7 +2259,11 @@ mod tests {
         assert!(!store.lid_wanted(t0));
         store.set_lid(Lid::Battery, true);
         assert!(store.lid_wanted(t0));
-        store.set_power(battery(LID_FLOOR));
+        store.set_power(battery(5));
+        assert!(!store.lid_wanted(t0));
+        store.set_power(battery(12));
+        assert!(store.lid_wanted(t0));
+        store.set_lid_floor(15);
         assert!(!store.lid_wanted(t0));
     }
 
