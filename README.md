@@ -134,6 +134,9 @@ from anywhere.
 | Return | Allow the selected request |
 | Escape | Close the notch (never denies) |
 
+A click while the notch is still opening isn't lost: it lands on what you
+clicked once the panel settles.
+
 ### New session
 
 The **New session** tab (⌃⌥N) starts Claude Code from the notch: pick one of
@@ -161,6 +164,35 @@ Each session's model chip has a ring for how full its context is, measured
 against the point where Claude Code compacts it: the `autoCompactWindow` you
 set with `/autocompact`, or the window Claude Code picks for the model. It
 turns clay past 80%.
+
+### Usage left
+
+The dial left of the cup is your plan's usage: the ring is the five-hour
+session, the hand the week. Click it for both numbers, when each resets, and
+how old the reading is. Peal makes no calls of its own; it reads the cache
+Claude Code keeps in `~/.claude.json`, which Claude Code fetches when you open
+`/usage` and on a few occasional checks, not with every request. Past an hour
+the numbers turn grey and nothing warns from them.
+
+A fresh reading warns once per window: the session at 90%, the week at 75% and
+90%, and the week's pace once half of it is used, when at that rate it would
+run out more than 12 hours before it resets. Turn either off under **Usage
+left** in settings.
+
+### A session's trail and plan
+
+Click a session's row to open it: the last five tool calls its main agent
+made, and, when it keeps a to-do list, the plan with what's done, what it's on
+and what's next. The plan's progress also shows on the row as a chip, such as
+"2 of 5". A row with nothing to show opens its session instead.
+
+### Allow all
+
+When two or more sessions wait on the same call, such as `npm test`, a strip
+above the rows names them, says whether they share a folder (the same command
+does different things in different ones), and offers **Allow all**. It never
+covers a question, a plan, or a lane set to Touch ID, and each row it let go
+on says "allowed with" the others for a minute.
 
 ### Keep awake
 
@@ -283,6 +315,7 @@ dotfiles. Every key is optional; these are the defaults.
     "subagents": true
   },
   "scripts": { "enabled": true },
+  "usage":   { "sessionWarning": true, "weekWarning": true },
   "sounds":  {
     "approval": "Funk",
     "question": "Submarine",
@@ -300,6 +333,9 @@ dotfiles. Every key is optional; these are the defaults.
 - `noNotch`: `pill` or `banners`, for screens without a notch.
 - `subagents`: a subagent finishing plays its own soft sound and sends one
   ripple out from the Claude glyph. It never drops down or posts a banner.
+- `usage`: `sessionWarning` drops down at 90% of the five-hour session;
+  `weekWarning` at 75% and 90% of the week, and when its pace would use it up
+  early.
 - Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
   `touchId` (an `allow` there is read as `ask`).

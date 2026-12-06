@@ -43,8 +43,12 @@ Past the phases, each release adds to what's built:
   says what else its rule allows; Dispatch gets its own branch, Stop,
   Continue in Terminal, Open in VS Code and a history; releases can be
   signed with one certificate so macOS keeps Peal's permissions.
-- **Next:** the activity trail (last five calls) and plan progress in an
-  opened row, Allow all alike, then slow commands and wake me when done.
+- **0.6:** usage left, a dial in the toolbar for the five-hour session and
+  the week with warnings near the limits, read from Claude Code's own cache;
+  an opened row shows the session's last five calls and its plan; Allow all
+  for sessions waiting on the same call; a click while the notch opens is
+  kept.
+- **Next:** slow commands and wake me when done.
 
 ## 0. Skeleton (done)
 
