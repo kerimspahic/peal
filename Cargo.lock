@@ -223,6 +223,7 @@ name = "peal-cli"
 version = "0.7.0"
 dependencies = [
  "peal-proto",
+ "serde",
  "serde_json",
 ]
 

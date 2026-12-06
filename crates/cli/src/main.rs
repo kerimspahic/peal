@@ -156,12 +156,7 @@ fn send_to_running(message: Message) -> io::Result<()> {
 fn read_hook() -> io::Result<Message> {
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
-    let mut payload: serde_json::Value = serde_json::from_str(&input)?;
-    // A tool's whole output, which can run to megabytes. Nothing in Peal
-    // reads it.
-    if let Some(fields) = payload.as_object_mut() {
-        fields.remove("tool_response");
-    }
+    let Payload(payload) = serde_json::from_str(&input)?;
     Ok(Message::Hook {
         payload,
         host: std::env::var("__CFBundleIdentifier").ok(),
@@ -170,6 +165,38 @@ fn read_hook() -> io::Result<Message> {
             .filter(|dir| !dir.is_empty()),
         entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
     })
+}
+
+/// A hook's stdin without `tool_response`: a tool's whole output, which can
+/// run to megabytes and which nothing in Peal reads. Skipped while parsing,
+/// never built.
+struct Payload(serde_json::Value);
+
+impl<'de> serde::Deserialize<'de> for Payload {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> serde::de::Visitor<'de> for Fields {
+            type Value = Payload;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a hook's JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Payload, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "tool_response" {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    } else {
+                        fields.insert(key, map.next_value()?);
+                    }
+                }
+                Ok(Payload(fields.into()))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
 }
 
 /// A `PermissionRequest` waits on the same connection for Allow or Deny from
@@ -295,6 +322,15 @@ fn report(result: io::Result<()>) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hook_keeps_its_fields_in_order_but_not_the_tools_output() {
+        let input = r#"{"session_id":"s","tool_response":{"stdout":"x\\n"},"cwd":"/w","hook_event_name":"PostToolUse"}"#;
+        let Payload(payload) = serde_json::from_str(input).unwrap();
+        let keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["session_id", "cwd", "hook_event_name"]);
+        assert!(serde_json::from_str::<Payload>("[1]").is_err());
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

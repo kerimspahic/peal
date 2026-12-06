@@ -11,4 +11,5 @@ path = "src/main.rs"
 
 [dependencies]
 peal-proto.workspace = true
+serde = "1.0.229"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
