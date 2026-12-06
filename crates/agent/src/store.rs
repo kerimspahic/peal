@@ -902,6 +902,8 @@ impl Store {
             return false;
         }
         let session = self.sessions.get_mut(id).expect("held sessions exist");
+        // Your own answer, not a rule saved elsewhere, let it go.
+        session.allowed = None;
         session.waits.retain(|wait| wait.request != request);
         session.last_event = now;
         if session.waits.is_empty() {
@@ -2275,6 +2277,12 @@ mod tests {
             Some("allowed by npm test:*")
         );
         assert_eq!(row(&store, "c").allowed, None);
+
+        // c answered by hand afterwards says nothing about the rule.
+        let c = row(&store, "c").request.unwrap();
+        store.note_always("a", request, t0);
+        assert!(store.answer("c", c, t0));
+        assert_eq!(row(&store, "c").allowed, None);
     }
 
     #[test]
@@ -2360,10 +2368,10 @@ mod tests {
         assert_eq!(alike.folders.len(), 2);
         assert!(alike.folders.iter().all(|(_, count)| *count == 1));
 
-        store.note_alike(&["w".into(), "s".into()], t0);
         for (id, request) in &alike.members {
             assert!(store.answer(id, *request, t0));
         }
+        store.note_alike(&["w".into(), "s".into()], t0);
         let row = |id: &str| {
             store
                 .panel(t0)

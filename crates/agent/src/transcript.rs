@@ -157,11 +157,25 @@ pub fn latest(mut transcript: impl Read + Seek) -> Option<Reply> {
                 // Claude Code's own messages, such as an API error, say
                 // `<synthetic>`.
                 .filter(|model| !model.starts_with('<'))?;
-            let usage = &message["usage"];
+            // Counted as Claude Code counts toward compacting: the reply's
+            // own tokens too, from its last step when it lists them.
+            let usage = message["usage"]["iterations"]
+                .as_array()
+                .and_then(|steps| {
+                    steps.iter().rev().find(|step| {
+                        step["input_tokens"].is_u64()
+                            && !matches!(
+                                step["type"].as_str(),
+                                Some("advisor_message" | "compaction")
+                            )
+                    })
+                })
+                .unwrap_or(&message["usage"]);
             let context = usage["input_tokens"].as_u64().map(|input| {
                 input
                     + usage["cache_creation_input_tokens"].as_u64().unwrap_or(0)
                     + usage["cache_read_input_tokens"].as_u64().unwrap_or(0)
+                    + usage["output_tokens"].as_u64().unwrap_or(0)
             });
             Some(Reply { model, context })
         })

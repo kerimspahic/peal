@@ -109,8 +109,8 @@ pub enum Hold {
 pub fn hold(payload: &Value) -> Hold {
     let field = |key: &str| payload.get(key).and_then(Value::as_str);
     match (field("hook_event_name"), field("notification_type")) {
-        // A question or a plan is answered from the notch when it can show
-        // it whole: one single-choice question, or a plan.
+        // Questions and plans are answered from the notch when it can show
+        // them: questions with options to pick, or a plan.
         (Some("PermissionRequest"), _) => Hold::Request {
             answerable: match field("tool_name") {
                 Some("AskUserQuestion" | "ExitPlanMode") => ask(payload).is_some(),
@@ -128,48 +128,89 @@ pub fn hold(payload: &Value) -> Hold {
 /// What a question or a plan puts to you, when the notch can answer it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    /// One question that takes one answer, with its options' labels and
-    /// descriptions.
-    Question {
-        question: String,
-        options: Vec<(String, String)>,
-    },
+    /// One to four questions, answered one after another.
+    Questions(Vec<Question>),
     /// A plan to approve or send back, as Claude wrote it.
     Plan(String),
 }
 
-/// The question or plan in a `PermissionRequest`. Several questions, or one
-/// that takes several answers, stay with the editor.
+/// A question with options to pick from: one, or several with `multi`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    pub question: String,
+    /// The short label Claude gives it, or nothing.
+    pub header: String,
+    /// Each option's label and description.
+    pub options: Vec<(String, String)>,
+    pub multi: bool,
+}
+
+/// The questions or plan in a `PermissionRequest`. Questions that want
+/// typing (`text`, `number`) stay with the editor, and so does the whole
+/// request with them.
 pub fn ask(payload: &Value) -> Option<Ask> {
     let input = &payload["tool_input"];
     match payload["tool_name"].as_str()? {
         "AskUserQuestion" => {
-            let questions = input["questions"].as_array()?;
-            let [only] = questions.as_slice() else {
-                return None;
-            };
-            if only["multiSelect"] == true {
-                return None;
-            }
-            let options: Vec<(String, String)> = only["options"]
+            let questions = input["questions"]
                 .as_array()?
                 .iter()
-                .filter_map(|option| {
-                    let label = option["label"].as_str()?.to_string();
-                    let description = option["description"].as_str().unwrap_or_default();
-                    Some((label, description.to_string()))
-                })
-                .collect();
-            (!options.is_empty()).then(|| Ask::Question {
-                question: only["question"].as_str().unwrap_or_default().to_string(),
-                options,
-            })
+                .map(question)
+                .collect::<Option<Vec<_>>>()?;
+            (!questions.is_empty()).then_some(Ask::Questions(questions))
         }
         "ExitPlanMode" => input["plan"]
             .as_str()
             .map(|plan| Ask::Plan(plan.trim().to_string())),
         _ => None,
     }
+}
+
+fn question(question: &Value) -> Option<Question> {
+    if question["kind"]
+        .as_str()
+        .is_some_and(|kind| kind != "choice")
+    {
+        return None;
+    }
+    let options: Vec<(String, String)> = question["options"]
+        .as_array()?
+        .iter()
+        .filter_map(|option| {
+            let label = option["label"].as_str()?.to_string();
+            let description = option["description"].as_str().unwrap_or_default();
+            Some((label, description.to_string()))
+        })
+        .collect();
+    (!options.is_empty()).then(|| Question {
+        question: question["question"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        header: question["header"].as_str().unwrap_or_default().to_string(),
+        options,
+        multi: question["multiSelect"] == true,
+    })
+}
+
+/// What Claude Code reads back: each question's text to the labels picked
+/// for it, several joined as its own multi-select answers are.
+pub fn answers(
+    questions: &[Question],
+    picked: &[Vec<usize>],
+) -> Option<std::collections::BTreeMap<String, String>> {
+    questions
+        .iter()
+        .zip(picked)
+        .map(|(question, picked)| {
+            let labels: Vec<&str> = picked
+                .iter()
+                .map(|&index| question.options.get(index).map(|(label, _)| label.as_str()))
+                .collect::<Option<_>>()?;
+            (!labels.is_empty()).then(|| (question.question.clone(), labels.join(", ")))
+        })
+        .collect::<Option<_>>()
+        .filter(|answers: &std::collections::BTreeMap<_, _>| answers.len() == questions.len())
 }
 
 /// One tool call, as far as hooks can tell: which agent made it, and what
@@ -441,9 +482,12 @@ fn home_relative(path: &str) -> String {
 }
 
 fn first_question(payload: &Value) -> Option<String> {
-    payload["tool_input"]["questions"][0]["question"]
-        .as_str()
-        .map(String::from)
+    let questions = payload["tool_input"]["questions"].as_array()?;
+    let first = questions.first()?["question"].as_str()?;
+    Some(match questions.len() {
+        1 => first.to_string(),
+        n => format!("{first} (+{} more)", n - 1),
+    })
 }
 
 fn first_line(text: &str) -> Option<String> {
@@ -641,13 +685,15 @@ mod tests {
         assert_eq!(hold(&one), Hold::Request { answerable: true });
         assert_eq!(
             ask(&one),
-            Some(Ask::Question {
+            Some(Ask::Questions(vec![Question {
                 question: "Which colour?".into(),
+                header: String::new(),
                 options: vec![
                     ("Red".into(), "Warm".into()),
                     ("Blue".into(), String::new())
                 ],
-            })
+                multi: false,
+            }]))
         );
         let plan = hook(
             "PermissionRequest",
@@ -822,6 +868,65 @@ mod tests {
 
         let plan = alert(&hook("PreToolUse", json!({"tool_name": "ExitPlanMode"}))).unwrap();
         assert_eq!(plan.kind, Kind::Question);
+
+        let three = alert(&hook(
+            "PermissionRequest",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": [
+                {"question": "Name?"}, {"question": "Key?"}, {"question": "Signing?"}
+            ]}}),
+        ))
+        .unwrap();
+        assert_eq!(three.detail.as_deref(), Some("Name? (+2 more)"));
+    }
+
+    fn asked(questions: Value) -> Value {
+        hook(
+            "PermissionRequest",
+            json!({"tool_name": "AskUserQuestion", "tool_input": {"questions": questions}}),
+        )
+    }
+
+    #[test]
+    fn several_questions_and_several_answers_are_answerable_but_typing_is_not() {
+        let set = asked(json!([
+            {"question": "Name?", "header": "Name", "options": [{"label": "Keep"}, {"label": "Rename"}]},
+            {"question": "Which tests?", "header": "Tests", "multiSelect": true,
+             "options": [{"label": "Unit"}, {"label": "Screen"}, {"label": "Install"}]}
+        ]));
+        assert_eq!(hold(&set), Hold::Request { answerable: true });
+        let Some(Ask::Questions(questions)) = ask(&set) else {
+            panic!("two questions");
+        };
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0].header, "Name");
+        assert!(!questions[0].multi && questions[1].multi);
+
+        let typed = asked(json!([
+            {"question": "Name?", "options": [{"label": "Keep"}, {"label": "Rename"}]},
+            {"question": "How many?", "kind": "number", "min": 1, "max": 9}
+        ]));
+        assert_eq!(hold(&typed), Hold::Request { answerable: false });
+        let chosen = asked(json!([
+            {"question": "Name?", "kind": "choice", "options": [{"label": "Keep"}]}
+        ]));
+        assert!(ask(&chosen).is_some());
+    }
+
+    #[test]
+    fn answers_name_every_question_and_join_several_picks() {
+        let Some(Ask::Questions(questions)) = ask(&asked(json!([
+            {"question": "Name?", "options": [{"label": "Keep"}, {"label": "Rename"}]},
+            {"question": "Which tests?", "multiSelect": true,
+             "options": [{"label": "Unit"}, {"label": "Screen"}, {"label": "Install"}]}
+        ]))) else {
+            panic!("two questions");
+        };
+        let got = answers(&questions, &[vec![1], vec![0, 2]]).unwrap();
+        assert_eq!(got["Name?"], "Rename");
+        assert_eq!(got["Which tests?"], "Unit, Install");
+        assert_eq!(answers(&questions, &[vec![1], vec![]]), None);
+        assert_eq!(answers(&questions, &[vec![1]]), None);
+        assert_eq!(answers(&questions, &[vec![1], vec![7]]), None);
     }
 
     #[test]

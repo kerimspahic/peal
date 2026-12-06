@@ -184,7 +184,7 @@ fn main() {
     });
     watch_screens(mtm);
     notch::watch_drags();
-    hotkey::register();
+    with_app(|app| hotkey::register(&app.config.shortcuts));
 
     notifier::start();
     spotify_bridge::start();
@@ -301,6 +301,7 @@ fn set_config(app: &mut App, config: Config) {
     if !config.claude.approve_from_notch {
         app.store.let_go_all();
     }
+    hotkey::register(&config.shortcuts);
     app.config = config;
     if let Some(notch) = &mut app.notch {
         notch.configure(&app.config);
@@ -606,10 +607,12 @@ pub fn notch_event(event: notch::Event) {
             Some(notch::Effect::AnswerAll(members)) => with_app(|app| {
                 let now = Instant::now();
                 let ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
-                app.store.note_alike(&ids, now);
                 for (session, request) in members {
                     answer(app, &session, request, Decision::Allow);
                 }
+                // After the answers, each of which clears its row's label.
+                app.store.note_alike(&ids, now);
+                refresh(app);
             }),
             Some(notch::Effect::Configure(change)) => with_app(|app| configure(app, change)),
             Some(notch::Effect::Dispatch {
@@ -724,12 +727,16 @@ pub fn notch_event(event: notch::Event) {
 }
 
 fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
-    if decision == Decision::AllowAlways {
-        app.store.note_always(session, request, Instant::now());
-    }
-    if !app.store.answer(session, request, Instant::now()) {
+    let now = Instant::now();
+    // A click on a request answered meanwhile saves no rule.
+    if !app.store.holds(session, request, now) {
         return;
     }
+    // Before the answer, which takes the wait the rule is read from.
+    if decision == Decision::AllowAlways {
+        app.store.note_always(session, request, now);
+    }
+    app.store.answer(session, request, now);
     if let Some((_, sender)) = app.held.remove(&(session.to_string(), request)) {
         let _ = sender.send(decision);
     }
@@ -1191,7 +1198,9 @@ fn prepare(message: Message) -> Prepared {
         let detail = match &alert {
             // The question itself, or the plan, in place of the tool's input.
             _ if ask.is_some() => match &ask {
-                Some(claude::Ask::Question { question, .. }) => Some(question.clone()),
+                Some(claude::Ask::Questions(questions)) => {
+                    questions.first().map(|question| question.question.clone())
+                }
                 Some(claude::Ask::Plan(plan)) => Some(plan.clone()),
                 None => None,
             },
@@ -1218,7 +1227,7 @@ fn prepare(message: Message) -> Prepared {
             // Against the window Claude Code compacts this session at.
             context: reply
                 .as_ref()
-                .and_then(|reply| Some((reply.context?, compact::window(&reply.model, &folder)))),
+                .and_then(|reply| Some((reply.context?, compact::point(&reply.model, &folder)))),
             model: reply
                 .map(|reply| reply.model)
                 .or_else(|| field("model").map(String::from)),

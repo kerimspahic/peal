@@ -51,7 +51,7 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
-use crate::claude::{Ask, Kind, TodoState};
+use crate::claude::{self, Ask, Kind, TodoState};
 use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
 use crate::guard::Lane;
 use crate::panel_view::{self, AlikeView, ApprovalView, MusicView, PanelView, RowView, Tab, Tone};
@@ -169,6 +169,10 @@ pub fn arrival_time(origin: Origin) -> Duration {
 }
 
 const KEY_RETURN: u16 = 36;
+const KEY_1: u16 = 18;
+const KEY_2: u16 = 19;
+const KEY_3: u16 = 20;
+const KEY_4: u16 = 21;
 const KEY_ENTER: u16 = 76;
 const KEY_ESCAPE: u16 = 53;
 const KEY_DOWN: u16 = 125;
@@ -227,6 +231,9 @@ pub enum Action {
     Deny(String, u64),
     /// A question's option, by its place.
     AnswerQuestion(String, u64, usize),
+    /// On to the next question, or send the answers after the last.
+    QuestionNext(String, u64),
+    QuestionBack(String, u64),
     ApproveAcceptEdits(String, u64),
     KeepPlanning(String, u64),
     PlayPause,
@@ -755,6 +762,18 @@ define_class!(
                 crate::notch_event(Event::Action(Action::AnswerQuestion(session, request, option)));
             }
         }
+        #[unsafe(method(questionNext:))]
+        fn question_next(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::QuestionNext(session, request)));
+            }
+        }
+        #[unsafe(method(questionBack:))]
+        fn question_back(&self, sender: &NSButton) {
+            if let Some((session, Some(request))) = drawn_for(sender) {
+                crate::notch_event(Event::Action(Action::QuestionBack(session, request)));
+            }
+        }
         #[unsafe(method(approveAcceptEdits:))]
         fn approve_accept_edits(&self, sender: &NSButton) {
             if let Some((session, Some(request))) = drawn_for(sender) {
@@ -1094,6 +1113,9 @@ pub struct Notch {
     /// The commands that scroll, by row and request, so a rebuild while
     /// you read one keeps your place.
     scrolled: Scrolled,
+    /// What has been picked so far on a request of questions, by row and
+    /// request: the panel is rebuilt between picks.
+    answering: Vec<(String, Answering)>,
     /// Whether the panel has the keyboard: opened by the shortcut, or showing
     /// settings, whose popups and switches want a key window.
     keyboard: bool,
@@ -1309,6 +1331,7 @@ impl Notch {
             selected: None,
             too_long: Vec::new(),
             scrolled: Vec::new(),
+            answering: Vec::new(),
             awake_strip: false,
             awake_line,
             compose: Compose::default(),
@@ -1581,6 +1604,11 @@ impl Notch {
         self.drop_hover = false;
         let mut added = false;
         for (path, kept) in files {
+            let (path, kept) = if kept {
+                (path, true)
+            } else {
+                shelf::hold_temporary(path)
+            };
             added |= self.shelf.add(path, kept);
         }
         if added {
@@ -1973,12 +2001,24 @@ impl Notch {
             }
             // Only the session the keyboard is on: if it was answered
             // elsewhere, Return does nothing until you pick another.
+            KEY_1 | KEY_2 | KEY_3 | KEY_4 => {
+                let selected = self.selection()?;
+                let request = self.selected.as_ref()?.1?;
+                if !matches!(self.row(&selected)?.ask, Some(Ask::Questions(_))) {
+                    return None;
+                }
+                let option = [KEY_1, KEY_2, KEY_3, KEY_4]
+                    .iter()
+                    .position(|&key| key == code)?;
+                return self.act(Action::AnswerQuestion(selected, request, option));
+            }
             KEY_RETURN | KEY_ENTER => {
                 let selected = self.selection()?;
                 let request = self.selected.as_ref()?.1?;
-                // A question has no answer Return could stand for.
-                if matches!(self.row(&selected)?.ask, Some(Ask::Question { .. })) {
-                    return None;
+                // A question has no answer Return could stand for, only a
+                // step past the options picked.
+                if matches!(self.row(&selected)?.ask, Some(Ask::Questions(_))) {
+                    return self.act(Action::QuestionNext(selected, request));
                 }
                 let effect = self.answer(&selected, request, Decision::Allow);
                 // The model is from before the answer: the same session
@@ -2055,12 +2095,51 @@ impl Notch {
             }
             Action::Deny(id, request) => return self.answer(&id, request, Decision::Deny),
             Action::AnswerQuestion(id, request, option) => {
-                let Some(Ask::Question { question, options }) = &self.row(&id)?.ask else {
+                let Some(Ask::Questions(questions)) = self.row(&id)?.ask.clone() else {
                     return None;
                 };
-                let (label, _) = options.get(option)?;
-                let answers = [(question.clone(), label.clone())].into();
-                return self.answer(&id, request, Decision::Answer(answers));
+                let mut state = self.answering_of(&id, Some(request), questions.len());
+                let question = questions.get(state.step)?;
+                if option >= question.options.len() {
+                    return None;
+                }
+                let picked = &mut state.picked[state.step];
+                if question.multi {
+                    match picked.iter().position(|&at| at == option) {
+                        Some(at) => {
+                            picked.remove(at);
+                        }
+                        None => {
+                            picked.push(option);
+                            picked.sort_unstable();
+                        }
+                    }
+                    self.keep_answering(&id, Some(request), state);
+                    self.redraw_open();
+                    return None;
+                }
+                *picked = vec![option];
+                return self.next_question(&id, request, &questions, state);
+            }
+            Action::QuestionNext(id, request) => {
+                let Some(Ask::Questions(questions)) = self.row(&id)?.ask.clone() else {
+                    return None;
+                };
+                let state = self.answering_of(&id, Some(request), questions.len());
+                if state.picked.get(state.step)?.is_empty() {
+                    return None;
+                }
+                return self.next_question(&id, request, &questions, state);
+            }
+            Action::QuestionBack(id, request) => {
+                let Some(Ask::Questions(questions)) = self.row(&id)?.ask.clone() else {
+                    return None;
+                };
+                let mut state = self.answering_of(&id, Some(request), questions.len());
+                state.step = state.step.saturating_sub(1);
+                self.keep_answering(&id, Some(request), state);
+                self.redraw_open();
+                return None;
             }
             Action::ApproveAcceptEdits(id, request) => {
                 return self.answer(&id, request, Decision::AllowAcceptEdits);
@@ -2262,6 +2341,73 @@ impl Notch {
     fn selection(&self) -> Option<String> {
         let (id, request) = self.selected.as_ref()?;
         (self.row(id)?.request == *request).then(|| id.clone())
+    }
+
+    /// The picks so far on a request of questions, or none yet.
+    fn answering_of(&self, id: &str, request: Option<u64>, questions: usize) -> Answering {
+        let key = request_key(id, request);
+        let mut state = self
+            .answering
+            .iter()
+            .find(|(at, _)| *at == key)
+            .map(|(_, state)| state.clone())
+            .unwrap_or_default();
+        state.picked.resize(questions, Vec::new());
+        state.step = state.step.min(questions.saturating_sub(1));
+        state
+    }
+
+    fn question_step(&self, row: &RowView) -> usize {
+        match &row.ask {
+            Some(Ask::Questions(questions)) => {
+                self.answering_of(&row.id, row.request, questions.len())
+                    .step
+            }
+            _ => 0,
+        }
+    }
+
+    /// The question on screen, in place of the request's first.
+    fn question_text(&self, row: &RowView) -> Option<String> {
+        let Some(Ask::Questions(questions)) = &row.ask else {
+            return None;
+        };
+        Some(questions.get(self.question_step(row))?.question.clone())
+    }
+
+    fn keep_answering(&mut self, id: &str, request: Option<u64>, state: Answering) {
+        let key = request_key(id, request);
+        // Only requests still waiting keep their picks.
+        let waiting: Vec<String> = self
+            .panel_model
+            .sessions
+            .iter()
+            .filter(|s| s.approval.is_some())
+            .map(|s| request_key(&s.id, s.request))
+            .collect();
+        self.answering
+            .retain(|(at, _)| *at != key && waiting.contains(at));
+        self.answering.push((key, state));
+    }
+
+    /// The next question, or every answer once the last one has its pick.
+    fn next_question(
+        &mut self,
+        id: &str,
+        request: u64,
+        questions: &[claude::Question],
+        mut state: Answering,
+    ) -> Option<Effect> {
+        if state.step + 1 < questions.len() {
+            state.step += 1;
+            self.keep_answering(id, Some(request), state);
+            self.redraw_open();
+            return None;
+        }
+        let answers = claude::answers(questions, &state.picked)?;
+        let key = request_key(id, Some(request));
+        self.answering.retain(|(at, _)| *at != key);
+        self.answer(id, request, Decision::Answer(answers))
     }
 
     fn row(&self, id: &str) -> Option<&SessionRow> {
@@ -4406,7 +4552,7 @@ impl Notch {
                     + head_extra(row)
                     + expansion_height(row)
                     + if row.detail.is_some() { 36.0 } else { 0.0 }
-                    + approval_height(row)
+                    + approval_height(row, self.question_step(row))
                     + run_bar_height(row)
                     + if row.loses.is_some() { LOSES_LINE } else { 0.0 }
                     + if row.covers.is_some() {
@@ -4434,12 +4580,13 @@ impl Notch {
                 break;
             }
             let mut height = if row.compact { COMPACT_ROW } else { ROW_HEAD };
-            let key = format!("{}#{:?}", row.id, row.request);
+            let key = request_key(&row.id, row.request);
             let place = read
                 .iter()
                 .find(|(read, _)| *read == key)
                 .map_or(0.0, |(_, place)| *place);
-            let detail = row.detail.as_deref().map(|detail| {
+            let question = self.question_text(row);
+            let detail = question.as_deref().or(row.detail.as_deref()).map(|detail| {
                 let prose = row.ask.is_some();
                 self.detail_text(detail, width - 56.0 - 14.0 - 16.0, lines, place, prose)
             });
@@ -4452,7 +4599,7 @@ impl Notch {
                     scrolled.push((key, scroll.clone()));
                 }
             }
-            height += approval_height(row)
+            height += approval_height(row, self.question_step(row))
                 + run_bar_height(row)
                 + expansion_height(row)
                 + head_extra(row);
@@ -4924,10 +5071,16 @@ impl Notch {
                 layer.setBackgroundColor(Some(&cg(p.raised)));
                 layer.setCornerRadius(13.0);
             }
-            moon.setToolTip(Some(&NSString::from_str(if woken {
-                "Stop waiting: everything arrives again"
+            let wake = crate::hotkey::display(&self.config.shortcuts.wake);
+            moon.setToolTip(Some(&NSString::from_str(&if woken {
+                "Stop waiting: everything arrives again".to_string()
+            } else if wake.is_empty() {
+                "Wake me when done: everything else waits until this finishes or needs you"
+                    .to_string()
             } else {
-                "Wake me when done: everything else waits until this finishes or needs you (⌃⌥W)"
+                format!(
+                    "Wake me when done: everything else waits until this finishes or needs you ({wake})"
+                )
             })));
             mark(&moon, &row.id, None);
             view.addSubview(&moon);
@@ -5054,28 +5207,82 @@ impl Notch {
             ));
         };
         match ask {
-            Ask::Question { options, .. } => {
+            Ask::Questions(questions) => {
+                let state = self.answering_of(&row.id, row.request, questions.len());
+                let question = &questions[state.step];
+                let picked = &state.picked[state.step];
                 time_left(bottom - 4.0);
+                let mut text_x = 60.0;
+                if state.step > 0 {
+                    let back = self.pill_button(
+                        "Back",
+                        sel!(questionBack:),
+                        None,
+                        p.secondary,
+                        rect(52.0, bottom + 2.0, 52.0, 22.0),
+                    );
+                    mark(&back, &row.id, row.request);
+                    view.addSubview(&back);
+                    text_x = 108.0;
+                }
+                let mut text_right = left_x - 12.0;
+                if question.multi || !picked.is_empty() {
+                    let last = state.step + 1 == questions.len();
+                    let title = if last { "Send  ↩" } else { "Next  ↩" };
+                    let next_w = text_width(title, &self.font(12.0, Weight::Semibold)) + 24.0;
+                    let ready = !picked.is_empty();
+                    let next = self.pill_button(
+                        title,
+                        sel!(questionNext:),
+                        Some(if ready { p.allow } else { p.raised.into() }),
+                        if ready { p.allow_text } else { p.secondary },
+                        rect(left_x - 10.0 - next_w, bottom + 2.0, next_w, 22.0),
+                    );
+                    next.setEnabled(ready);
+                    mark(&next, &row.id, row.request);
+                    view.addSubview(&next);
+                    text_right = left_x - 18.0 - next_w;
+                }
+                let hint = match (questions.len(), question.multi) {
+                    (1, false) => "Pick an answer, or answer in the editor".to_string(),
+                    (1, true) => "Pick any, then send".to_string(),
+                    (n, multi) => {
+                        let mut hint = format!("{} of {n}", state.step + 1);
+                        if !question.header.is_empty() {
+                            hint += &format!(" · {}", question.header);
+                        }
+                        if multi {
+                            hint += " · pick any";
+                        }
+                        hint
+                    }
+                };
                 view.addSubview(&self.label(
-                    "Pick an answer, or answer in the editor",
+                    &hint,
                     12.0,
                     Weight::Regular,
                     p.secondary,
-                    rect(60.0, bottom + 4.0, left_x - 72.0, 16.0),
+                    rect(text_x, bottom + 4.0, (text_right - text_x).max(0.0), 16.0),
                 ));
                 bottom += QUESTION_FOOT;
                 let font = self.font(12.5, Weight::Semibold);
-                for (index, (label, description)) in options.iter().enumerate().rev() {
+                for (index, (label, description)) in question.options.iter().enumerate().rev() {
+                    let chosen = picked.contains(&index);
                     // A left-aligned button title starts at its edge.
+                    let lead = if chosen { " ✓ " } else { "   " };
                     let title = if description.is_empty() {
-                        format!("   {label}")
+                        format!("{lead}{label}")
                     } else {
-                        format!("   {label}  ·  {description}")
+                        format!("{lead}{label}  ·  {description}")
                     };
                     let option = self.pill_button(
                         &title,
                         sel!(answerQuestion:),
-                        Some(p.inset.into()),
+                        Some(if chosen {
+                            p.raised.into()
+                        } else {
+                            p.inset.into()
+                        }),
                         p.primary,
                         rect(56.0, bottom, w - 56.0 - 14.0, OPTION_HEIGHT),
                     );
@@ -5842,8 +6049,14 @@ impl Notch {
             sel!(pickOpenOn:),
             rect(left, y - 26.0, column, 26.0),
         ));
+        let shortcut = crate::hotkey::display(&config.shortcuts.open);
+        let reach = if shortcut.is_empty() {
+            "No shortcut set in config.json".to_string()
+        } else {
+            format!("{shortcut} opens it from anywhere")
+        };
         content.addSubview(&self.label(
-            "⌃⌥Space opens it from anywhere",
+            &reach,
             11.0,
             Weight::Regular,
             self.palette.secondary,
@@ -7163,12 +7376,16 @@ const OPTION_GAP: CGFloat = 4.0;
 const QUESTION_FOOT: CGFloat = 28.0;
 
 /// How tall a row's answering part is: Allow and Deny, a plan's three
-/// answers, or one button per option of a question.
-fn approval_height(row: &RowView) -> CGFloat {
+/// answers, or one button per option of the question on screen.
+fn approval_height(row: &RowView, step: usize) -> CGFloat {
     match (&row.approval, &row.ask) {
         (None, _) => 0.0,
-        (Some(_), Some(Ask::Question { options, .. })) => {
-            QUESTION_FOOT + (OPTION_HEIGHT + OPTION_GAP) * options.len() as CGFloat + 4.0
+        (Some(_), Some(Ask::Questions(questions))) => {
+            let options = questions
+                .get(step)
+                .or(questions.last())
+                .map_or(0, |question| question.options.len());
+            QUESTION_FOOT + (OPTION_HEIGHT + OPTION_GAP) * options as CGFloat + 4.0
         }
         (Some(_), _) => 44.0,
     }
@@ -7293,6 +7510,19 @@ const PRESETS: [&str; 3] = [
 
 /// Scrolling commands, keyed by row and request.
 type Scrolled = Vec<(String, Retained<NSScrollView>)>;
+
+/// A row's request, as the panel keeps things that outlive a rebuild.
+fn request_key(id: &str, request: Option<u64>) -> String {
+    format!("{id}#{request:?}")
+}
+
+/// How far through a request of questions you are, and what you picked
+/// for each.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Answering {
+    step: usize,
+    picked: Vec<Vec<usize>>,
+}
 /// Row views as drawn, each with its frame.
 type Drawn = Vec<(Retained<NSView>, CGRect)>;
 
