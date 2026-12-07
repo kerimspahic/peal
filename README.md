@@ -32,9 +32,16 @@ bottom of them.
 
 When something happens, the notch drops down with what it was and plays the
 event's sound: two seconds for a finished session, four for anything that may
-need you, with a line along its bottom edge counting down (both lengths are in
-**Settings › Alerts**). Nothing is posted to Notification Center. Anything that
-needs you, or failed, has its title in clay.
+need you, with a line along its bottom edge counting down. Nothing is posted to
+Notification Center. Anything that needs you, or failed, has its title in clay.
+
+**Settings › Alerts** is one table with a row per kind of event: approvals,
+questions, waiting, finished, a helper finishing, a Spotify track, a slow
+command that passed or failed, `peal notify`, and Peal's own news. Each row
+sets how it shows (drop down, a Notification Center banner, or quiet), how
+long it stays, its sound, and whether it comes through **quiet hours**: a
+stretch of the day, say 22:00 to 08:00, when only the ticked events drop down
+or sound. The rest still show in the panel and the wings.
 
 Then it folds into the wings either side of the camera. Green means a session is
 working, clay means one needs you, a grey check means one just finished. The
@@ -179,7 +186,7 @@ against the point where Claude Code compacts it: 33k tokens short of the
 `autoCompactWindow` you set with `/autocompact`, or of the window Claude Code
 picks for the model (the room it keeps for a reply, plus a buffer), so on a
 400k window it compacts at 367k. It turns clay past 80%, or wherever you set
-**Rings turn clay at** in **Settings › Alerts**.
+**Rings turn clay at** in **Settings › Claude**.
 
 ### Usage left
 
@@ -198,9 +205,14 @@ numbers turn grey, say why, and nothing warns from them.
 
 A fresh reading warns once per window: the session at 90%, the week at 75% and
 90%, and the week's pace once half of it is used, when at that rate it would
-run out more than 12 hours before it resets. **Settings › Alerts** picks the
+run out more than 12 hours before it resets. **Settings › Claude** picks the
 thresholds (several at once, or none); `config.json` takes any percentage,
 and the pace's two numbers.
+
+If Claude Code's sign-in ends (Anthropic refuses it, or it stays expired
+through half an hour of a session working, which would normally renew it),
+Peal says so once: run `claude auth login`. Until then the numbers stop and a
+session started from Peal fails.
 
 ### A session's trail and plan
 
@@ -281,7 +293,9 @@ on the charger, or on battery too. macOS sleeps on a closed lid whatever an
 app asks, so this switches `pmset disablesleep`, which needs an
 administrator once (see Permissions). Peal turns it back off whenever
 nothing is kept awake, and at launch. On battery, it says so at 10%, and at
-5% a closed lid sleeps again; both are in **Settings › Alerts**.
+5% a closed lid sleeps again; both are in **Settings › General**. Keep awake
+for a set time or indefinitely, and the lid setting with it, carry over a
+restart of Peal, an update's included.
 
 To send your own notification from a script:
 
@@ -379,7 +393,9 @@ in six pages: General, Claude, Alerts, Guard, Commands and About. Peal picks
 up changes to the file while it runs, so it can live in your dotfiles. Every
 key is optional; these are the defaults. Settings offers a few values for
 each number; the file takes any, and a value set by hand shows up in Settings
-as a choice of its own.
+as a choice of its own. At launch, a file that leaves settings out, or has
+keys an older version wrote, is written out whole with what you set kept, so
+every setting is there to find (keys Peal doesn't know are dropped then).
 
 ```json
 {
@@ -388,13 +404,24 @@ as a choice of its own.
   "claude":  {
     "enabled": true,
     "approveFromNotch": true,
-    "quietWhenInFront": false,
-    "onlyWhenNeeded": false,
-    "subagents": true
+    "quietWhenInFront": false
   },
   "scripts": { "enabled": true },
   "usage":   { "fetch": true },
-  "arrivals": { "seconds": 4, "finishedSeconds": 2, "pillSeconds": 4 },
+  "rules": {
+    "approval":      { "show": "dropDown", "seconds": 4, "sound": "Funk",      "throughQuietHours": true },
+    "question":      { "show": "dropDown", "seconds": 4, "sound": "Submarine", "throughQuietHours": true },
+    "waiting":       { "show": "dropDown", "seconds": 4, "sound": "Ping",      "throughQuietHours": false },
+    "finished":      { "show": "dropDown", "seconds": 2, "sound": "Glass",     "throughQuietHours": false },
+    "helper":        { "show": "dropDown", "seconds": 2, "sound": "Tink",      "throughQuietHours": false },
+    "track":         { "show": "dropDown", "seconds": 4, "sound": "None",      "throughQuietHours": false },
+    "commandPassed": { "show": "dropDown", "seconds": 4, "sound": "Glass",     "throughQuietHours": false },
+    "commandFailed": { "show": "dropDown", "seconds": 4, "sound": "Basso",     "throughQuietHours": false },
+    "notify":        { "show": "dropDown", "seconds": 4, "sound": "Tink",      "throughQuietHours": false },
+    "peal":          { "show": "dropDown", "seconds": 4, "sound": "Tink",      "throughQuietHours": true }
+  },
+  "quietHours": { "enabled": false, "from": "22:00", "to": "08:00" },
+  "arrivals": { "pillSeconds": null },
   "warnings": {
     "session": [90],
     "week": [75, 90],
@@ -403,17 +430,11 @@ as a choice of its own.
     "paceHoursEarly": 12,
     "battery": [10],
     "lidSleepsAt": 5,
-    "clayAt": 80
+    "clayAt": 80,
+    "signIn": true
   },
   "panel":   { "rows": 4, "finishedRows": 3 },
   "shelf":   { "inTransit": 4, "pinned": 8 },
-  "sounds":  {
-    "approval": "Funk",
-    "question": "Submarine",
-    "waiting": "Ping",
-    "finished": "Glass",
-    "subagent": "Tink"
-  },
   "look":    { "theme": "hardware", "accent": "theme" },
   "guard":   {
     "looks": "ask",
@@ -425,7 +446,6 @@ as a choice of its own.
   "commands": {
     "enabled": true,
     "afterSecs": 30,
-    "soundOnPass": true,
     "ignore": ["vim", "nvim", "vi", "nano", "emacs", "ssh", "less", "more", "man",
                "top", "htop", "btop", "watch", "tail", "claude", "tmux", "screen"]
   },
@@ -436,22 +456,33 @@ as a choice of its own.
 - `openOn`: `hover`, `click` or `shortcut`. The `open` shortcut opens the
   notch whichever it is.
 - `noNotch`: `pill`, `banners` or `off`, for screens without a notch.
-- `subagents`: a subagent finishing plays its own soft sound and sends one
-  ripple out from the Claude glyph. It never drops down or posts a banner.
 - `usage`: `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
-- `arrivals`: how long an arrival stays down, in seconds: on the notch, for a
-  finished session, and in the pill on other screens (half a second to a
-  minute).
+- `rules`: one per kind of event. `show` is `dropDown`, `banner` (Notification
+  Center, even with a notch) or `quiet` (no drop-down, no sound). `seconds` is
+  how long a drop-down stays, half a second to a minute. `sound` is any name
+  in `/System/Library/Sounds`, or `None`; an unknown name is the event's own.
+  A field left out is the event's default. `helper` is a subagent finishing:
+  it ripples out from the Claude glyph instead of dropping down, and never
+  becomes a banner. `peal` is usage, the battery, a sign-in that ended, and
+  updates.
+- `quietHours`: local `HH:MM`, past midnight is fine. While on, only events
+  with `throughQuietHours` drop down or sound.
+- `arrivals`: `pillSeconds` is how long the pill stays on other screens;
+  `null` is each event's own length.
 - `warnings`: percentages. `session` and `week` warn once at each, per
   window; an empty list turns one off. `pace` warns when the week would run
   out `paceHoursEarly` hours before it resets, once `paceFrom` of it is used.
   `battery` warns at each while kept awake on battery; below `lidSleepsAt` a
   closed lid sleeps again. `clayAt` is where the context and session rings
-  turn clay. Before 0.9, `usage.sessionWarning` and `usage.weekWarning` set to
-  `false` are read as empty lists.
+  turn clay. `signIn` says when Claude Code's sign-in has ended.
+- Older keys move into place when the file is read, and leave it: `sounds`
+  into each rule's `sound`, `claude.onlyWhenNeeded` into `finished` and
+  `helper` set to `quiet`, `claude.subagents: false` into `helper` quiet,
+  `commands.soundOnPass: false` into `commandPassed`'s sound `None`,
+  `arrivals.seconds` and `finishedSeconds` into each rule's `seconds`, and
+  0.8's `usage.sessionWarning` and `weekWarning` into `warnings`.
 - `panel`: working rows and one-line finished rows before "+N more".
 - `shelf`: how many files wait in transit, and how many can be pinned.
-- Sounds: any name in `/System/Library/Sounds`, or `None`.
 - `guard`: `allow`, `ask` or `touchId` per lane; `cantUndo` takes `ask` or
   `touchId` (an `allow` there is read as `ask`). `trace` adds the line saying
   what Allow let through this turn.
