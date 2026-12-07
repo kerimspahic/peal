@@ -344,6 +344,27 @@ edit by hand is shown rather than overwritten. Values are clamped where a bad
 one would hurt: an arrival lasts half a second to a minute, and the lid floor
 stays between 1% and 50%.
 
+**One rule per event, not per source (0.10).** A source's switch was all or
+nothing, and one length covered nearly every arrival. Now each kind of event
+has a row: how it shows, how long, its sound, and whether it comes through
+quiet hours. The source switches on General stay, since turning Claude off
+also clears its sessions. "Quiet" never hides state: a session still changes
+in the panel and the wings, only the drop-down and the sound go. Quiet hours
+are Peal's own rather than Focus, which needs an entitlement ad-hoc signing
+can't have.
+
+**The file says everything (0.10).** At launch a file that leaves settings out
+or has an older version's keys is written out whole, so what can be set is
+there to read. Old keys move to their new place only where the file doesn't
+already say it there, and then leave. Keys Peal doesn't know are dropped, as
+any save from Settings already did.
+
+**Keep awake outlives Peal (0.10).** Updates restart the agent, and a
+two-hour keep awake ending mid-way is the failure that matters. A set time or
+"indefinitely", with its lid setting, is saved on each change and taken back
+at launch if its time hasn't run out. "Until sessions finish" isn't: the
+sessions themselves start over empty.
+
 **Buttons are made with a frame, not sized to fit.** On macOS 26,
 `buttonWithTitle:target:action:` lays the button out through SwiftUI, about
 1 ms a button, and the open panel has dozens. It is also the likely end of

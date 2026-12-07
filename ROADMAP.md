@@ -72,7 +72,17 @@ Past the phases, each release adds to what's built:
   every warning threshold are set, with more in `config.json` (rows, the
   shelf, the pace); hover explanations and VoiceOver labels throughout.
 
-Next: **0.10**.
+- **0.10:** every alert its own rule. Settings › Alerts is one table, a row
+  per kind of event (approval, question, waiting, finished, a helper, a
+  Spotify track, a command passed or failed, `peal notify`, Peal's own), each
+  with how it shows (drop down, banner, quiet), how long, its sound, and
+  whether it comes through quiet hours; quiet hours themselves; usage and
+  ring thresholds on the Claude page, battery and lid on General; a warning
+  when Claude Code's sign-in has ended; keep awake carries over a restart, an
+  update included; `config.json` written out whole at launch, older keys
+  moved into place.
+
+Next: **0.11**.
 
 ## 0. Skeleton (done)
 
