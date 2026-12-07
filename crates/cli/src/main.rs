@@ -46,7 +46,11 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Some("install-hooks") => report(install::run()),
+        // An update from 0.10.0 or older runs this from the new build after
+        // its own stop missed the agent, so the new build finishes the job.
+        Some("install-hooks") => {
+            report(install::run().and_then(|()| update::restart_stale().map(drop)))
+        }
         Some("uninstall-hooks") => report(install::uninstall()),
         Some("install-shell") => report(install::shell()),
         Some("uninstall-shell") => report(install::unshell()),

@@ -3,8 +3,11 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RELEASES: &str = "https://github.com/kerimspahic/peal/releases";
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -19,7 +22,9 @@ pub fn check() -> io::Result<Option<String>> {
 pub fn run() -> io::Result<()> {
     let app = installed_app()?;
     let Some(version) = check()? else {
-        println!("Peal {CURRENT} is the latest.");
+        if !restart_stale()? {
+            println!("Peal {CURRENT} is the latest.");
+        }
         return Ok(());
     };
     println!("Updating Peal {CURRENT} to {version}…");
@@ -66,23 +71,20 @@ fn install(version: &str, app: &Path, tmp: &Path) -> io::Result<()> {
             .arg(&new),
     )?;
 
-    swap_in(&new, app, || {
-        let _ = Command::new("/usr/bin/pkill")
-            .args(["-x", "peal-agent"])
-            .status();
-    })?;
-    reopen(app);
+    println!("Stopping Peal {CURRENT}…");
+    swap_in(&new, app, || stop(app))?;
     // The new build may hook more events than the old one did.
     let _ = Command::new(app.join("Contents/MacOS/peal"))
         .arg("install-hooks")
         .status();
-    Ok(())
+    println!("Starting Peal {version}…");
+    start(app)
 }
 
 /// Swapped in while the old Peal still runs, which keeps what it has open,
 /// and the old app gone before `stop` quits it: a hook in the moment Peal
 /// is down relaunches it, and must find only the new one.
-fn swap_in(new: &Path, app: &Path, stop: impl FnOnce()) -> io::Result<()> {
+fn swap_in(new: &Path, app: &Path, stop: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let staged = app.with_extension("app.new");
     let old = app.with_extension("app.old");
     for leftover in [&staged, &old] {
@@ -108,12 +110,144 @@ fn swap_in(new: &Path, app: &Path, stop: impl FnOnce()) -> io::Result<()> {
         return Err(err);
     }
     let _ = fs::remove_dir_all(&old);
-    stop();
-    Ok(())
+    stop()
 }
 
-fn reopen(app: &Path) {
-    let _ = Command::new("/usr/bin/open").arg("-g").arg(app).status();
+/// An update that put the files in place but left the Peal from before it
+/// running is finished here: that Peal quits and this one starts.
+pub fn restart_stale() -> io::Result<bool> {
+    let Ok(app) = installed_app() else {
+        return Ok(false);
+    };
+    if !stale(&app) {
+        return Ok(false);
+    }
+    println!("Peal {CURRENT} is installed, but an older Peal is still running. Restarting it…");
+    stop(&app)?;
+    start(&app)?;
+    println!("Peal {CURRENT} is running.");
+    Ok(true)
+}
+
+/// By pid, not `pkill`: pkill leaves out its own ancestors, and the Update
+/// button makes the agent this update's parent.
+fn stop(app: &Path) -> io::Result<()> {
+    let pids: Vec<u32> = agents(app).iter().map(|agent| agent.pid).collect();
+    if pids.is_empty() {
+        return Ok(());
+    }
+    signal("-TERM", &pids);
+    if gone(app, &pids, Duration::from_secs(3)) {
+        return Ok(());
+    }
+    println!("Peal didn't quit. Forcing it…");
+    signal("-KILL", &pids);
+    if gone(app, &pids, Duration::from_secs(2)) {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "the update couldn't quit the Peal that's running",
+        ))
+    }
+}
+
+fn signal(which: &str, pids: &[u32]) {
+    let _ = Command::new("/bin/kill")
+        .arg(which)
+        .args(pids.iter().map(u32::to_string))
+        .status();
+}
+
+fn gone(app: &Path, pids: &[u32], within: Duration) -> bool {
+    let until = Instant::now() + within;
+    loop {
+        if !agents(app).iter().any(|agent| pids.contains(&agent.pid)) {
+            return true;
+        }
+        if Instant::now() > until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `open` can fail with -600 right after the files changed, so it tries
+/// again until the agent is up.
+fn start(app: &Path) -> io::Result<()> {
+    for _ in 0..3 {
+        let _ = Command::new("/usr/bin/open").arg("-g").arg(app).status();
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until {
+            if !agents(app).is_empty() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    Err(io::Error::other(
+        "Peal is installed but didn't start. Open it from Applications",
+    ))
+}
+
+/// An agent older than its own file: an update put the files in place,
+/// but the Peal from before it still runs.
+fn stale(app: &Path) -> bool {
+    let Ok(file) = fs::metadata(agent_exe(app)) else {
+        return false;
+    };
+    let placed = UNIX_EPOCH + Duration::from_secs(file.ctime().max(0) as u64);
+    let Ok(since) = SystemTime::now().duration_since(placed) else {
+        return false;
+    };
+    agents(app)
+        .iter()
+        .any(|agent| agent.running_for > since + Duration::from_secs(1))
+}
+
+fn agent_exe(app: &Path) -> PathBuf {
+    app.join("Contents/MacOS/peal-agent")
+}
+
+struct Agent {
+    pid: u32,
+    running_for: Duration,
+}
+
+/// This app's agents only: one run from another copy, a build being tried,
+/// is left alone.
+fn agents(app: &Path) -> Vec<Agent> {
+    let Ok(output) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,etime=,comm="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    parse_agents(&String::from_utf8_lossy(&output.stdout), &agent_exe(app))
+}
+
+fn parse_agents(ps: &str, exe: &Path) -> Vec<Agent> {
+    ps.lines()
+        .filter_map(|line| {
+            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+            let (etime, comm) = rest.trim_start().split_once(char::is_whitespace)?;
+            (Path::new(comm.trim()) == exe).then_some(Agent {
+                pid: pid.parse().ok()?,
+                running_for: elapsed(etime)?,
+            })
+        })
+        .collect()
+}
+
+/// ps's `etime`: `[[dd-]hh:]mm:ss`.
+fn elapsed(etime: &str) -> Option<Duration> {
+    let (days, clock) = match etime.split_once('-') {
+        Some((days, clock)) => (days.parse().ok()?, clock),
+        None => (0, etime),
+    };
+    let seconds = clock.split(':').try_fold(0u64, |total, part| {
+        Some(total * 60 + part.parse::<u64>().ok()?)
+    })?;
+    Some(Duration::from_secs(days * 86_400 + seconds))
 }
 
 /// Where `latest` redirects to names the tag: no API call, so no rate limit.
@@ -186,6 +320,7 @@ mod tests {
             assert_eq!(fs::read_to_string(app.join("version")).unwrap(), "new");
             assert!(!dir.join("Peal.app.old").exists());
             stopped = true;
+            Ok(())
         })
         .unwrap();
         assert!(stopped);
@@ -197,6 +332,49 @@ mod tests {
         assert_eq!(fs::read_to_string(app.join("version")).unwrap(), "new");
         assert!(!dir.join("Peal.app.new").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_this_apps_agents_count_and_ps_times_read_in_full() {
+        let exe = Path::new("/Users/me/Applications/Peal.app/Contents/MacOS/peal-agent");
+        let ps = "  412      01:05 /Users/me/Applications/Peal.app/Contents/MacOS/peal-agent
+94546 1-18:43:36 /Users/me/Applications/Peal.app/Contents/MacOS/peal-agent
+  977   03:00:00 /Users/me/Projects/peal/build/Peal.app/Contents/MacOS/peal-agent
+  978      00:01 /Users/me/Applications/Peal.app/Contents/MacOS/peal
+";
+        let agents = parse_agents(ps, exe);
+        let seen: Vec<(u32, u64)> = agents
+            .iter()
+            .map(|agent| (agent.pid, agent.running_for.as_secs()))
+            .collect();
+        assert_eq!(
+            seen,
+            [(412, 65), (94546, 86_400 + 18 * 3600 + 43 * 60 + 36)]
+        );
+    }
+
+    /// The bug this replaced: `pkill` from the update skipped the agent that
+    /// started it. A stand-in agent that's this test's parent can't be
+    /// made, but one that ignores the polite signal can.
+    #[test]
+    fn stop_quits_this_apps_agent_even_one_that_ignores_term() {
+        use std::os::unix::process::CommandExt;
+        let app = std::env::temp_dir().join(format!("peal-stop-{}/Peal.app", std::process::id()));
+        // ps names a process by its argv[0], which is all `agents` reads.
+        let mut agent = Command::new("/bin/sh")
+            .arg0(agent_exe(&app))
+            .args(["-c", "trap '' TERM; while :; do sleep 1; done"])
+            .spawn()
+            .unwrap();
+        let until = Instant::now() + Duration::from_secs(3);
+        while agents(&app).is_empty() && Instant::now() < until {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(agents(&app).len(), 1);
+
+        stop(&app).unwrap();
+        assert!(agents(&app).is_empty());
+        let _ = agent.wait();
     }
 
     #[test]
