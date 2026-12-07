@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::banner::{Origin, Sound};
 use crate::claude::Kind;
@@ -38,58 +39,324 @@ pub struct Config {
     pub claude: ClaudeConfig,
     /// Anything that runs `peal notify`.
     pub scripts: SourceConfig,
-    pub sounds: Sounds,
     pub look: Look,
     pub guard: Guard,
     pub usage: UsageConfig,
     pub commands: CommandsConfig,
     pub shortcuts: Shortcuts,
+    pub rules: Rules,
+    pub quiet_hours: QuietHours,
     pub arrivals: Arrivals,
     pub warnings: Warnings,
     pub panel: PanelConfig,
     pub shelf: ShelfConfig,
 }
 
-/// How long an arrival stays down, in seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Arrivals {
-    /// On the notch: anything that may need you.
-    pub seconds: f64,
-    /// A finished session is news, not a question, so it goes sooner.
-    pub finished_seconds: f64,
-    /// In the pill on a screen without a notch.
-    pub pill_seconds: f64,
+/// Each kind of event Peal announces, one row of the Alerts table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Approval,
+    Question,
+    Waiting,
+    Finished,
+    Helper,
+    Track,
+    CommandPassed,
+    CommandFailed,
+    Notify,
+    Peal,
 }
 
-impl Default for Arrivals {
-    fn default() -> Self {
-        Self {
-            seconds: 4.0,
-            finished_seconds: 2.0,
-            pill_seconds: 4.0,
+impl Event {
+    pub const ALL: [Event; 10] = [
+        Event::Approval,
+        Event::Question,
+        Event::Waiting,
+        Event::Finished,
+        Event::Helper,
+        Event::Track,
+        Event::CommandPassed,
+        Event::CommandFailed,
+        Event::Notify,
+        Event::Peal,
+    ];
+
+    pub fn of(origin: Origin) -> Self {
+        match origin {
+            Origin::Claude(Kind::Approval) => Event::Approval,
+            Origin::Claude(Kind::Question) => Event::Question,
+            Origin::Claude(Kind::Waiting) => Event::Waiting,
+            Origin::Claude(Kind::Finished) => Event::Finished,
+            Origin::Claude(Kind::Subagent) => Event::Helper,
+            Origin::Spotify => Event::Track,
+            Origin::Command { passed: true } => Event::CommandPassed,
+            Origin::Command { passed: false } => Event::CommandFailed,
+            Origin::Script => Event::Notify,
+            Origin::Peal => Event::Peal,
+        }
+    }
+
+    /// Its key under `rules` in config.json.
+    pub fn key(self) -> &'static str {
+        match self {
+            Event::Approval => "approval",
+            Event::Question => "question",
+            Event::Waiting => "waiting",
+            Event::Finished => "finished",
+            Event::Helper => "helper",
+            Event::Track => "track",
+            Event::CommandPassed => "commandPassed",
+            Event::CommandFailed => "commandFailed",
+            Event::Notify => "notify",
+            Event::Peal => "peal",
+        }
+    }
+
+    pub fn default_rule(self) -> EventRule {
+        let (seconds, sound, through) = match self {
+            Event::Approval => (4.0, "Funk", true),
+            Event::Question => (4.0, "Submarine", true),
+            Event::Waiting => (4.0, "Ping", false),
+            // News, not a question, so it goes sooner.
+            Event::Finished => (2.0, "Glass", false),
+            Event::Helper => (2.0, "Tink", false),
+            Event::Track => (4.0, NO_SOUND, false),
+            Event::CommandPassed => (4.0, "Glass", false),
+            Event::CommandFailed => (4.0, "Basso", false),
+            Event::Notify => (4.0, "Tink", false),
+            // A battery running down at night is why the Mac was kept awake.
+            Event::Peal => (4.0, "Tink", true),
+        };
+        EventRule {
+            show: Some(Show::DropDown),
+            seconds: Some(seconds),
+            sound: Some(sound.into()),
+            through_quiet_hours: Some(through),
         }
     }
 }
 
-/// The choices Settings offers for each length; the file takes any.
-pub const ARRIVAL_SECONDS: [f64; 4] = [2.0, 4.0, 6.0, 8.0];
-pub const FINISHED_SECONDS: [f64; 3] = [1.0, 2.0, 4.0];
+/// How an event shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Show {
+    /// From the notch, and a pill on each screen without one. A helper
+    /// finishing ripples instead.
+    #[default]
+    DropDown,
+    /// Notification Center, even where there's a notch.
+    Banner,
+    /// No drop-down, no sound: the panel and the wings still show it.
+    Quiet,
+}
 
-impl Arrivals {
-    /// An arrival shows for at least half a second and at most a minute,
-    /// whatever the file says.
-    pub fn time(&self, origin: Origin, pill: bool) -> std::time::Duration {
-        let seconds = match origin {
-            Origin::Claude(Kind::Finished) => self.finished_seconds,
-            _ if pill => self.pill_seconds,
-            _ => self.seconds,
+/// One row of the table. A field the file leaves out is the event's
+/// default, filled in when the file is read.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct EventRule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show: Option<Show>,
+    /// How long a drop-down stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
+    /// A system sound by name, or "None".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sound: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub through_quiet_hours: Option<bool>,
+}
+
+impl EventRule {
+    fn fill(&mut self, from: EventRule) {
+        self.show = self.show.or(from.show);
+        self.seconds = self.seconds.or(from.seconds);
+        self.through_quiet_hours = self.through_quiet_hours.or(from.through_quiet_hours);
+        if self.sound.is_none() {
+            self.sound = from.sound;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Rules {
+    pub approval: EventRule,
+    pub question: EventRule,
+    pub waiting: EventRule,
+    pub finished: EventRule,
+    pub helper: EventRule,
+    pub track: EventRule,
+    pub command_passed: EventRule,
+    pub command_failed: EventRule,
+    pub notify: EventRule,
+    pub peal: EventRule,
+}
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self {
+            approval: Event::Approval.default_rule(),
+            question: Event::Question.default_rule(),
+            waiting: Event::Waiting.default_rule(),
+            finished: Event::Finished.default_rule(),
+            helper: Event::Helper.default_rule(),
+            track: Event::Track.default_rule(),
+            command_passed: Event::CommandPassed.default_rule(),
+            command_failed: Event::CommandFailed.default_rule(),
+            notify: Event::Notify.default_rule(),
+            peal: Event::Peal.default_rule(),
+        }
+    }
+}
+
+/// The lengths Settings offers; the file takes any.
+pub const RULE_SECONDS: [f64; 5] = [1.0, 2.0, 4.0, 6.0, 8.0];
+
+impl Rules {
+    pub fn get(&self, event: Event) -> &EventRule {
+        match event {
+            Event::Approval => &self.approval,
+            Event::Question => &self.question,
+            Event::Waiting => &self.waiting,
+            Event::Finished => &self.finished,
+            Event::Helper => &self.helper,
+            Event::Track => &self.track,
+            Event::CommandPassed => &self.command_passed,
+            Event::CommandFailed => &self.command_failed,
+            Event::Notify => &self.notify,
+            Event::Peal => &self.peal,
+        }
+    }
+
+    fn get_mut(&mut self, event: Event) -> &mut EventRule {
+        match event {
+            Event::Approval => &mut self.approval,
+            Event::Question => &mut self.question,
+            Event::Waiting => &mut self.waiting,
+            Event::Finished => &mut self.finished,
+            Event::Helper => &mut self.helper,
+            Event::Track => &mut self.track,
+            Event::CommandPassed => &mut self.command_passed,
+            Event::CommandFailed => &mut self.command_failed,
+            Event::Notify => &mut self.notify,
+            Event::Peal => &mut self.peal,
+        }
+    }
+
+    fn fill(&mut self) {
+        for event in Event::ALL {
+            self.get_mut(event).fill(event.default_rule());
+        }
+    }
+
+    pub fn show(&self, event: Event) -> Show {
+        self.get(event).show.unwrap_or_default()
+    }
+
+    /// At least half a second and at most a minute, whatever the file says.
+    pub fn seconds(&self, event: Event) -> f64 {
+        clamp_seconds(self.get(event).seconds)
+            .or(event.default_rule().seconds)
+            .unwrap_or(4.0)
+    }
+
+    pub fn sound_name(&self, event: Event) -> String {
+        self.get(event)
+            .sound
+            .clone()
+            .or(event.default_rule().sound)
+            .unwrap_or_default()
+    }
+
+    /// A name that isn't a system sound falls back to the event's own
+    /// rather than going silent.
+    pub fn sound(&self, event: Event) -> Sound {
+        let name = self.sound_name(event);
+        if name == NO_SOUND {
+            return Sound::Silent;
+        }
+        let fallback = event.default_rule().sound.unwrap_or_default();
+        SOUNDS
+            .iter()
+            .find(|s| **s == name)
+            .or_else(|| SOUNDS.iter().find(|s| **s == fallback))
+            .map_or(Sound::Silent, |s| Sound::Named(s))
+    }
+
+    pub fn through_quiet_hours(&self, event: Event) -> bool {
+        self.get(event)
+            .through_quiet_hours
+            .or(event.default_rule().through_quiet_hours)
+            .unwrap_or(false)
+    }
+}
+
+fn clamp_seconds(seconds: Option<f64>) -> Option<f64> {
+    seconds
+        .filter(|s| s.is_finite())
+        .map(|s| s.clamp(0.5, 60.0))
+}
+
+/// A stretch of the day when only the events ticked for it drop down or
+/// sound. Times are `HH:MM`, local; past midnight is fine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuietHours {
+    pub enabled: bool,
+    pub from: String,
+    pub to: String,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            from: "22:00".into(),
+            to: "08:00".into(),
+        }
+    }
+}
+
+/// Minutes into the day, from `HH:MM`.
+pub fn minutes(time: &str) -> Option<u32> {
+    let (h, m) = time.trim().split_once(':')?;
+    let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+impl QuietHours {
+    /// A time the file got wrong keeps quiet hours off rather than guessing.
+    pub fn active(&self, minute_of_day: u32) -> bool {
+        let (Some(from), Some(to)) = (minutes(&self.from), minutes(&self.to)) else {
+            return false;
         };
-        std::time::Duration::from_secs_f64(if seconds.is_finite() {
-            seconds.clamp(0.5, 60.0)
-        } else {
-            4.0
-        })
+        self.enabled
+            && match from.cmp(&to) {
+                std::cmp::Ordering::Less => (from..to).contains(&minute_of_day),
+                std::cmp::Ordering::Greater => minute_of_day >= from || minute_of_day < to,
+                std::cmp::Ordering::Equal => false,
+            }
+    }
+}
+
+/// The pill on a screen without a notch.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Arrivals {
+    /// How long it stays; none is as long as the event stays on the notch.
+    pub pill_seconds: Option<f64>,
+}
+
+/// The pill lengths Settings offers besides "Same".
+pub const PILL_SECONDS: [f64; 3] = [4.0, 6.0, 8.0];
+
+impl Config {
+    pub fn arrival_time(&self, origin: Origin, pill: bool) -> std::time::Duration {
+        let event = Event::of(origin);
+        let seconds = clamp_seconds(self.arrivals.pill_seconds.filter(|_| pill))
+            .unwrap_or_else(|| self.rules.seconds(event));
+        std::time::Duration::from_secs_f64(seconds)
     }
 }
 
@@ -116,6 +383,9 @@ pub struct Warnings {
     pub lid_sleeps_at: u8,
     /// The context and session rings turn clay here.
     pub clay_at: u8,
+    /// Claude Code's sign-in has ended: Anthropic refuses it, or it stays
+    /// expired while a session works.
+    pub sign_in: bool,
 }
 
 impl Default for Warnings {
@@ -129,6 +399,7 @@ impl Default for Warnings {
             battery: vec![10],
             lid_sleeps_at: 5,
             clay_at: 80,
+            sign_in: true,
         }
     }
 }
@@ -216,8 +487,6 @@ pub struct CommandsConfig {
     pub enabled: bool,
     /// Only commands that ran at least this long.
     pub after_secs: u64,
-    /// A failure always sounds; a pass only with this on.
-    pub sound_on_pass: bool,
     /// Programs never reported: they run as long as you use them.
     pub ignore: Vec<String>,
 }
@@ -227,7 +496,6 @@ impl Default for CommandsConfig {
         Self {
             enabled: true,
             after_secs: 30,
-            sound_on_pass: true,
             ignore: [
                 "vim", "nvim", "vi", "nano", "emacs", "ssh", "less", "more", "man", "top", "htop",
                 "btop", "watch", "tail", "claude", "tmux", "screen",
@@ -285,12 +553,6 @@ fn program(command: &str) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UsageConfig {
-    /// Before 0.9, the only say over the usage warnings: read once, into
-    /// [`Warnings`], and not written back.
-    #[serde(skip_serializing)]
-    pub session_warning: Option<bool>,
-    #[serde(skip_serializing)]
-    pub week_warning: Option<bool>,
     /// Ask Anthropic every five minutes while a session runs, with Claude
     /// Code's own sign-in. Off, the numbers are only Claude Code's cache.
     pub fetch: bool,
@@ -298,11 +560,7 @@ pub struct UsageConfig {
 
 impl Default for UsageConfig {
     fn default() -> Self {
-        Self {
-            session_warning: None,
-            week_warning: None,
-            fetch: true,
-        }
+        Self { fetch: true }
     }
 }
 
@@ -457,10 +715,6 @@ pub struct ClaudeConfig {
     /// No arrival while the session's app is the front app. Matching the
     /// window itself would need Screen Recording.
     pub quiet_when_in_front: bool,
-    /// Finished sessions still show, but don't drop down or play a sound.
-    pub only_when_needed: bool,
-    /// A subagent finishing gets a soft sound and a ripple, never a drop-down.
-    pub subagents: bool,
 }
 
 impl Default for ClaudeConfig {
@@ -469,64 +723,7 @@ impl Default for ClaudeConfig {
             enabled: true,
             approve_from_notch: true,
             quiet_when_in_front: false,
-            only_when_needed: false,
-            subagents: true,
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Sounds {
-    pub approval: String,
-    pub question: String,
-    pub waiting: String,
-    pub finished: String,
-    pub subagent: String,
-}
-
-impl Default for Sounds {
-    fn default() -> Self {
-        Self {
-            approval: Kind::Approval.sound().into(),
-            question: Kind::Question.sound().into(),
-            waiting: Kind::Waiting.sound().into(),
-            finished: Kind::Finished.sound().into(),
-            subagent: Kind::Subagent.sound().into(),
-        }
-    }
-}
-
-impl Sounds {
-    pub fn name(&self, kind: Kind) -> &str {
-        match kind {
-            Kind::Approval => &self.approval,
-            Kind::Question => &self.question,
-            Kind::Waiting => &self.waiting,
-            Kind::Finished => &self.finished,
-            Kind::Subagent => &self.subagent,
-        }
-    }
-
-    fn name_mut(&mut self, kind: Kind) -> &mut String {
-        match kind {
-            Kind::Approval => &mut self.approval,
-            Kind::Question => &mut self.question,
-            Kind::Waiting => &mut self.waiting,
-            Kind::Finished => &mut self.finished,
-            Kind::Subagent => &mut self.subagent,
-        }
-    }
-
-    /// A name that isn't a system sound falls back to the event's default
-    /// rather than going silent.
-    pub fn sound(&self, kind: Kind) -> Sound {
-        let name = self.name(kind);
-        if name == NO_SOUND {
-            return Sound::Silent;
-        }
-        let named = SOUNDS.iter().find(|s| **s == name).copied();
-        Sound::Named(named.unwrap_or(kind.sound()))
     }
 }
 
@@ -538,29 +735,27 @@ pub enum Switch {
     Scripts,
     ApproveFromNotch,
     QuietWhenInFront,
-    OnlyWhenNeeded,
-    Subagents,
     FollowFocus,
     PaceWarning,
+    SignInWarning,
     GuardTrace,
     SlowCommands,
-    PassSound,
+    QuietHours,
 }
 
 impl Switch {
-    pub const ALL: [Switch; 12] = [
+    pub const ALL: [Switch; 11] = [
         Switch::Spotify,
         Switch::Claude,
         Switch::Scripts,
         Switch::ApproveFromNotch,
         Switch::QuietWhenInFront,
-        Switch::OnlyWhenNeeded,
-        Switch::Subagents,
         Switch::FollowFocus,
         Switch::PaceWarning,
+        Switch::SignInWarning,
         Switch::GuardTrace,
         Switch::SlowCommands,
-        Switch::PassSound,
+        Switch::QuietHours,
     ];
 
     pub fn get(self, config: &Config) -> bool {
@@ -570,13 +765,12 @@ impl Switch {
             Switch::Scripts => config.scripts.enabled,
             Switch::ApproveFromNotch => config.claude.approve_from_notch,
             Switch::QuietWhenInFront => config.claude.quiet_when_in_front,
-            Switch::OnlyWhenNeeded => config.claude.only_when_needed,
-            Switch::Subagents => config.claude.subagents,
             Switch::FollowFocus => config.notch.follow_focus,
             Switch::PaceWarning => config.warnings.pace,
+            Switch::SignInWarning => config.warnings.sign_in,
             Switch::GuardTrace => config.guard.trace,
             Switch::SlowCommands => config.commands.enabled,
-            Switch::PassSound => config.commands.sound_on_pass,
+            Switch::QuietHours => config.quiet_hours.enabled,
         }
     }
 
@@ -587,13 +781,12 @@ impl Switch {
             Switch::Scripts => &mut config.scripts.enabled,
             Switch::ApproveFromNotch => &mut config.claude.approve_from_notch,
             Switch::QuietWhenInFront => &mut config.claude.quiet_when_in_front,
-            Switch::OnlyWhenNeeded => &mut config.claude.only_when_needed,
-            Switch::Subagents => &mut config.claude.subagents,
             Switch::FollowFocus => &mut config.notch.follow_focus,
             Switch::PaceWarning => &mut config.warnings.pace,
+            Switch::SignInWarning => &mut config.warnings.sign_in,
             Switch::GuardTrace => &mut config.guard.trace,
             Switch::SlowCommands => &mut config.commands.enabled,
-            Switch::PassSound => &mut config.commands.sound_on_pass,
+            Switch::QuietHours => &mut config.quiet_hours.enabled,
         }
     }
 }
@@ -604,7 +797,9 @@ pub enum Change {
     Switch(Switch, bool),
     OpenOn(OpenOn),
     NoNotch(NoNotch),
-    Sound(Kind, String),
+    Rule(Event, RuleChange),
+    QuietFrom(String),
+    QuietTo(String),
     Theme(Theme),
     Accent(Accent),
     Guard(Lane, Rule),
@@ -613,12 +808,19 @@ pub enum Change {
     Alert(Alert),
 }
 
-/// One of the Alerts page's pickers, with what it now holds.
+/// One cell of the Alerts table.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleChange {
+    Show(Show),
+    Seconds(f64),
+    Sound(String),
+    ThroughQuietHours(bool),
+}
+
+/// One of the threshold pickers, with what it now holds.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Alert {
-    Seconds(f64),
-    FinishedSeconds(f64),
-    PillSeconds(f64),
+    PillSeconds(Option<f64>),
     Session(Vec<u8>),
     Week(Vec<u8>),
     Battery(Vec<u8>),
@@ -656,7 +858,17 @@ impl Config {
             Change::Switch(switch, on) => *switch.slot(self) = on,
             Change::OpenOn(open_on) => self.notch.open_on = open_on,
             Change::NoNotch(no_notch) => self.notch.no_notch = no_notch,
-            Change::Sound(kind, name) => *self.sounds.name_mut(kind) = name,
+            Change::Rule(event, cell) => {
+                let rule = self.rules.get_mut(event);
+                match cell {
+                    RuleChange::Show(show) => rule.show = Some(show),
+                    RuleChange::Seconds(s) => rule.seconds = Some(s),
+                    RuleChange::Sound(name) => rule.sound = Some(name),
+                    RuleChange::ThroughQuietHours(on) => rule.through_quiet_hours = Some(on),
+                }
+            }
+            Change::QuietFrom(time) => self.quiet_hours.from = time,
+            Change::QuietTo(time) => self.quiet_hours.to = time,
             Change::Theme(theme) => self.look.theme = theme,
             Change::Accent(accent) => self.look.accent = accent,
             Change::Guard(lane, rule) => *self.guard.rule_mut(lane) = rule,
@@ -665,8 +877,6 @@ impl Config {
             Change::Alert(alert) => {
                 let (a, w) = (&mut self.arrivals, &mut self.warnings);
                 match alert {
-                    Alert::Seconds(s) => a.seconds = s,
-                    Alert::FinishedSeconds(s) => a.finished_seconds = s,
                     Alert::PillSeconds(s) => a.pill_seconds = s,
                     Alert::Session(at) => w.session = at,
                     Alert::Week(at) => w.week = at,
@@ -683,7 +893,7 @@ impl Config {
             Origin::Claude(_) => self.claude.enabled,
             Origin::Spotify => self.spotify.enabled,
             Origin::Script => self.scripts.enabled,
-            Origin::Command => self.commands.enabled,
+            Origin::Command { .. } => self.commands.enabled,
             Origin::Peal => true,
         }
     }
@@ -699,39 +909,40 @@ impl Config {
     }
 
     /// `drawn` is whether Peal draws the arrival itself (the notch, or the
-    /// pill); `in_front` whether the app it would bring forward already is.
-    pub fn route(&self, origin: Origin, sound: Sound, drawn: bool, in_front: bool) -> Route {
+    /// pill); `in_front` whether the app it would bring forward already is;
+    /// `quiet` whether it's quiet hours now.
+    pub fn route(&self, origin: Origin, drawn: bool, in_front: bool, quiet: bool) -> Route {
         if !self.enabled(origin) {
             return Route::Nothing;
         }
-        let sound = match origin {
-            Origin::Claude(kind) => {
-                let news = matches!(kind, Kind::Finished | Kind::Subagent);
-                if self.claude.only_when_needed && news {
-                    return Route::Nothing;
-                }
-                if self.claude.quiet_when_in_front && in_front {
-                    return Route::Nothing;
-                }
-                if kind == Kind::Subagent {
-                    // A banner is the loud kind of notice, so Focus mode,
-                    // which turns arrivals into banners, silences these.
-                    return if self.claude.subagents && !self.notch.follow_focus {
-                        Route::Ripple(self.sounds.sound(kind))
-                    } else {
-                        Route::Nothing
-                    };
-                }
-                self.sounds.sound(kind)
+        if matches!(origin, Origin::Claude(_)) && self.claude.quiet_when_in_front && in_front {
+            return Route::Nothing;
+        }
+        let event = Event::of(origin);
+        if quiet && !self.rules.through_quiet_hours(event) {
+            return Route::Nothing;
+        }
+        let sound = self.rules.sound(event);
+        let show = self.rules.show(event);
+        if event == Event::Helper {
+            // A banner is the loud kind of notice, so Focus mode, which
+            // turns arrivals into banners, silences these.
+            return if show == Show::Quiet || self.notch.follow_focus {
+                Route::Nothing
+            } else {
+                Route::Ripple(sound)
+            };
+        }
+        match show {
+            Show::Quiet => Route::Nothing,
+            Show::Banner => Route::Banner(sound),
+            Show::DropDown if drawn && !self.notch.follow_focus => Route::Arrival(sound),
+            Show::DropDown
+                if !drawn && self.notch.no_notch == NoNotch::Off && !self.notch.follow_focus =>
+            {
+                Route::Nothing
             }
-            Origin::Spotify | Origin::Script | Origin::Command | Origin::Peal => sound,
-        };
-        if drawn && !self.notch.follow_focus {
-            Route::Arrival(sound)
-        } else if !drawn && self.notch.no_notch == NoNotch::Off && !self.notch.follow_focus {
-            Route::Nothing
-        } else {
-            Route::Banner(sound)
+            Show::DropDown => Route::Banner(sound),
         }
     }
 }
@@ -742,23 +953,116 @@ pub fn path() -> Option<PathBuf> {
 }
 
 pub fn parse(text: &str) -> serde_json::Result<Config> {
-    let mut config: Config = serde_json::from_str(text)?;
-    if config.usage.session_warning.take() == Some(false) {
-        config.warnings.session.clear();
-    }
-    if config.usage.week_warning.take() == Some(false) {
-        config.warnings.week.clear();
-        config.warnings.pace = false;
-    }
+    let mut value: Value = serde_json::from_str(text)?;
+    migrate(&mut value);
+    let mut config: Config = serde_json::from_value(value)?;
+    config.rules.fill();
     Ok(config)
+}
+
+/// Keys older versions wrote, moved to where they live now, when the file
+/// doesn't already say it there, and taken out.
+fn migrate(file: &mut Value) {
+    let Some(root) = file.as_object_mut() else {
+        return;
+    };
+    let set = |root: &mut Map<String, Value>, path: &[&str], value: Value| {
+        let (last, parents) = path.split_last().expect("a path has a key");
+        let mut at = root;
+        for key in parents {
+            let next = at
+                .entry(key.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if !next.is_object() {
+                return;
+            }
+            at = next.as_object_mut().expect("checked above");
+        }
+        at.entry(last.to_string()).or_insert(value);
+    };
+    let take = |root: &mut Map<String, Value>, section: &str, key: &str| {
+        let taken = root
+            .get_mut(section)
+            .and_then(Value::as_object_mut)
+            .and_then(|s| s.remove(key));
+        if root
+            .get(section)
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            root.remove(section);
+        }
+        taken
+    };
+
+    if take(root, "usage", "sessionWarning") == Some(Value::Bool(false)) {
+        set(root, &["warnings", "session"], Value::Array(vec![]));
+    }
+    if take(root, "usage", "weekWarning") == Some(Value::Bool(false)) {
+        set(root, &["warnings", "week"], Value::Array(vec![]));
+        set(root, &["warnings", "pace"], Value::Bool(false));
+    }
+    for (old, event) in [
+        ("approval", "approval"),
+        ("question", "question"),
+        ("waiting", "waiting"),
+        ("finished", "finished"),
+        ("subagent", "helper"),
+    ] {
+        if let Some(sound) = take(root, "sounds", old) {
+            set(root, &["rules", event, "sound"], sound);
+        }
+    }
+    root.remove("sounds");
+    let quiet = || Value::String("quiet".into());
+    if take(root, "claude", "onlyWhenNeeded") == Some(Value::Bool(true)) {
+        set(root, &["rules", "finished", "show"], quiet());
+        set(root, &["rules", "helper", "show"], quiet());
+    }
+    if take(root, "claude", "subagents") == Some(Value::Bool(false)) {
+        set(root, &["rules", "helper", "show"], quiet());
+    }
+    if take(root, "commands", "soundOnPass") == Some(Value::Bool(false)) {
+        set(root, &["rules", "commandPassed", "sound"], NO_SOUND.into());
+    }
+    // 0.9 wrote its pill default, 4 s, into every file it saved. "Same"
+    // gives the same lengths now, finished sessions' 2 s included.
+    if root
+        .get("arrivals")
+        .is_some_and(|a| a.get("seconds").is_some() && a.get("pillSeconds") == Some(&4.0.into()))
+    {
+        take(root, "arrivals", "pillSeconds");
+    }
+    if let Some(seconds) = take(root, "arrivals", "seconds") {
+        for event in Event::ALL {
+            if !matches!(event, Event::Finished | Event::Helper) {
+                set(root, &["rules", event.key(), "seconds"], seconds.clone());
+            }
+        }
+    }
+    if let Some(seconds) = take(root, "arrivals", "finishedSeconds") {
+        set(root, &["rules", "finished", "seconds"], seconds);
+    }
 }
 
 /// No file is the defaults. A file that doesn't parse is an error, so the
 /// caller can keep what it has rather than reset everything over a typo.
 pub fn load(path: &Path) -> io::Result<Config> {
+    load_and_check(path).map(|(config, _)| config)
+}
+
+/// Also whether the file should be written out again: it's missing, leaves
+/// settings out, or still has keys an older version wrote. Written whole,
+/// every setting can be found in it.
+pub fn load_and_check(path: &Path) -> io::Result<(Config, bool)> {
     match std::fs::read_to_string(path) {
-        Ok(text) => Ok(parse(&text)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Config::default()),
+        Ok(text) => {
+            let config = parse(&text)?;
+            let file: Value = serde_json::from_str(&text)?;
+            let whole = serde_json::to_value(&config)?;
+            Ok((config, file != whole))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((Config::default(), true)),
         Err(err) => Err(err),
     }
 }
@@ -818,57 +1122,8 @@ mod tests {
         assert!(!config.spotify.enabled);
         assert!(!config.claude.approve_from_notch);
         assert!(config.scripts.enabled);
-        assert_eq!(config.sounds.approval, "Funk");
+        assert_eq!(config.rules.sound(Event::Approval), Sound::Named("Funk"));
         assert_eq!(parse("{}").unwrap(), Config::default());
-    }
-
-    #[test]
-    fn arrivals_last_as_set_within_bounds() {
-        use std::time::Duration;
-        let mut arrivals = Arrivals::default();
-        let finished = Origin::Claude(Kind::Finished);
-        let approval = Origin::Claude(Kind::Approval);
-        assert_eq!(arrivals.time(finished, false), Duration::from_secs(2));
-        assert_eq!(arrivals.time(approval, false), Duration::from_secs(4));
-        assert_eq!(arrivals.time(Origin::Spotify, true), Duration::from_secs(4));
-        arrivals.pill_seconds = 8.0;
-        arrivals.seconds = 0.0;
-        assert_eq!(arrivals.time(approval, true), Duration::from_secs(8));
-        assert_eq!(arrivals.time(approval, false), Duration::from_millis(500));
-        arrivals.seconds = f64::NAN;
-        assert_eq!(arrivals.time(approval, false), Duration::from_secs(4));
-    }
-
-    #[test]
-    fn the_old_usage_switches_carry_over_into_warnings() {
-        let config =
-            parse(r#"{ "usage": { "sessionWarning": false, "weekWarning": true } }"#).unwrap();
-        assert!(config.warnings.session.is_empty());
-        assert_eq!(config.warnings.week, vec![75, 90]);
-        assert!(
-            !serde_json::to_string(&config)
-                .unwrap()
-                .contains("sessionWarning")
-        );
-        let week_off = parse(r#"{ "usage": { "weekWarning": false } }"#).unwrap();
-        assert!(week_off.warnings.week.is_empty() && !week_off.warnings.pace);
-        assert_eq!(week_off.warnings.session, vec![90]);
-    }
-
-    #[test]
-    fn off_on_other_screens_announces_nothing_there() {
-        let mut config = Config::default();
-        config.notch.no_notch = NoNotch::Off;
-        let sound = Sound::Default;
-        assert_eq!(
-            config.route(Origin::Script, sound, false, false),
-            Route::Nothing
-        );
-        assert_eq!(
-            config.route(Origin::Script, sound, true, false),
-            Route::Arrival(sound)
-        );
-        assert!(!config.surfaces(false, true).pills);
     }
 
     #[test]
@@ -903,7 +1158,10 @@ mod tests {
         assert_eq!(load(&path).unwrap(), Config::default());
         let mut config = Config::default();
         config.apply(Change::Switch(Switch::FollowFocus, true));
-        config.apply(Change::Sound(Kind::Finished, NO_SOUND.into()));
+        config.apply(Change::Rule(
+            Event::Finished,
+            RuleChange::Sound(NO_SOUND.into()),
+        ));
         save(&config, &path).unwrap();
         assert_eq!(load(&path).unwrap(), config);
         std::fs::remove_dir_all(dir).unwrap();
@@ -959,18 +1217,6 @@ mod tests {
     }
 
     #[test]
-    fn sounds_fall_back_to_the_default_or_go_silent() {
-        let mut sounds = Sounds::default();
-        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Funk"));
-        sounds.approval = "Hero".into();
-        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Hero"));
-        sounds.approval = "Kazoo".into();
-        assert_eq!(sounds.sound(Kind::Approval), Sound::Named("Funk"));
-        sounds.approval = NO_SOUND.into();
-        assert_eq!(sounds.sound(Kind::Approval), Sound::Silent);
-    }
-
-    #[test]
     fn other_screens_get_the_pill_unless_set_to_banners() {
         let pill = Config::default();
         let both = pill.surfaces(true, true);
@@ -991,63 +1237,8 @@ mod tests {
         let nothing_drawn = banners.surfaces(false, true);
         assert!(!nothing_drawn.any());
         assert_eq!(
-            banners.route(Origin::Script, Sound::Default, nothing_drawn.any(), false),
-            Route::Banner(Sound::Default)
-        );
-    }
-
-    #[test]
-    fn routes_follow_the_switches() {
-        let config = Config::default();
-        let finished = Origin::Claude(Kind::Finished);
-        let ding = Sound::Named("Glass");
-        assert_eq!(
-            config.route(finished, Sound::Default, true, false),
-            Route::Arrival(ding)
-        );
-        assert_eq!(
-            config.route(finished, Sound::Default, false, false),
-            Route::Banner(ding)
-        );
-        assert_eq!(
-            config.route(Origin::Spotify, Sound::Silent, true, true),
-            Route::Arrival(Sound::Silent)
-        );
-
-        let mut quiet = config.clone();
-        quiet.claude.quiet_when_in_front = true;
-        assert_eq!(
-            quiet.route(finished, Sound::Default, true, true),
-            Route::Nothing
-        );
-        assert_eq!(
-            quiet.route(Origin::Script, Sound::Default, true, true),
-            Route::Arrival(Sound::Default)
-        );
-
-        let mut needed = config.clone();
-        needed.claude.only_when_needed = true;
-        assert_eq!(
-            needed.route(finished, Sound::Default, true, false),
-            Route::Nothing
-        );
-        assert_eq!(
-            needed.route(Origin::Claude(Kind::Approval), Sound::Default, true, false),
-            Route::Arrival(Sound::Named("Funk"))
-        );
-
-        let mut focus = config.clone();
-        focus.notch.follow_focus = true;
-        assert_eq!(
-            focus.route(finished, Sound::Default, true, false),
-            Route::Banner(ding)
-        );
-
-        let mut off = config;
-        off.scripts.enabled = false;
-        assert_eq!(
-            off.route(Origin::Script, Sound::Default, true, false),
-            Route::Nothing
+            banners.route(Origin::Script, nothing_drawn.any(), false, false),
+            Route::Banner(Sound::Named("Tink"))
         );
     }
 
@@ -1086,32 +1277,257 @@ mod tests {
     }
 
     #[test]
-    fn a_subagent_finishing_only_ripples_and_never_becomes_a_banner() {
-        let subagent = Origin::Claude(Kind::Subagent);
+    fn every_event_has_its_own_rule_and_a_partial_one_keeps_its_defaults() {
+        let config = parse(
+            r#"{ "rules": {
+                "approval": { "sound": "Hero" },
+                "finished": { "show": "banner", "seconds": 0 },
+                "track": { "sound": "Kazoo", "seconds": 1e9 }
+            } }"#,
+        )
+        .unwrap();
+        let rules = &config.rules;
+        assert_eq!(rules.sound(Event::Approval), Sound::Named("Hero"));
+        assert_eq!(rules.seconds(Event::Approval), 4.0);
+        assert!(rules.through_quiet_hours(Event::Approval));
+        assert_eq!(rules.show(Event::Finished), Show::Banner);
+        assert_eq!(rules.seconds(Event::Finished), 0.5);
+        // An unknown sound is the event's own, here none.
+        assert_eq!(rules.sound(Event::Track), Sound::Silent);
+        assert_eq!(rules.seconds(Event::Track), 60.0);
+        assert_eq!(rules.sound(Event::CommandFailed), Sound::Named("Basso"));
+        // Read, every field is there to write back.
+        assert_eq!(config.rules.finished.sound.as_deref(), Some("Glass"));
+        for event in Event::ALL {
+            let rule = config.rules.get(event);
+            assert!(rule.show.is_some() && rule.seconds.is_some() && rule.sound.is_some());
+        }
+    }
+
+    #[test]
+    fn arrivals_last_their_event_s_length_and_the_pill_its_own_if_set() {
+        use std::time::Duration;
+        let mut config = Config::default();
+        let finished = Origin::Claude(Kind::Finished);
+        let approval = Origin::Claude(Kind::Approval);
+        assert_eq!(config.arrival_time(finished, false), Duration::from_secs(2));
+        assert_eq!(config.arrival_time(finished, true), Duration::from_secs(2));
+        assert_eq!(config.arrival_time(approval, false), Duration::from_secs(4));
+        config.arrivals.pill_seconds = Some(8.0);
+        assert_eq!(config.arrival_time(finished, true), Duration::from_secs(8));
+        assert_eq!(config.arrival_time(finished, false), Duration::from_secs(2));
+        config.apply(Change::Rule(Event::Approval, RuleChange::Seconds(f64::NAN)));
+        assert_eq!(config.arrival_time(approval, false), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn routes_follow_each_event_s_rule() {
+        let config = Config::default();
+        let finished = Origin::Claude(Kind::Finished);
+        let glass = Sound::Named("Glass");
+        assert_eq!(
+            config.route(finished, true, false, false),
+            Route::Arrival(glass)
+        );
+        assert_eq!(
+            config.route(finished, false, false, false),
+            Route::Banner(glass)
+        );
+        assert_eq!(
+            config.route(Origin::Spotify, true, true, false),
+            Route::Arrival(Sound::Silent)
+        );
+        assert_eq!(
+            config.route(Origin::Command { passed: false }, true, false, false),
+            Route::Arrival(Sound::Named("Basso"))
+        );
+
+        let mut quiet = config.clone();
+        quiet.claude.quiet_when_in_front = true;
+        assert_eq!(quiet.route(finished, true, true, false), Route::Nothing);
+        assert_eq!(
+            quiet.route(Origin::Script, true, true, false),
+            Route::Arrival(Sound::Named("Tink"))
+        );
+
+        let mut ruled = config.clone();
+        ruled.apply(Change::Rule(Event::Finished, RuleChange::Show(Show::Quiet)));
+        ruled.apply(Change::Rule(
+            Event::CommandPassed,
+            RuleChange::Show(Show::Banner),
+        ));
+        assert_eq!(ruled.route(finished, true, false, false), Route::Nothing);
+        assert_eq!(
+            ruled.route(Origin::Command { passed: true }, true, false, false),
+            Route::Banner(glass)
+        );
+
+        let mut focus = config.clone();
+        focus.notch.follow_focus = true;
+        assert_eq!(
+            focus.route(finished, true, false, false),
+            Route::Banner(glass)
+        );
+
+        let mut off = config.clone();
+        off.scripts.enabled = false;
+        assert_eq!(
+            off.route(Origin::Script, true, false, false),
+            Route::Nothing
+        );
+
+        let mut no_notch = config;
+        no_notch.notch.no_notch = NoNotch::Off;
+        assert_eq!(
+            no_notch.route(Origin::Script, false, false, false),
+            Route::Nothing
+        );
+        assert_eq!(
+            no_notch.route(Origin::Script, true, false, false),
+            Route::Arrival(Sound::Named("Tink"))
+        );
+        assert!(!no_notch.surfaces(false, true).pills);
+    }
+
+    #[test]
+    fn quiet_hours_let_through_only_what_is_ticked() {
+        let mut config = Config::default();
+        config.quiet_hours.enabled = true;
+        let approval = Origin::Claude(Kind::Approval);
+        let finished = Origin::Claude(Kind::Finished);
+        assert_eq!(
+            config.route(approval, true, false, true),
+            Route::Arrival(Sound::Named("Funk"))
+        );
+        assert_eq!(config.route(finished, true, false, true), Route::Nothing);
+        assert_eq!(
+            config.route(Origin::Peal, true, false, true),
+            Route::Arrival(Sound::Named("Tink"))
+        );
+        config.apply(Change::Rule(
+            Event::Finished,
+            RuleChange::ThroughQuietHours(true),
+        ));
+        assert_eq!(
+            config.route(finished, true, false, true),
+            Route::Arrival(Sound::Named("Glass"))
+        );
+
+        let at = |h: u32, m: u32| h * 60 + m;
+        let hours = &config.quiet_hours;
+        assert!(hours.active(at(23, 10)) && hours.active(at(2, 0)));
+        assert!(!hours.active(at(8, 0)) && !hours.active(at(14, 20)));
+        let day = QuietHours {
+            enabled: true,
+            from: "12:30".into(),
+            to: "13:00".into(),
+        };
+        assert!(day.active(at(12, 45)) && !day.active(at(13, 0)));
+        let broken = QuietHours {
+            from: "25:00".into(),
+            ..day.clone()
+        };
+        assert!(!broken.active(at(12, 45)));
+        let off = QuietHours {
+            enabled: false,
+            ..day
+        };
+        assert!(!off.active(at(12, 45)));
+    }
+
+    #[test]
+    fn a_helper_finishing_ripples_or_says_nothing() {
+        let helper = Origin::Claude(Kind::Subagent);
         let config = Config::default();
         for drawn in [true, false] {
             assert_eq!(
-                config.route(subagent, Sound::Default, drawn, false),
+                config.route(helper, drawn, false, false),
                 Route::Ripple(Sound::Named("Tink"))
             );
         }
-        for quiet in [
-            |c: &mut Config| c.claude.subagents = false,
-            |c: &mut Config| c.claude.only_when_needed = true,
-            |c: &mut Config| c.notch.follow_focus = true,
-        ] {
-            let mut config = Config::default();
-            quiet(&mut config);
-            assert_eq!(
-                config.route(subagent, Sound::Default, true, false),
-                Route::Nothing
-            );
-        }
+        let mut focus = Config::default();
+        focus.notch.follow_focus = true;
+        assert_eq!(focus.route(helper, true, false, false), Route::Nothing);
+        let mut quiet = Config::default();
+        quiet.apply(Change::Rule(Event::Helper, RuleChange::Show(Show::Quiet)));
+        assert_eq!(quiet.route(helper, true, false, false), Route::Nothing);
         let mut silent = Config::default();
-        silent.apply(Change::Sound(Kind::Subagent, NO_SOUND.into()));
+        silent.apply(Change::Rule(
+            Event::Helper,
+            RuleChange::Sound(NO_SOUND.into()),
+        ));
         assert_eq!(
-            silent.route(subagent, Sound::Default, true, false),
+            silent.route(helper, true, false, false),
             Route::Ripple(Sound::Silent)
         );
+    }
+
+    #[test]
+    fn older_keys_move_into_rules_and_warnings_and_leave_the_file() {
+        let nine =
+            r#"{ "arrivals": { "seconds": 4.0, "finishedSeconds": 2.0, "pillSeconds": 4.0 } }"#;
+        assert_eq!(parse(nine).unwrap().arrivals.pill_seconds, None);
+        let old = r#"{
+            "claude": { "enabled": true, "onlyWhenNeeded": true, "subagents": true },
+            "sounds": { "approval": "Hero", "subagent": "Pop" },
+            "commands": { "afterSecs": 60, "soundOnPass": false },
+            "usage": { "sessionWarning": false, "weekWarning": true, "fetch": true },
+            "arrivals": { "seconds": 6, "finishedSeconds": 1, "pillSeconds": 8 }
+        }"#;
+        let config = parse(old).unwrap();
+        let rules = &config.rules;
+        assert_eq!(rules.sound(Event::Approval), Sound::Named("Hero"));
+        assert_eq!(rules.sound(Event::Helper), Sound::Named("Pop"));
+        assert_eq!(rules.show(Event::Finished), Show::Quiet);
+        assert_eq!(rules.show(Event::Helper), Show::Quiet);
+        assert_eq!(rules.show(Event::Approval), Show::DropDown);
+        assert_eq!(rules.sound(Event::CommandPassed), Sound::Silent);
+        assert_eq!(rules.seconds(Event::Approval), 6.0);
+        assert_eq!(rules.seconds(Event::Finished), 1.0);
+        assert_eq!(config.arrivals.pill_seconds, Some(8.0));
+        assert_eq!(config.commands.after_secs, 60);
+        assert!(config.warnings.session.is_empty());
+        assert_eq!(config.warnings.week, vec![75, 90]);
+
+        let written = serde_json::to_string(&config).unwrap();
+        for gone in [
+            "onlyWhenNeeded",
+            "subagents",
+            "\"sounds\"",
+            "soundOnPass",
+            "sessionWarning",
+            "finishedSeconds",
+        ] {
+            assert!(!written.contains(gone), "{gone} is still written");
+        }
+        assert_eq!(parse(&written).unwrap(), config);
+
+        // What the file says in its new place wins over an old key.
+        let both = parse(
+            r#"{ "sounds": { "approval": "Hero" },
+                              "rules": { "approval": { "sound": "Pop" } } }"#,
+        )
+        .unwrap();
+        assert_eq!(both.rules.sound(Event::Approval), Sound::Named("Pop"));
+        let week_off = parse(r#"{ "usage": { "weekWarning": false } }"#).unwrap();
+        assert!(week_off.warnings.week.is_empty() && !week_off.warnings.pace);
+    }
+
+    #[test]
+    fn a_file_missing_settings_is_written_out_once_and_then_left_alone() {
+        let dir = std::env::temp_dir().join(format!("peal-config-tidy-{}", std::process::id()));
+        let path = dir.join("config.json");
+        let (config, rewrite) = load_and_check(&path).unwrap();
+        assert!(rewrite);
+        save(&config, &path).unwrap();
+        assert!(!load_and_check(&path).unwrap().1);
+        std::fs::write(&path, r#"{ "sounds": { "finished": "Hero" } }"#).unwrap();
+        let (config, rewrite) = load_and_check(&path).unwrap();
+        assert!(rewrite);
+        save(&config, &path).unwrap();
+        let (again, rewrite) = load_and_check(&path).unwrap();
+        assert!(!rewrite);
+        assert_eq!(again.rules.sound(Event::Finished), Sound::Named("Hero"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

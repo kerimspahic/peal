@@ -54,8 +54,11 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Sound};
-use crate::claude::{self, Ask, Kind, TodoState};
-use crate::config::{self, Accent, Change, Config, NoNotch, OpenOn, Rule, Switch, Theme};
+use crate::claude::{self, Ask, TodoState};
+use crate::config::{
+    self, Accent, Change, Config, Event as RuleEvent, NoNotch, OpenOn, Rule, RuleChange, Show,
+    Switch, Theme,
+};
 use crate::guard::Lane;
 use crate::panel_view::{
     self, ApprovalView, Drawer, Group, MusicView, PanelView, RowView, Tab, Tone,
@@ -263,8 +266,14 @@ pub enum Action {
     Theme(usize),
     Accent(usize),
     NoNotch(usize),
-    Sound(usize, usize),
-    Preview(usize),
+    /// A cell of the Alerts table, by the event's index: the segment, the
+    /// item or the tick picked.
+    RuleShow(usize, usize),
+    RuleSeconds(usize, usize),
+    RuleSound(usize, usize),
+    RuleThrough(usize, bool),
+    QuietFrom(usize),
+    QuietTo(usize),
     /// General, or Guard.
     SettingsPage(usize),
     /// Add Peal's lines to zsh, or take them out.
@@ -312,8 +321,6 @@ pub enum Action {
 /// choice reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AlertPicker {
-    Seconds,
-    FinishedSeconds,
     PillSeconds,
     Session,
     Week,
@@ -323,9 +330,7 @@ enum AlertPicker {
 }
 
 impl AlertPicker {
-    const ALL: [AlertPicker; 8] = [
-        AlertPicker::Seconds,
-        AlertPicker::FinishedSeconds,
+    const ALL: [AlertPicker; 6] = [
         AlertPicker::PillSeconds,
         AlertPicker::Session,
         AlertPicker::Week,
@@ -347,9 +352,8 @@ impl AlertPicker {
         let (a, w) = (&config.arrivals, &config.warnings);
         let percents = |at: &[u8]| at.iter().map(|p| f64::from(*p)).collect();
         match self {
-            AlertPicker::Seconds => vec![a.seconds],
-            AlertPicker::FinishedSeconds => vec![a.finished_seconds],
-            AlertPicker::PillSeconds => vec![a.pill_seconds],
+            // "Same" as the notch is 0.
+            AlertPicker::PillSeconds => vec![a.pill_seconds.unwrap_or(0.0)],
             AlertPicker::Session => percents(&w.session),
             AlertPicker::Week => percents(&w.week),
             AlertPicker::Battery => percents(&w.battery),
@@ -363,8 +367,7 @@ impl AlertPicker {
     fn choices(self, config: &Config) -> Vec<f64> {
         let percents = |at: &[u8]| at.iter().map(|p| f64::from(*p)).collect::<Vec<_>>();
         let mut choices = match self {
-            AlertPicker::Seconds | AlertPicker::PillSeconds => config::ARRIVAL_SECONDS.to_vec(),
-            AlertPicker::FinishedSeconds => config::FINISHED_SECONDS.to_vec(),
+            AlertPicker::PillSeconds => std::iter::once(0.0).chain(config::PILL_SECONDS).collect(),
             AlertPicker::Session => percents(&config::SESSION_AT),
             AlertPicker::Week => percents(&config::WEEK_AT),
             AlertPicker::Battery => percents(&config::BATTERY_AT),
@@ -386,9 +389,8 @@ impl AlertPicker {
 
     fn label(self, value: f64) -> String {
         match self {
-            AlertPicker::Seconds | AlertPicker::FinishedSeconds | AlertPicker::PillSeconds => {
-                format!("{value} s")
-            }
+            AlertPicker::PillSeconds if value == 0.0 => "Same".into(),
+            AlertPicker::PillSeconds => format!("{value} s"),
             _ => format!("{value}%"),
         }
     }
@@ -398,9 +400,7 @@ impl AlertPicker {
         let one = picked.first().copied();
         let percents = || picked.iter().map(|p| *p as u8).collect::<Vec<_>>();
         Some(match self {
-            AlertPicker::Seconds => Alert::Seconds(one?),
-            AlertPicker::FinishedSeconds => Alert::FinishedSeconds(one?),
-            AlertPicker::PillSeconds => Alert::PillSeconds(one?),
+            AlertPicker::PillSeconds => Alert::PillSeconds(Some(one?).filter(|s| *s > 0.0)),
             AlertPicker::Session => Alert::Session(percents()),
             AlertPicker::Week => Alert::Week(percents()),
             AlertPicker::Battery => Alert::Battery(percents()),
@@ -463,14 +463,65 @@ pub enum Effect {
     Wake(Option<String>),
 }
 
-/// The sound rows, in order; a popup's tag indexes this.
-const SOUND_KINDS: [Kind; 5] = [
-    Kind::Approval,
-    Kind::Question,
-    Kind::Waiting,
-    Kind::Finished,
-    Kind::Subagent,
-];
+/// What a row of the Alerts table offers under "Shows as". A helper
+/// finishing never drops down: it ripples.
+fn rule_shows(event: RuleEvent) -> &'static [(Show, &'static str)] {
+    if event == RuleEvent::Helper {
+        &[(Show::DropDown, "Ripple"), (Show::Quiet, "Quiet")]
+    } else {
+        &[
+            (Show::DropDown, "Drop down"),
+            (Show::Banner, "Banner"),
+            (Show::Quiet, "Quiet"),
+        ]
+    }
+}
+
+/// Settings' lengths, and the file's own if it's another.
+fn rule_seconds(config: &Config, event: RuleEvent) -> Vec<f64> {
+    let mut choices = config::RULE_SECONDS.to_vec();
+    let current = config.rules.seconds(event);
+    if !choices.contains(&current) {
+        choices.push(current);
+        choices.sort_by(|a, b| a.total_cmp(b));
+    }
+    choices
+}
+
+/// Every hour, and the file's own time if it's between them.
+fn quiet_times(current: &str) -> Vec<String> {
+    let mut times: Vec<String> = (0..24).map(|h| format!("{h:02}:00")).collect();
+    if let Some(minute) = config::minutes(current) {
+        let time = format!("{:02}:{:02}", minute / 60, minute % 60);
+        if !times.contains(&time) {
+            times.push(time);
+            times.sort();
+        }
+    }
+    times
+}
+
+/// How a row of the table is named, and what it covers.
+fn rule_name(event: RuleEvent) -> (&'static str, &'static str) {
+    match event {
+        RuleEvent::Approval => ("Approval", "A tool call waiting for Allow or Deny."),
+        RuleEvent::Question => ("Question", "Claude asks you to pick, or to approve a plan."),
+        RuleEvent::Waiting => ("Waiting for you", "A session idle until you type."),
+        RuleEvent::Finished => ("Finished", "A session's turn ended."),
+        RuleEvent::Helper => (
+            "Helper finished",
+            "One of a session's subagents finished: a soft sound and a ripple in the wing.",
+        ),
+        RuleEvent::Track => ("Spotify track", "A new track, or playback resumed."),
+        RuleEvent::CommandPassed => ("Command passed", "A slow terminal command that ended well."),
+        RuleEvent::CommandFailed => ("Command failed", "A slow terminal command that failed."),
+        RuleEvent::Notify => ("peal notify", "Anything you run that calls peal notify."),
+        RuleEvent::Peal => (
+            "Peal's own",
+            "Usage near a limit, the battery while kept awake, a sign-in that ended, updates.",
+        ),
+    }
+}
 const OPEN_ON: [OpenOn; 3] = [OpenOn::Hover, OpenOn::Click, OpenOn::Shortcut];
 const NO_NOTCH: [NoNotch; 3] = [NoNotch::Pill, NoNotch::Banners, NoNotch::Off];
 const ACCENTS: [Accent; 2] = [Accent::Theme, Accent::System];
@@ -1127,11 +1178,36 @@ define_class!(
         #[unsafe(method(pickSound:))]
         fn pick_sound(&self, sender: &NSPopUpButton) {
             let item = sender.indexOfSelectedItem().max(0) as usize;
-            crate::notch_event(Event::Action(Action::Sound(sender.tag().max(0) as usize, item)));
+            crate::notch_event(Event::Action(Action::RuleSound(sender.tag().max(0) as usize, item)));
         }
-        #[unsafe(method(previewSound:))]
-        fn preview_sound(&self, sender: &NSButton) {
-            crate::notch_event(Event::Action(Action::Preview(sender.tag().max(0) as usize)));
+        #[unsafe(method(pickRuleShow:))]
+        fn pick_rule_show(&self, sender: &NSSegmentedControl) {
+            crate::notch_event(Event::Action(Action::RuleShow(
+                sender.tag().max(0) as usize,
+                sender.selectedSegment().max(0) as usize,
+            )));
+        }
+        #[unsafe(method(pickRuleSeconds:))]
+        fn pick_rule_seconds(&self, sender: &NSPopUpButton) {
+            crate::notch_event(Event::Action(Action::RuleSeconds(
+                sender.tag().max(0) as usize,
+                sender.indexOfSelectedItem().max(0) as usize,
+            )));
+        }
+        #[unsafe(method(toggleThrough:))]
+        fn toggle_through(&self, sender: &NSButton) {
+            crate::notch_event(Event::Action(Action::RuleThrough(
+                sender.tag().max(0) as usize,
+                sender.state() == NSControlStateValueOn,
+            )));
+        }
+        #[unsafe(method(pickQuietFrom:))]
+        fn pick_quiet_from(&self, sender: &NSPopUpButton) {
+            crate::notch_event(Event::Action(Action::QuietFrom(sender.indexOfSelectedItem().max(0) as usize)));
+        }
+        #[unsafe(method(pickQuietTo:))]
+        fn pick_quiet_to(&self, sender: &NSPopUpButton) {
+            crate::notch_event(Event::Action(Action::QuietTo(sender.indexOfSelectedItem().max(0) as usize)));
         }
         #[unsafe(method(revealConfig:))]
         fn reveal_config(&self, _sender: &AnyObject) {
@@ -1923,7 +1999,7 @@ impl Notch {
         }
         self.arrival = token();
         self.mode = Mode::Arrival;
-        let hold = self.config.arrivals.time(banner.origin, false);
+        let hold = self.config.arrival_time(banner.origin, false);
         self.arrival_due = Instant::now() + hold;
         self.arrival_held = None;
         self.arrival_target = banner.activate.clone();
@@ -2448,14 +2524,37 @@ impl Notch {
             Action::NoNotch(index) => return self.change(Change::NoNotch(*NO_NOTCH.get(index)?)),
             Action::Theme(index) => return self.change(Change::Theme(*Theme::ALL.get(index)?)),
             Action::Accent(index) => return self.change(Change::Accent(*ACCENTS.get(index)?)),
-            Action::Sound(kind, item) => {
-                let kind = *SOUND_KINDS.get(kind)?;
+            Action::RuleShow(event, segment) => {
+                let event = *RuleEvent::ALL.get(event)?;
+                let (show, _) = *rule_shows(event).get(segment)?;
+                return self.change(Change::Rule(event, RuleChange::Show(show)));
+            }
+            Action::RuleSeconds(event, item) => {
+                let event = *RuleEvent::ALL.get(event)?;
+                let seconds = *rule_seconds(&self.config, event).get(item)?;
+                return self.change(Change::Rule(event, RuleChange::Seconds(seconds)));
+            }
+            Action::RuleSound(event, item) => {
+                let event = *RuleEvent::ALL.get(event)?;
                 let name = sound_choices().nth(item)?;
-                let effect = self.change(Change::Sound(kind, name.into()));
-                play(self.config.sounds.sound(kind));
+                let effect = self.change(Change::Rule(event, RuleChange::Sound(name.into())));
+                play(self.config.rules.sound(event));
                 return effect;
             }
-            Action::Preview(kind) => play(self.config.sounds.sound(*SOUND_KINDS.get(kind)?)),
+            Action::RuleThrough(event, on) => {
+                let event = *RuleEvent::ALL.get(event)?;
+                return self.change(Change::Rule(event, RuleChange::ThroughQuietHours(on)));
+            }
+            Action::QuietFrom(item) => {
+                let time = quiet_times(&self.config.quiet_hours.from)
+                    .get(item)?
+                    .clone();
+                return self.change(Change::QuietFrom(time));
+            }
+            Action::QuietTo(item) => {
+                let time = quiet_times(&self.config.quiet_hours.to).get(item)?.clone();
+                return self.change(Change::QuietTo(time));
+            }
             Action::Alert(tag, picked) => {
                 let picker = *AlertPicker::ALL.get(tag)?;
                 let choices = picker.choices(&self.config);
@@ -7222,12 +7321,12 @@ impl Notch {
         let hooked = shell_hooked();
         y -= 18.0;
         let row_h = 46.0;
-        y -= 3.0 * row_h;
-        let group = self.box_view(rect(left, y, width, 3.0 * row_h), p.row, 16.0);
+        y -= 2.0 * row_h;
+        let group = self.box_view(rect(left, y, width, 2.0 * row_h), p.row, 16.0);
         content.addSubview(&group);
         let switch_x = width - 14.0 - 38.0;
-        let row_y = |i: usize| (2 - i) as CGFloat * row_h;
-        for i in 1..3 {
+        let row_y = |i: usize| (1 - i) as CGFloat * row_h;
+        for i in 1..2 {
             group.addSubview(&self.box_view(
                 rect(14.0, row_y(i) + row_h, width - 14.0, 1.0),
                 p.inset,
@@ -7317,19 +7416,6 @@ impl Notch {
             "Only commands that ran at least this long arrive. Only while their terminal isn't in front; a click brings its tab back.",
         );
         group.addSubview(&control);
-
-        text(
-            &group,
-            2,
-            "Sound when one passes",
-            Some("A failure always sounds"),
-            switch_x - 26.0,
-        );
-        group.addSubview(&self.switch(
-            Switch::PassSound,
-            "Sound when one passes",
-            rect(switch_x, row_y(2) + 12.0, 38.0, 22.0),
-        ));
 
         y -= 18.0 + 14.0;
         content.addSubview(&self.section("Never report", rect(left + 4.0, y, width, 14.0)));
@@ -7520,12 +7606,35 @@ impl Notch {
         content.addSubview(&opens);
         y -= 84.0;
 
+        let rows: Vec<ControlRow> = vec![
+            (
+                "Battery while kept awake",
+                "On battery, once each per discharge",
+                self.alert_picker(AlertPicker::Battery),
+                "An arrival as the battery passes each one you pick, only while Peal keeps the Mac awake.",
+            ),
+            (
+                "A closed lid sleeps again at",
+                "So a dead battery isn't the price",
+                self.alert_picker(AlertPicker::LidSleepsAt),
+                "With the lid closed and kept awake on battery, below this the Mac sleeps after all.",
+            ),
+        ];
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Keep awake", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0;
+        let group = self.control_group(rows, width);
+        y -= group.frame().size.height;
+        group.setFrameOrigin(CGPoint::new(left, y));
+        content.addSubview(&group);
+
         y -= 14.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
-    /// Alerts: how long arrivals stay and where, and when Peal speaks up on
-    /// its own. Each picker offers a few values; config.json takes any.
+    /// Alerts: one row per kind of event (how it shows, how long, its
+    /// sound, whether it comes through quiet hours), quiet hours, and other
+    /// screens. Each cell offers a few values; config.json takes any.
     fn alerts_view(&self) -> (Retained<NSView>, CGFloat) {
         let p = self.palette;
         let content = self.blank_canvas();
@@ -7533,6 +7642,74 @@ impl Notch {
         let width = PANEL_WIDTH - 32.0;
         let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
         self.settings_header(&content, left, width, y);
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Each event", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0;
+        let table = self.rules_table(width);
+        y -= table.frame().size.height;
+        table.setFrameOrigin(CGPoint::new(left, y));
+        content.addSubview(&table);
+
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Quiet hours", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0 + 46.0;
+        let quiet = self.box_view(rect(left, y, width, 46.0), p.row, 16.0);
+        let switch_x = width - 14.0 - 38.0;
+        quiet.addSubview(&self.switch(
+            Switch::QuietHours,
+            "Quiet hours",
+            rect(switch_x, 12.0, 38.0, 22.0),
+        ));
+        let hours = &self.config.quiet_hours;
+        let to_x = switch_x - 14.0 - 74.0;
+        let to = self.small_popup(
+            &quiet_times(&hours.to),
+            &hours.to,
+            sel!(pickQuietTo:),
+            0,
+            rect(to_x, 12.0, 74.0, 22.0),
+        );
+        self.name(&to, "Quiet hours end");
+        quiet.addSubview(&to);
+        quiet.addSubview(&self.label(
+            "to",
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(to_x - 22.0, 16.0, 18.0, 14.0),
+        ));
+        let from_x = to_x - 26.0 - 74.0;
+        let from = self.small_popup(
+            &quiet_times(&hours.from),
+            &hours.from,
+            sel!(pickQuietFrom:),
+            0,
+            rect(from_x, 12.0, 74.0, 22.0),
+        );
+        self.name(&from, "Quiet hours start");
+        quiet.addSubview(&from);
+        let text_width = from_x - 14.0 - 10.0;
+        let title = self.label(
+            "Quiet hours",
+            13.0,
+            Weight::Regular,
+            p.primary,
+            rect(14.0, 23.0, text_width, 17.0),
+        );
+        self.hint(
+            &title,
+            "Every day between these times, only the events ticked under the moon drop down or sound. The rest still show in the panel and the wings.",
+        );
+        quiet.addSubview(&title);
+        quiet.addSubview(&self.label(
+            "Only ticked events drop down or sound",
+            11.0,
+            Weight::Regular,
+            p.secondary,
+            rect(14.0, 8.0, text_width, 14.0),
+        ));
+        content.addSubview(&quiet);
 
         let no_notch = NO_NOTCH
             .iter()
@@ -7544,109 +7721,41 @@ impl Notch {
             rect(0.0, 0.0, 0.0, 24.0),
         );
         screens.sizeToFit();
-        let groups: [(&str, Vec<ControlRow>); 3] = [
+        let rows: Vec<ControlRow> = vec![
             (
-                "Arrivals",
-                vec![
-                    (
-                        "Stays on the notch",
-                        "Requests, questions, commands, your scripts",
-                        self.alert_picker(AlertPicker::Seconds),
-                        "How long an arrival stays down from the notch. Hovering holds it.",
-                    ),
-                    (
-                        "A finished session",
-                        "News, not a question, so it goes sooner",
-                        self.alert_picker(AlertPicker::FinishedSeconds),
-                        "How long a session that finished stays down.",
-                    ),
-                    (
-                        "Screens without a notch",
-                        "A second display, or a Mac without one",
-                        Retained::into_super(Retained::into_super(screens)),
-                        "A pill at the top of each such screen, a banner in Notification Center, or nothing there at all.",
-                    ),
-                    (
-                        "The pill stays",
-                        "On those screens",
-                        self.alert_picker(AlertPicker::PillSeconds),
-                        "How long the pill stays on a screen without a notch.",
-                    ),
-                    (
-                        "Follow Focus modes",
-                        "Arrivals become banners, which Focus can silence",
-                        Retained::into_super(Retained::into_super(self.switch(
-                            Switch::FollowFocus,
-                            "Follow Focus modes",
-                            rect(0.0, 0.0, 38.0, 22.0),
-                        ))),
-                        "Peal can't read Focus itself, so it hands arrivals to Notification Center, which follows it.",
-                    ),
-                ],
+                "Screens without a notch",
+                "A second display, or a Mac without one",
+                Retained::into_super(Retained::into_super(screens)),
+                "A pill at the top of each such screen, a banner in Notification Center, or nothing there at all.",
             ),
             (
-                "Usage left",
-                vec![
-                    (
-                        "Near the session limit",
-                        "Of the five-hour window, once each",
-                        self.alert_picker(AlertPicker::Session),
-                        "An arrival as the session passes each one you pick. None picked, none at all.",
-                    ),
-                    (
-                        "Near the week limit",
-                        "Once each per week",
-                        self.alert_picker(AlertPicker::Week),
-                        "An arrival as the week passes each one you pick. None picked, none at all.",
-                    ),
-                    (
-                        "Running out early",
-                        "When the week's pace ends it before it resets",
-                        Retained::into_super(Retained::into_super(self.switch(
-                            Switch::PaceWarning,
-                            "Running out early",
-                            rect(0.0, 0.0, 38.0, 22.0),
-                        ))),
-                        "From half the week used, when it would run out 12 hours or more before the reset. Both numbers are in config.json.",
-                    ),
-                ],
+                "The pill stays",
+                "As long as on the notch, or its own length",
+                self.alert_picker(AlertPicker::PillSeconds),
+                "How long the pill stays on a screen without a notch. Same follows each event's own length.",
             ),
             (
-                "Battery and rings",
-                vec![
-                    (
-                        "Battery while kept awake",
-                        "On battery, once each per discharge",
-                        self.alert_picker(AlertPicker::Battery),
-                        "An arrival as the battery passes each one you pick, only while Peal keeps the Mac awake.",
-                    ),
-                    (
-                        "A closed lid sleeps again at",
-                        "So a dead battery isn't the price",
-                        self.alert_picker(AlertPicker::LidSleepsAt),
-                        "With the lid closed and kept awake on battery, below this the Mac sleeps after all.",
-                    ),
-                    (
-                        "Rings turn clay at",
-                        "The context ring and the session ring",
-                        self.alert_picker(AlertPicker::ClayAt),
-                        "The context ring in a row's model chip, and the session ring by the cup.",
-                    ),
-                ],
+                "Follow Focus modes",
+                "Arrivals become banners, which Focus can silence",
+                Retained::into_super(Retained::into_super(self.switch(
+                    Switch::FollowFocus,
+                    "Follow Focus modes",
+                    rect(0.0, 0.0, 38.0, 22.0),
+                ))),
+                "Peal can't read Focus itself, so it hands arrivals to Notification Center, which follows it.",
             ),
         ];
-        for (title, rows) in groups {
-            y -= 18.0 + 14.0;
-            content.addSubview(&self.section(title, rect(left + 4.0, y, width, 14.0)));
-            y -= 8.0;
-            let group = self.control_group(rows, width);
-            y -= group.frame().size.height;
-            group.setFrameOrigin(CGPoint::new(left, y));
-            content.addSubview(&group);
-        }
+        y -= 18.0 + 14.0;
+        content.addSubview(&self.section("Other screens", rect(left + 4.0, y, width, 14.0)));
+        y -= 8.0;
+        let group = self.control_group(rows, width);
+        y -= group.frame().size.height;
+        group.setFrameOrigin(CGPoint::new(left, y));
+        content.addSubview(&group);
+
         y -= 8.0 + 14.0;
         content.addSubview(&self.label(
-            "config.json takes any value, and more: rows before +N more, the shelf's size, the pace.",
+            "Every cell is in config.json under rules, and takes any length or sound name.",
             11.0,
             Weight::Regular,
             p.secondary,
@@ -7654,6 +7763,191 @@ impl Notch {
         ));
         y -= 12.0;
         (content, CANVAS_HEIGHT - y + 14.0)
+    }
+
+    /// The Alerts table: a row per event, with its colour, how it shows, how
+    /// long it stays, its sound, and a tick for quiet hours.
+    fn rules_table(&self, width: CGFloat) -> Retained<NSView> {
+        let p = self.palette;
+        let (head, row_h) = (24.0, 30.0);
+        let height = head + 4.0 + row_h * RuleEvent::ALL.len() as CGFloat;
+        let group = self.box_view(rect(0.0, 0.0, width, height), p.row, 16.0);
+        let (show_x, secs_x, sound_x, tick_x) = (144.0, 330.0, 396.0, width - 14.0 - 20.0);
+        let head_y = height - head + 4.0;
+        for (title, x, w) in [
+            ("Event", 14.0, 110.0),
+            ("Shows as", show_x, 180.0),
+            ("Stays", secs_x, 64.0),
+            ("Sound", sound_x, 104.0),
+        ] {
+            group.addSubview(&self.label(
+                title,
+                10.5,
+                Weight::Semibold,
+                p.secondary,
+                rect(x + 2.0, head_y, w, 13.0),
+            ));
+        }
+        if let Some(moon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("moon.fill"),
+            Some(ns_string!("Comes through quiet hours")),
+        ) {
+            let view = self.image_view(Some(&moon), rect(tick_x + 3.0, head_y, 13.0, 13.0), 0.0);
+            view.setContentTintColor(Some(&ns_color(p.secondary)));
+            self.hint(&view, "Ticked: comes through quiet hours.");
+            group.addSubview(&view);
+        }
+        let target: &AnyObject = &self.actions;
+        for (i, event) in RuleEvent::ALL.into_iter().enumerate() {
+            let row_y = height - head - 2.0 - (i + 1) as CGFloat * row_h;
+            if i > 0 {
+                group.addSubview(&self.box_view(
+                    rect(14.0, row_y + row_h, width - 14.0, 1.0),
+                    p.inset,
+                    0.0,
+                ));
+            }
+            let (name, hint) = rule_name(event);
+            let dot = match event {
+                RuleEvent::Approval | RuleEvent::CommandFailed => p.waiting,
+                RuleEvent::Question | RuleEvent::Peal => QUESTION,
+                RuleEvent::Waiting => p.waiting_text,
+                RuleEvent::Finished | RuleEvent::CommandPassed => p.working,
+                RuleEvent::Helper | RuleEvent::Track | RuleEvent::Notify => p.done,
+            };
+            group.addSubview(&self.box_view(rect(14.0, row_y + 11.0, 8.0, 8.0), dot, 4.0));
+            let label = self.label(
+                name,
+                12.5,
+                Weight::Regular,
+                p.primary,
+                rect(28.0, row_y + 7.0, show_x - 28.0 - 4.0, 16.0),
+            );
+            self.hint(&label, hint);
+            group.addSubview(&label);
+
+            let rules = &self.config.rules;
+            let show = rules.show(event);
+            let shows = rule_shows(event);
+            let labels: Vec<_> = shows.iter().map(|(_, l)| NSString::from_str(l)).collect();
+            let segments = unsafe {
+                NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                    &NSArray::from_retained_slice(&labels),
+                    NSSegmentSwitchTracking::SelectOne,
+                    Some(target),
+                    Some(sel!(pickRuleShow:)),
+                    self.mtm,
+                )
+            };
+            segments.setControlSize(NSControlSize::Small);
+            segments.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            segments.sizeToFit();
+            let seg_size = segments.frame().size;
+            segments.setFrame(rect(
+                show_x,
+                row_y + (row_h - seg_size.height) / 2.0,
+                seg_size.width.min(180.0),
+                seg_size.height,
+            ));
+            segments.setSelectedSegment(
+                shows
+                    .iter()
+                    .position(|(s, _)| *s == show)
+                    .map_or(-1, |i| i as isize),
+            );
+            segments.setTag(i as isize);
+            self.name(&segments, &format!("{name}: shows as"));
+            group.addSubview(&segments);
+
+            if event != RuleEvent::Helper {
+                let seconds = rules.seconds(event);
+                let titles: Vec<String> = rule_seconds(&self.config, event)
+                    .iter()
+                    .map(|s| format!("{s} s"))
+                    .collect();
+                let popup = self.small_popup(
+                    &titles,
+                    &format!("{seconds} s"),
+                    sel!(pickRuleSeconds:),
+                    i,
+                    rect(secs_x, row_y + 4.0, 60.0, 22.0),
+                );
+                popup.setEnabled(show == Show::DropDown);
+                self.name(&popup, &format!("{name}: stays"));
+                self.hint(
+                    &popup,
+                    "How long it stays down from the notch. Hovering holds it.",
+                );
+                group.addSubview(&popup);
+            }
+
+            let current = rules.sound_name(event);
+            let sounds: Vec<String> = sound_choices().map(String::from).collect();
+            let chosen = if sounds.contains(&current) {
+                current
+            } else {
+                match rules.sound(event) {
+                    crate::banner::Sound::Named(name) => name.to_string(),
+                    _ => config::NO_SOUND.to_string(),
+                }
+            };
+            let popup = self.small_popup(
+                &sounds,
+                &chosen,
+                sel!(pickSound:),
+                i,
+                rect(sound_x, row_y + 4.0, 100.0, 22.0),
+            );
+            popup.setEnabled(show != Show::Quiet);
+            self.name(&popup, &format!("{name}: sound"));
+            self.hint(&popup, "Picking one plays it.");
+            group.addSubview(&popup);
+
+            let tick = unsafe {
+                NSButton::checkboxWithTitle_target_action(
+                    ns_string!(""),
+                    Some(target),
+                    Some(sel!(toggleThrough:)),
+                    self.mtm,
+                )
+            };
+            tick.setFrame(rect(tick_x, row_y + 5.0, 20.0, 20.0));
+            tick.setState(if rules.through_quiet_hours(event) {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            });
+            tick.setTag(i as isize);
+            self.name(&tick, &format!("{name}: comes through quiet hours"));
+            self.hint(
+                &tick,
+                "Ticked, it drops down and sounds during quiet hours too.",
+            );
+            group.addSubview(&tick);
+        }
+        group
+    }
+
+    /// A small popup of `titles` with `selected` picked, its tag saying
+    /// which row it belongs to.
+    fn small_popup(
+        &self,
+        titles: &[String],
+        selected: &str,
+        action: Sel,
+        tag: usize,
+        frame: CGRect,
+    ) -> Retained<NSPopUpButton> {
+        let popup =
+            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
+        let titles: Vec<_> = titles.iter().map(|t| NSString::from_str(t)).collect();
+        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
+        popup.selectItemWithTitle(&NSString::from_str(selected));
+        popup.setControlSize(NSControlSize::Small);
+        popup.setFont(Some(&NSFont::systemFontOfSize(11.5)));
+        popup.setTag(tag as isize);
+        self.target(&popup, action);
+        popup
     }
 
     /// One of the Alerts pickers, sized to its choices, its tag saying which.
@@ -7732,91 +8026,84 @@ impl Notch {
         group
     }
 
-    /// Claude: how the notch answers, and how it sounds.
+    /// Claude: how the notch answers, and when it speaks up about usage.
     fn claude_view(&self) -> (Retained<NSView>, CGFloat) {
         let content = self.blank_canvas();
         let left = EAR + 16.0;
         let width = PANEL_WIDTH - 32.0;
-        let column = (width - 10.0) / 2.0;
-        let right = left + column + 10.0;
         let mut y = CANVAS_HEIGHT - self.height - 8.0 - 28.0;
         self.settings_header(&content, left, width, y);
-
-        y -= 28.0;
-        content.addSubview(&self.section("Answering", rect(left + 4.0, y, column, 14.0)));
-        content.addSubview(&self.section("Sounds", rect(right + 4.0, y, column, 14.0)));
-        y -= 8.0;
-        let answering = self.switch_group(
-            &[
-                (
-                    Switch::ApproveFromNotch,
-                    "Allow and Deny here",
-                    "The editor's prompt stays up too",
-                ),
-                (
-                    Switch::QuietWhenInFront,
-                    "Quiet when it's in front",
-                    "Its app is already the front app",
-                ),
-                (
-                    Switch::OnlyWhenNeeded,
-                    "Only when it needs me",
-                    "No drop-down for Finished",
-                ),
-                (
-                    Switch::Subagents,
-                    "Helpers finishing",
-                    "A soft sound and a ripple",
-                ),
-            ],
-            column,
-        );
-        let left_y = y - answering.frame().size.height;
-        answering.setFrameOrigin(CGPoint::new(left, left_y));
-        content.addSubview(&answering);
-
-        let row_height = 36.0;
-        let sounds_height = row_height * SOUND_KINDS.len() as CGFloat;
-        let sounds = self.box_view(
-            rect(right, y - sounds_height, column, sounds_height),
-            self.palette.row,
-            16.0,
-        );
-        for (i, kind) in SOUND_KINDS.into_iter().enumerate() {
-            let row_y = sounds_height - (i + 1) as CGFloat * row_height;
-            let dot = match kind {
-                Kind::Approval => self.palette.waiting,
-                Kind::Question => QUESTION,
-                Kind::Waiting => self.palette.waiting_text,
-                Kind::Finished => self.palette.working,
-                Kind::Subagent => self.palette.done,
-            };
-            sounds.addSubview(&self.box_view(rect(14.0, row_y + 14.0, 8.0, 8.0), dot, 4.0));
-            sounds.addSubview(&self.label(
-                kind_name(kind),
-                13.0,
-                Weight::Regular,
-                self.palette.primary,
-                rect(30.0, row_y + 9.0, 80.0, 17.0),
-            ));
-            sounds.addSubview(&self.sound_popup(
-                kind,
-                i,
-                rect(column - 14.0 - 28.0 - 116.0, row_y + 7.0, 116.0, 22.0),
-            ));
-            let preview = self.symbol_button(
-                "play.fill",
-                "Preview",
-                sel!(previewSound:),
-                self.palette.secondary,
-                rect(column - 14.0 - 28.0, row_y + 4.0, 28.0, 28.0),
-            );
-            self.hint(&preview, "Play it.");
-            preview.setTag(i as isize);
-            sounds.addSubview(&preview);
+        let switch = |switch: Switch, name: &str| -> Retained<NSView> {
+            Retained::into_super(Retained::into_super(self.switch(
+                switch,
+                name,
+                rect(0.0, 0.0, 38.0, 22.0),
+            )))
+        };
+        let groups: [(&str, Vec<ControlRow>); 2] = [
+            (
+                "Answering",
+                vec![
+                    (
+                        "Allow and Deny here",
+                        "The editor's prompt stays up too",
+                        switch(Switch::ApproveFromNotch, "Allow and Deny here"),
+                        "Requests can be answered from the notch. Whichever answer comes first, here or in the editor, wins.",
+                    ),
+                    (
+                        "Quiet when it's in front",
+                        "Its app is already the front app",
+                        switch(Switch::QuietWhenInFront, "Quiet when it's in front"),
+                        "No drop-down or sound for a session whose app you're already in. The window itself would need Screen Recording.",
+                    ),
+                ],
+            ),
+            (
+                "Usage left",
+                vec![
+                    (
+                        "Near the session limit",
+                        "Of the five-hour window, once each",
+                        self.alert_picker(AlertPicker::Session),
+                        "An arrival as the session passes each one you pick. None picked, none at all.",
+                    ),
+                    (
+                        "Near the week limit",
+                        "Once each per week",
+                        self.alert_picker(AlertPicker::Week),
+                        "An arrival as the week passes each one you pick. None picked, none at all.",
+                    ),
+                    (
+                        "Running out early",
+                        "When the week's pace ends it before it resets",
+                        switch(Switch::PaceWarning, "Running out early"),
+                        "From half the week used, when it would run out 12 hours or more before the reset. Both numbers are in config.json.",
+                    ),
+                    (
+                        "Sign-in ended",
+                        "Claude Code needs claude auth login again",
+                        switch(Switch::SignInWarning, "Sign-in ended"),
+                        "Once, when Anthropic refuses Claude Code's sign-in or it stays expired while a session works. Usage and New session wait until you sign in again.",
+                    ),
+                    (
+                        "Rings turn clay at",
+                        "The context ring and the session ring",
+                        self.alert_picker(AlertPicker::ClayAt),
+                        "The context ring in a row's model chip, and the session ring by the cup.",
+                    ),
+                ],
+            ),
+        ];
+        for (title, rows) in groups {
+            y -= 18.0 + 14.0;
+            content.addSubview(&self.section(title, rect(left + 4.0, y, width, 14.0)));
+            y -= 8.0;
+            let group = self.control_group(rows, width);
+            y -= group.frame().size.height;
+            group.setFrameOrigin(CGPoint::new(left, y));
+            content.addSubview(&group);
         }
-        content.addSubview(&sounds);
-        y = left_y.min(y - sounds_height) - 14.0;
+        y -= 14.0;
         (content, CANVAS_HEIGHT - y + 14.0)
     }
 
@@ -8124,25 +8411,6 @@ impl Notch {
         control.setFrame(frame);
         control.setSelectedSegment(selected as isize);
         control
-    }
-
-    fn sound_popup(&self, kind: Kind, tag: usize, frame: CGRect) -> Retained<NSPopUpButton> {
-        let popup =
-            NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(self.mtm), frame, false);
-        let titles: Vec<_> = sound_choices().map(NSString::from_str).collect();
-        popup.addItemsWithTitles(&NSArray::from_retained_slice(&titles));
-        let current = self.config.sounds.name(kind);
-        let chosen = if sound_choices().any(|s| s == current) {
-            current
-        } else {
-            kind.sound()
-        };
-        popup.selectItemWithTitle(&NSString::from_str(chosen));
-        popup.setControlSize(NSControlSize::Small);
-        popup.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        popup.setTag(tag as isize);
-        self.target(&popup, sel!(pickSound:));
-        popup
     }
 
     /// Glass needs macOS 26; before that it says so, and draws as Hardware.
@@ -9036,16 +9304,6 @@ fn same_shape(old: &RowView, new: &RowView) -> bool {
         head_swapped.guarded_total = old.guarded_total;
     }
     head_swapped == *old
-}
-
-fn kind_name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Approval => "Approval",
-        Kind::Question => "Question",
-        Kind::Waiting => "Waiting",
-        Kind::Finished => "Finished",
-        Kind::Subagent => "Subagent",
-    }
 }
 
 /// Above the menu bar on every Space, full-screen ones included, and never
