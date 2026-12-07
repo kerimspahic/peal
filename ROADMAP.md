@@ -81,6 +81,10 @@ Past the phases, each release adds to what's built:
   when Claude Code's sign-in has ended; keep awake carries over a restart, an
   update included; `config.json` written out whole at launch, older keys
   moved into place.
+- **0.10.1:** the Update button restarts Peal into the new version. Before,
+  it put the new files in place and left the old Peal running, because
+  `pkill` skips the process that started it, and the button's update is
+  started by Peal itself.
 
 Next: **0.11**.
 
