@@ -99,6 +99,7 @@ struct App {
     /// A read of the cache is on its way: changes meanwhile wait for it.
     usage_reading: bool,
     usage_warned: usage::Warned,
+    sign_in: usage::SignIn,
 }
 
 thread_local! {
@@ -126,7 +127,7 @@ fn main() {
         pills: Vec::new(),
         deduper: Deduper::default(),
         held: HashMap::new(),
-        config: load_config().unwrap_or_default(),
+        config: launch_config(),
         watch: config::path().map(|path| watch::Watch::new(&path, config_changed)),
         expiry: expiry_timer(),
         update: None,
@@ -147,13 +148,16 @@ fn main() {
         usage_watch: usage::path().map(|path| watch::Watch::new(&path, usage_changed)),
         usage_reading: false,
         usage_warned: usage::Warned::default(),
+        sign_in: usage::SignIn::default(),
         usage_trouble: None,
         usage_due: Instant::now(),
         usage_fetching: false,
         usage_asked: None,
     }));
     read_usage(Duration::ZERO);
+    let mut restored_lid = None;
     with_app(|app| {
+        restored_lid = restore_awake(app);
         app.store.set_power(power::read());
         app.store.set_lid_floor(app.config.warnings.lid_floor());
         app.store.set_runs(app.runs.clone());
@@ -161,13 +165,19 @@ fn main() {
     // A crash or a restart can leave lid-closed sleep off for good; nothing
     // is kept awake yet, so it goes back on. Two runs of sudo: off the main
     // thread, so launch doesn't wait on them.
-    std::thread::spawn(|| {
+    // Keep awake carried over from before a restart sets it again on the
+    // first refresh after.
+    std::thread::spawn(move || {
         let ready = lid::ready();
         if ready {
             let _ = lid::set(false);
         }
         DispatchQueue::main().exec_async(move || {
-            with_app(|app| app.store.set_lid(store::Lid::Off, ready));
+            with_app(|app| {
+                app.store
+                    .set_lid(restored_lid.unwrap_or(store::Lid::Off), ready);
+                refresh(app);
+            });
         });
     });
     power::watch(power_changed);
@@ -282,6 +292,26 @@ fn load_config() -> Option<Config> {
     config::load(&path)
         .inspect_err(|err| eprintln!("peal-agent: {} not read: {err}", path.display()))
         .ok()
+}
+
+/// At launch a file that leaves settings out, or still has an older
+/// version's keys, is written out whole, so every setting is there to find.
+fn launch_config() -> Config {
+    let Some(path) = config::path() else {
+        return Config::default();
+    };
+    match config::load_and_check(&path) {
+        Ok((config, rewrite)) => {
+            if rewrite {
+                save_config(&config);
+            }
+            config
+        }
+        Err(err) => {
+            eprintln!("peal-agent: {} not read: {err}", path.display());
+            Config::default()
+        }
+    }
 }
 
 /// The file changed on disk, by Peal or by hand.
@@ -409,6 +439,13 @@ fn fetch_usage(app: &mut App) {
         DispatchQueue::main().exec_async(move || {
             with_app(|app| {
                 app.usage_fetching = false;
+                let working = app.store.working(Instant::now());
+                let ended = app
+                    .sign_in
+                    .note(got.as_ref().map(|_| ()).map_err(|t| *t), working);
+                if ended && app.config.warnings.sign_in {
+                    sign_in_ended(app);
+                }
                 match got {
                     Ok(usage) => {
                         app.usage_trouble = None;
@@ -425,6 +462,22 @@ fn fetch_usage(app: &mut App) {
             });
         });
     });
+}
+
+/// Said once: without it, usage stops updating and a session started from
+/// Peal fails, with nothing to say why.
+fn sign_in_ended(app: &mut App) {
+    if !app.config.claude.enabled {
+        return;
+    }
+    let mut banner = Banner::from_notify(Notify {
+        source: "peal".into(),
+        title: "Claude Code's sign-in has ended".into(),
+        subtitle: None,
+        body: Some("Run claude auth login · usage and New session wait until then".into()),
+    });
+    banner.clay = true;
+    announce_in(app, banner);
 }
 
 /// Keeps a reading newer than the one held, and warns from it.
@@ -674,6 +727,7 @@ pub fn notch_event(event: notch::Event) {
             }),
             Some(notch::Effect::AddAwake(more)) => with_app(|app| {
                 app.store.add_awake(more);
+                save_awake(app);
                 refresh(app);
             }),
             Some(notch::Effect::Lid(choice)) => {
@@ -681,6 +735,7 @@ pub fn notch_event(event: notch::Event) {
                 if ready {
                     with_app(|app| {
                         app.store.set_lid(choice, true);
+                        save_awake(app);
                         refresh(app);
                     });
                 } else {
@@ -690,7 +745,10 @@ pub fn notch_event(event: notch::Event) {
                         DispatchQueue::main().exec_async(move || {
                             with_app(|app| {
                                 match installed {
-                                    Ok(()) => app.store.set_lid(choice, true),
+                                    Ok(()) => {
+                                        app.store.set_lid(choice, true);
+                                        save_awake(app);
+                                    }
                                     Err(_) => announce_in(
                                         app,
                                         Banner::from_notify(Notify {
@@ -712,6 +770,7 @@ pub fn notch_event(event: notch::Event) {
             }
             Some(notch::Effect::KeepAwake(awake)) => with_app(|app| {
                 app.store.keep_awake(awake);
+                save_awake(app);
                 refresh(app);
             }),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
@@ -914,9 +973,13 @@ fn announce_in(app: &mut App, mut banner: Banner) {
     let surfaces = app
         .config
         .surfaces(app.notch.is_some(), !app.pills.is_empty());
+    let quiet = app
+        .config
+        .quiet_hours
+        .active(usage::Clock::local().minute_of_day());
     match app
         .config
-        .route(banner.origin, banner.sound, surfaces.any(), in_front)
+        .route(banner.origin, surfaces.any(), in_front, quiet)
     {
         Route::Arrival(sound) => {
             notch::play(sound);
@@ -926,7 +989,7 @@ fn announce_in(app: &mut App, mut banner: Banner) {
             }
             if surfaces.pills {
                 for pill in &mut app.pills {
-                    pill.arrive(&banner, app.config.arrivals.time(banner.origin, true));
+                    pill.arrive(&banner, app.config.arrival_time(banner.origin, true));
                 }
             }
         }
@@ -960,7 +1023,7 @@ fn command_done(app: &mut App, done: peal_proto::CommandDone) {
     if done.host.is_some() && front == done.host {
         return;
     }
-    let banner = Banner::from_command(done, app.config.commands.sound_on_pass);
+    let banner = Banner::from_command(done);
     announce_in(app, banner);
 }
 
@@ -1173,6 +1236,47 @@ fn wait_for_answer(
             }
         }
     }
+}
+
+fn awake_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("HOME")?)
+            .join("Library/Application Support/Peal/keep-awake.json"),
+    )
+}
+
+fn wall_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Saved on every change, so an update or a crash doesn't end keep awake.
+fn save_awake(app: &App) {
+    let Some(path) = awake_path() else { return };
+    match app.store.saved_awake(Instant::now(), wall_clock()) {
+        Some(saved) => {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(json) = serde_json::to_vec(&saved) {
+                let _ = std::fs::write(path, json);
+            }
+        }
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn restore_awake(app: &mut App) -> Option<store::Lid> {
+    let saved = std::fs::read(awake_path()?).ok()?;
+    let saved = serde_json::from_slice(&saved).ok()?;
+    let lid = app.store.restore_awake(saved, Instant::now(), wall_clock());
+    if lid.is_none() {
+        save_awake(app);
+    }
+    lid
 }
 
 /// `~/Library/Caches/Peal`, created on first use.

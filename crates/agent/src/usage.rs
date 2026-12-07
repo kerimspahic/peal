@@ -49,6 +49,10 @@ impl Clock {
             offset: local_offset,
         }
     }
+
+    pub fn minute_of_day(&self) -> u32 {
+        ((self.now + (self.offset)(self.now)).rem_euclid(86_400) / 60) as u32
+    }
 }
 
 pub fn path() -> Option<PathBuf> {
@@ -102,6 +106,42 @@ pub enum Trouble {
 }
 
 const ENDPOINT: &str = "https://api.anthropic.com/api/oauth/usage";
+
+/// Whether Claude Code's sign-in has ended, from what each fetch found:
+/// Anthropic refused it, or it stayed expired across half an hour of a
+/// session working, which renews it whenever it can.
+#[derive(Debug, Default)]
+pub struct SignIn {
+    expired_while_working: u32,
+    said: bool,
+}
+
+/// Fetches come every five minutes while a session works, so six is half an
+/// hour: past any one long tool call that makes no request of its own.
+const EXPIRED_FETCHES: u32 = 6;
+
+impl SignIn {
+    /// True once, the first time it's clear the sign-in has ended, and
+    /// again only after a fetch has worked since.
+    pub fn note(&mut self, got: Result<(), Trouble>, working: bool) -> bool {
+        match got {
+            Ok(()) | Err(Trouble::NoSignIn) => {
+                *self = Self::default();
+                false
+            }
+            Err(Trouble::Refused(401)) => self.say(),
+            Err(Trouble::Expired) if working => {
+                self.expired_while_working += 1;
+                self.expired_while_working >= EXPIRED_FETCHES && self.say()
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn say(&mut self) -> bool {
+        !std::mem::replace(&mut self.said, true)
+    }
+}
 
 /// Asks Anthropic, as Claude Code's `/usage` does, with the sign-in Claude
 /// Code keeps in the Keychain. The token is read through `security`, as
@@ -232,6 +272,7 @@ pub fn view(usage: &Usage, clock: Clock, trouble: Option<Trouble>) -> UsageView 
         Some(Trouble::NoSignIn) => " · Claude Code isn't signed in to a plan".into(),
         Some(Trouble::Expired) => " · its sign-in renews when a session runs".into(),
         Some(Trouble::Unreachable) => " · can't reach Anthropic".into(),
+        Some(Trouble::Refused(401)) => " · its sign-in was refused: claude auth login".into(),
         Some(Trouble::Refused(code)) => format!(" · Anthropic answered {code}"),
     };
     let freshness = format!("Updated {ago}{why}");
@@ -501,6 +542,32 @@ fn local_offset(at: i64) -> i64 {
         return 0;
     }
     unsafe { tm.assume_init() }.gmtoff
+}
+
+#[cfg(test)]
+mod sign_in_tests {
+    use super::*;
+
+    #[test]
+    fn an_ended_sign_in_is_said_once_until_it_works_again() {
+        let mut sign_in = SignIn::default();
+        assert!(sign_in.note(Err(Trouble::Refused(401)), false));
+        assert!(!sign_in.note(Err(Trouble::Refused(401)), true));
+        assert!(!sign_in.note(Ok(()), true));
+        assert!(sign_in.note(Err(Trouble::Refused(401)), false));
+
+        let mut sign_in = SignIn::default();
+        // Expired with nothing working is only Claude Code not running.
+        for _ in 0..20 {
+            assert!(!sign_in.note(Err(Trouble::Expired), false));
+        }
+        for _ in 0..EXPIRED_FETCHES - 1 {
+            assert!(!sign_in.note(Err(Trouble::Expired), true));
+        }
+        assert!(sign_in.note(Err(Trouble::Expired), true));
+        assert!(!sign_in.note(Err(Trouble::Expired), true));
+        assert!(!sign_in.note(Err(Trouble::Refused(429)), true));
+    }
 }
 
 #[cfg(test)]

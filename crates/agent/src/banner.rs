@@ -50,7 +50,9 @@ pub enum Origin {
     /// `peal notify`.
     Script,
     /// A slow terminal command that ended.
-    Command,
+    Command {
+        passed: bool,
+    },
     /// Peal's own word about the account, such as usage near a limit: its
     /// own switches decide it, not a source's.
     Peal,
@@ -172,8 +174,8 @@ impl Banner {
 impl Banner {
     /// A slow command that ended: the command, whether it passed and how
     /// long it took, and the project it ran in. A click brings its
-    /// terminal tab back.
-    pub fn from_command(done: CommandDone, sound_on_pass: bool) -> Self {
+    /// terminal tab back. Its sound is its rule's.
+    pub fn from_command(done: CommandDone) -> Self {
         let passed = done.code == 0;
         let length = length(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
         let command = done
@@ -185,7 +187,7 @@ impl Banner {
             .to_string();
         Self {
             thread: "command".into(),
-            origin: Origin::Command,
+            origin: Origin::Command { passed },
             title: command,
             subtitle: Some(if passed {
                 format!("Passed · {length}")
@@ -193,11 +195,7 @@ impl Banner {
                 format!("Failed · exit {} · {length}", done.code)
             }),
             body: done.cwd.as_deref().map(crate::store::project_name),
-            sound: match (passed, sound_on_pass) {
-                (true, true) => Sound::Named("Glass"),
-                (true, false) => Sound::Silent,
-                (false, _) => Sound::Named("Basso"),
-            },
+            sound: Sound::Default,
             image: Some(Image::Glyph(Glyph::Default)),
             clay: !passed,
             activate: done.host.map(|bundle_id| Activate {
@@ -268,18 +266,18 @@ mod tests {
             tty: Some("/dev/ttys004".into()),
             host: Some("com.apple.Terminal".into()),
         };
-        let passed = Banner::from_command(done(0), true);
+        let passed = Banner::from_command(done(0));
         assert_eq!(passed.title, "cargo build --release");
         assert_eq!(passed.line(), "Passed · 2 min 14 s · web");
-        assert_eq!(passed.sound, Sound::Named("Glass"));
+        assert_eq!(passed.origin, Origin::Command { passed: true });
         assert_eq!(
             passed.activate.and_then(|a| a.tty).as_deref(),
             Some("/dev/ttys004")
         );
-        let failed = Banner::from_command(done(2), false);
+        let failed = Banner::from_command(done(2));
         assert_eq!(failed.line(), "Failed · exit 2 · 2 min 14 s · web");
-        assert_eq!(failed.sound, Sound::Named("Basso"));
-        assert_eq!(Banner::from_command(done(0), false).sound, Sound::Silent);
+        assert_eq!(failed.origin, Origin::Command { passed: false });
+        assert!(failed.urgent());
         assert_eq!(length(Duration::from_secs(45)), "45 s");
         assert_eq!(length(Duration::from_secs(300)), "5 min");
         assert_eq!(length(Duration::from_secs(3780)), "1 h 3 min");
@@ -288,10 +286,7 @@ mod tests {
             seconds: 1e300,
             ..done(1)
         };
-        assert_eq!(
-            Banner::from_command(absurd, true).title,
-            "cargo build --release"
-        );
+        assert_eq!(Banner::from_command(absurd).title, "cargo build --release");
     }
 
     #[test]

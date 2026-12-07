@@ -5,6 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use peal_proto::APPROVAL_WAIT;
 
 use crate::claude::{Activity, Ask, Call, Hold, Subagent, TodoState};
@@ -474,7 +476,8 @@ pub struct Alike {
 /// Whether keep awake holds with the lid closed too. macOS sleeps on a
 /// closed lid whatever a power assertion says, so this is `pmset
 /// disablesleep`, the setting that outlives Peal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Lid {
     #[default]
     Off,
@@ -505,6 +508,17 @@ pub enum KeepAwake {
     Session(String),
     /// While any session does.
     Sessions,
+}
+
+/// Keep awake as it's saved, so a restart, an update's included, doesn't
+/// end it. Only what doesn't hang on the sessions: they start over empty.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedAwake {
+    /// Seconds since 1970; none is until switched off.
+    until: Option<u64>,
+    length: u64,
+    lid: Lid,
 }
 
 /// Keep awake as the toolbar shows it.
@@ -1035,6 +1049,38 @@ impl Store {
         self.awake = awake;
     }
 
+    /// What to save now: nothing while nothing that outlives a restart is
+    /// kept awake. `wall` is the time now in seconds since 1970.
+    pub fn saved_awake(&self, now: Instant, wall: u64) -> Option<SavedAwake> {
+        let (until, length) = match self.awake(now)? {
+            KeepAwake::For { until, length } => (
+                Some(wall + until.saturating_duration_since(now).as_secs()),
+                length.as_secs(),
+            ),
+            KeepAwake::Always => (None, 0),
+            KeepAwake::Session(_) | KeepAwake::Sessions => return None,
+        };
+        Some(SavedAwake {
+            until,
+            length,
+            lid: self.lid,
+        })
+    }
+
+    /// Takes back what was saved, if its time hasn't run out, and says how
+    /// the lid was set for it.
+    pub fn restore_awake(&mut self, saved: SavedAwake, now: Instant, wall: u64) -> Option<Lid> {
+        self.awake = Some(match saved.until {
+            None => KeepAwake::Always,
+            Some(until) if until > wall => KeepAwake::For {
+                until: now + Duration::from_secs(until - wall),
+                length: Duration::from_secs(saved.length),
+            },
+            Some(_) => return None,
+        });
+        Some(saved.lid)
+    }
+
     /// More time on a set time; anything else has no end to move.
     pub fn add_awake(&mut self, more: Duration) {
         if let Some(KeepAwake::For { until, length }) = &mut self.awake {
@@ -1342,6 +1388,12 @@ impl Store {
             .any(|(_, s)| s.state != SessionState::Finished)
     }
 
+    /// A session is working: one that can renew Claude Code's sign-in.
+    pub fn working(&self, now: Instant) -> bool {
+        self.live(now)
+            .any(|(_, s)| s.state == SessionState::Working)
+    }
+
     fn live(&self, now: Instant) -> impl Iterator<Item = (&String, &Session)> {
         self.sessions
             .iter()
@@ -1404,6 +1456,50 @@ fn stale_after(state: SessionState) -> Duration {
         SessionState::Working => WORKING_STALE,
         SessionState::Waiting => WAITING_STALE,
         SessionState::Finished => FINISHED_STALE,
+    }
+}
+
+#[cfg(test)]
+mod awake_tests {
+    use super::*;
+
+    #[test]
+    fn keep_awake_for_a_time_or_for_good_outlives_a_restart() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        assert_eq!(store.saved_awake(t0, 1000), None);
+        store.keep_awake(Some(KeepAwake::For {
+            until: t0 + Duration::from_secs(7200),
+            length: Duration::from_secs(7200),
+        }));
+        store.set_lid(Lid::Battery, true);
+        let saved = store
+            .saved_awake(t0 + Duration::from_secs(600), 1600)
+            .unwrap();
+
+        let later = Instant::now();
+        let mut restarted = Store::default();
+        assert_eq!(
+            restarted.restore_awake(saved.clone(), later, 1700),
+            Some(Lid::Battery)
+        );
+        match restarted.awake(later) {
+            Some(KeepAwake::For { until, length }) => {
+                assert_eq!(*until - later, Duration::from_secs(6500));
+                assert_eq!(*length, Duration::from_secs(7200));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Its time ran out while Peal was away.
+        assert_eq!(Store::default().restore_awake(saved, later, 9000), None);
+
+        store.keep_awake(Some(KeepAwake::Sessions));
+        assert_eq!(store.saved_awake(t0, 1000), None);
+        store.keep_awake(Some(KeepAwake::Always));
+        let always = store.saved_awake(t0, 1000).unwrap();
+        let mut restarted = Store::default();
+        restarted.restore_awake(always, later, 99_999);
+        assert_eq!(restarted.awake(later), Some(&KeepAwake::Always));
     }
 }
 
