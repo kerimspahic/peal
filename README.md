@@ -93,8 +93,10 @@ already open don't have the hooks.
 
 To update, press **Update** in the settings when Peal says a new version is
 out (it checks GitHub once a day), run `peal update`, or run the same line
-again. To have Claude Code set it up, give it this README's link and ask it to
-install Peal.
+again. If Settings › About still shows the old version afterwards, run
+`peal update` again: it restarts Peal into the version that's installed. To
+have Claude Code set it up, give it this README's link and ask it to install
+Peal.
 
 Each release is ad-hoc signed, so macOS treats an updated Peal as a new app and
 may ask again for the permissions below.
