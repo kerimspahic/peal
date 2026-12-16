@@ -16,7 +16,10 @@ use block2::RcBlock;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject, Sel};
-use objc2::{AnyThread, ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{
+    AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    sel,
+};
 use objc2_app_kit::{
     NSAccessibilityAnnouncementKey, NSAccessibilityAnnouncementRequestedNotification,
     NSAccessibilityPostNotificationWithUserInfo, NSAccessibilityPriorityKey,
@@ -54,14 +57,14 @@ use objc2_quartz_core::{
 use peal_proto::Decision;
 
 use crate::banner::{Activate, Banner, Glyph, Image, Sound};
-use crate::claude::{self, Ask, TodoState};
+use crate::claude::{self, Ask, StepState, TodoState};
 use crate::config::{
     self, Accent, Change, Config, Event as RuleEvent, NoNotch, OpenOn, Rule, RuleChange, Show,
     Switch, Theme,
 };
 use crate::guard::Lane;
 use crate::panel_view::{
-    self, ApprovalView, Drawer, Group, MusicView, PanelView, RowView, Tab, Tone,
+    self, ApprovalView, Drawer, Group, MusicView, PanelView, RowView, Step, Tab, Tone,
 };
 use crate::shelf::{self, Shelf};
 use crate::store::{
@@ -103,25 +106,34 @@ const BAR_HEIGHT: CGFloat = 13.0;
 const SLIDE: f64 = 8.0;
 const PANEL_WIDTH: CGFloat = 580.0;
 const PANEL_RADIUS: CGFloat = 26.0;
-/// A session row before its command and buttons: name, title and status.
-const ROW_HEAD: CGFloat = 54.0;
+/// Above and below a row's name and title: a request's card has more room
+/// than the rows that lie flat.
+const CARD_PAD: CGFloat = 10.0;
+const FLAT_PAD: CGFloat = 7.0;
+const FLAT_RADIUS: CGFloat = 8.0;
+/// A row's name, and its title and status under it.
+const ROW_LINES: CGFloat = 34.0;
 /// A row's quiet third line.
 const QUIET_LINE: CGFloat = 16.0;
-const COMPACT_ROW: CGFloat = 30.0;
-const COMPACT_GAP: CGFloat = 6.0;
-const ROW_GAP: CGFloat = 8.0;
-const GROUP_HEAD: CGFloat = 26.0;
+const COMPACT_ROW: CGFloat = 28.0;
+const CARD_GAP: CGFloat = 8.0;
+const FLAT_GAP: CGFloat = 1.0;
+const GROUP_HEAD: CGFloat = 30.0;
 const MORE_ROW: CGFloat = 28.0;
 const KEYS_ROW: CGFloat = 24.0;
-const GLYPH: CGFloat = 28.0;
-/// Where a row's text starts, past its glyph.
-const TEXT_X: CGFloat = 50.0;
+/// Where a row's text starts, past its status mark.
+const TEXT_X: CGFloat = 30.0;
+/// The quiet ring around the dot of a session that waits on you.
+const HALO: CGFloat = 2.5;
+/// Section and lane labels.
+const HEADING_SIZE: CGFloat = 11.5;
+const HOVER_FADE: f64 = 0.12;
 /// The moon and the arrow.
 const ACT: CGFloat = 28.0;
 /// Inside a request's box.
 const BOX_PAD: CGFloat = 8.0;
 const BOX_LINE: CGFloat = 15.0;
-const LANE_MAX: CGFloat = 110.0;
+const LANE_MAX: CGFloat = 160.0;
 /// A run's buttons under its head.
 const RUN_BAR: CGFloat = 34.0;
 /// The model and subagent chips beside a row's name.
@@ -181,8 +193,7 @@ const SHELF_ROW: CGFloat = 44.0;
 
 const ART_PLACEHOLDER: u32 = 0x23272F;
 const QUESTION: u32 = 0xF2C14E;
-/// A run started from Peal: the badge on its glyph and its branch chip.
-const RUN_BLUE: u32 = 0x3B82F6;
+/// A run's branch chip.
 const BRANCH_FILL: u32 = 0x16263F;
 const BRANCH_TEXT: u32 = 0x9EC1F7;
 
@@ -860,8 +871,61 @@ define_class!(
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
             true
         }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.light(HOVER_FADE);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if let Some(light) = self.lit() {
+                light.removeFromSuperlayer();
+            }
+        }
+
+        // As in a row: one drawn again under the pointer.
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn did_move_to_window(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidMoveToWindow] };
+            if under_pointer(self) {
+                self.light(0.0);
+            }
+        }
     }
 );
+
+impl PealButton {
+    fn lit(&self) -> Option<Retained<CALayer>> {
+        let layers = unsafe { self.layer()?.sublayers() }?;
+        layers
+            .iter()
+            .find(|layer| layer.name().is_some_and(|name| name.to_string() == "light"))
+    }
+
+    /// A tenth of its own text colour over a button with corners of its own:
+    /// lighter on a dark fill, darker on a light one.
+    fn light(&self, seconds: f64) {
+        let (Some(layer), Some(tint)) = (self.layer(), self.contentTintColor()) else {
+            return;
+        };
+        if layer.cornerRadius() == 0.0 || !self.isEnabled() || self.lit().is_some() {
+            return;
+        }
+        let light = CALayer::new();
+        light.setName(Some(ns_string!("light")));
+        light.setFrame(self.bounds());
+        light.setCornerRadius(layer.cornerRadius());
+        light.setBackgroundColor(layer_color(&tint.colorWithAlphaComponent(0.1)).as_deref());
+        if seconds > 0.0 {
+            let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("opacity")));
+            unsafe { fade.setFromValue(Some(NSNumber::new_f64(0.0).as_ref())) };
+            fade.setDuration(seconds);
+            light.addAnimation_forKey(&fade, Some(ns_string!("light")));
+        }
+        layer.addSublayer(&light);
+    }
+}
 
 define_class!(
     /// A session row: a click anywhere outside its buttons opens the row, or
@@ -870,6 +934,7 @@ define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "PealRowView"]
+    #[ivars = RowFills]
     struct PealRowView;
 
     unsafe impl NSObjectProtocol for PealRowView {}
@@ -878,6 +943,24 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, _event: &NSEvent) {
             self.press();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {
+            self.hover(true, HOVER_FADE);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.hover(false, HOVER_FADE);
+        }
+
+        // A row drawn again under the pointer gets no mouseEntered.
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn did_move_to_window(&self) {
+            if under_pointer(self) {
+                self.hover(true, 0.0);
+            }
         }
 
         // A group VoiceOver reads as one sentence and enters for the
@@ -905,7 +988,43 @@ define_class!(
     }
 );
 
+/// A row's fill, and its fill under the pointer.
+#[derive(Debug, Clone, Copy)]
+struct RowFills {
+    rest: Fill,
+    hover: Fill,
+}
+
+impl RowFills {
+    fn still(fill: Fill) -> Self {
+        Self {
+            rest: fill,
+            hover: fill,
+        }
+    }
+}
+
 impl PealRowView {
+    fn hover(&self, inside: bool, seconds: f64) {
+        let fills = self.ivars();
+        let Some(layer) = self.layer().filter(|_| fills.rest != fills.hover) else {
+            return;
+        };
+        let fill = cg(if inside { fills.hover } else { fills.rest });
+        if seconds > 0.0 {
+            let fade = CABasicAnimation::animationWithKeyPath(Some(ns_string!("backgroundColor")));
+            let shown = unsafe { layer.presentationLayer() };
+            let from = shown.as_ref().unwrap_or(&layer).backgroundColor();
+            unsafe { fade.setFromValue(from.as_deref().map(AsRef::as_ref)) };
+            fade.setDuration(seconds);
+            layer.addAnimation_forKey(&fade, Some(ns_string!("hover")));
+        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        layer.setBackgroundColor(Some(&fill));
+        CATransaction::commit();
+    }
+
     fn press(&self) {
         let id: Option<Retained<NSString>> = unsafe { msg_send![self, identifier] };
         if let Some(id) = id {
@@ -4115,25 +4234,25 @@ impl Notch {
         let p = self.palette;
         let card = self.shelf_item(item, frame);
         let (w, h) = (frame.size.width, frame.size.height);
-        let picture_h = h - 19.0;
-        let well = self.box_view(
-            rect(0.0, 19.0, w, picture_h),
-            p.raised,
-            10.0_f64.min(p.row_radius),
-        );
-        card.addSubview(&well);
+        let lit = self.box_view(rect(0.0, 0.0, w, h), p.hover, FLAT_RADIUS.min(p.row_radius));
+        lit.setHidden(true);
+        let _: () = unsafe { msg_send![&*lit, setIdentifier: ns_string!("hover")] };
+        card.addSubview(&lit);
+        let picture = rect(4.0, 20.0, w - 8.0, h - 24.0);
+        let radius = FLAT_RADIUS.min(p.row_radius);
         let thumb = if shelf::is_picture(&item.path) {
-            self.image_view(
-                Some(&self.thumbnail(item)),
-                rect(0.0, 19.0, w, picture_h),
-                10.0_f64.min(p.row_radius),
-            )
+            self.image_view(Some(&self.thumbnail(item)), picture, radius)
         } else {
+            let well = self.card(picture);
+            if let Some(layer) = well.layer() {
+                layer.setCornerRadius(radius);
+            }
+            card.addSubview(&well);
             let icon = self.image_view(
                 Some(&self.thumbnail(item)),
                 rect(
                     (w - 44.0) / 2.0,
-                    19.0 + (picture_h - 44.0) / 2.0,
+                    20.0 + (picture.size.height - 44.0) / 2.0,
                     44.0,
                     44.0,
                 ),
@@ -4156,7 +4275,7 @@ impl Notch {
             11.0,
             Weight::Regular,
             p.secondary,
-            rect(0.0, 1.0, w, 15.0),
+            rect(2.0, 2.0, w - 4.0, 15.0),
         );
         label.setAlignment(NSTextAlignment::Center);
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
@@ -4191,18 +4310,7 @@ impl Notch {
             let _: () = unsafe { msg_send![&**button, setIdentifier: ns_string!("hover")] };
             card.addSubview(button);
         }
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                CGRect::ZERO,
-                NSTrackingAreaOptions::MouseEnteredAndExited
-                    | NSTrackingAreaOptions::ActiveAlways
-                    | NSTrackingAreaOptions::InVisibleRect,
-                Some(&card),
-                None,
-            )
-        };
-        card.addTrackingArea(&tracking);
+        card.addTrackingArea(&hover_area(&card));
         Retained::into_super(card)
     }
 
@@ -4210,7 +4318,11 @@ impl Notch {
     fn shelf_tile(&self, item: &shelf::Item, frame: CGRect) -> Retained<NSView> {
         let p = self.palette;
         let tile = self.shelf_item(item, frame);
-        self.fill_view(&tile, p.raised, 9.0);
+        self.fill_view(&tile, p.row, 9.0);
+        if let Some(layer) = tile.layer() {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&cg(p.border)));
+        }
         let thumb = self.image_view(
             Some(&self.thumbnail(item)),
             rect(6.0, 6.0, TILE_WIDTH - 12.0, TILE_HEIGHT - 12.0),
@@ -4243,25 +4355,14 @@ impl Notch {
             let button = self.item_button(&tile, symbol, description, action);
             button.setFrame(rect(x, TILE_HEIGHT - 21.0, 18.0, 18.0));
             if let Some(layer) = button.layer() {
-                layer.setBackgroundColor(Some(&rgb(0x3A3A3C)));
+                layer.setBackgroundColor(Some(&cg(HINT_FILL)));
                 layer.setCornerRadius(9.0);
             }
             button.setHidden(true);
             let _: () = unsafe { msg_send![&*button, setIdentifier: ns_string!("hover")] };
             tile.addSubview(&button);
         }
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                CGRect::ZERO,
-                NSTrackingAreaOptions::MouseEnteredAndExited
-                    | NSTrackingAreaOptions::ActiveAlways
-                    | NSTrackingAreaOptions::InVisibleRect,
-                Some(&tile),
-                None,
-            )
-        };
-        tile.addTrackingArea(&tracking);
+        tile.addTrackingArea(&hover_area(&tile));
         Retained::into_super(tile)
     }
 
@@ -4350,16 +4451,29 @@ impl Notch {
         image
     }
 
-    /// A section heading in a box: small capitals, as the panel's other
-    /// labels go quiet next to them.
+    /// A section heading.
     fn heading(&self, text: &str, frame: CGRect) -> Retained<NSTextField> {
         self.label(
-            &text.to_uppercase(),
-            10.0,
+            text,
+            HEADING_SIZE,
             Weight::Semibold,
             self.palette.secondary,
             frame,
         )
+    }
+
+    /// `size`, or a little less when the text won't fit, as in Terminal's
+    /// wider type.
+    fn fitting(&self, text: &str, size: CGFloat, room: CGFloat) -> CGFloat {
+        if text_width(text, &self.font(size, Weight::Regular)) + 6.0 > room {
+            size - 1.5
+        } else {
+            size
+        }
+    }
+
+    fn heading_width(&self, text: &str) -> CGFloat {
+        text_width(text, &self.font(HEADING_SIZE, Weight::Semibold)) + 6.0
     }
 
     /// The camera row, either side of the camera: the counts the right wing
@@ -4383,6 +4497,7 @@ impl Notch {
                 if on { p.primary } else { p.secondary },
                 rect(0.0, 0.0, 28.0, 26.0),
             );
+            rounded(&button, 7.0);
             self.hint(&button, hint);
             holder.addSubview(&button);
             content.addSubview(&holder);
@@ -4455,6 +4570,8 @@ impl Notch {
             gauge.addSubview(&self.dial(usage, 2.2, 1.6, false, rect(5.0, 4.0, 18.0, 18.0)));
             let button = self.new_button("", sel!(usageMenu:), rect(0.0, 0.0, 28.0, 26.0));
             button.setTransparent(true);
+            button.setContentTintColor(Some(&ns_color(p.secondary)));
+            rounded(&button, 7.0);
             self.name(&button, "Usage");
             self.hint(
                 &button,
@@ -4506,7 +4623,7 @@ impl Notch {
                 LABEL_SIZE,
                 Weight::Semibold,
                 color,
-                rect(x + DOT + MARK_GAP - 2.0, mid - 7.0, text_w + 6.0, 14.0),
+                rect(x + DOT + MARK_GAP - 1.0, mid - 7.0, text_w + 6.0, 14.0),
             );
             self.hint(&label, hint);
             content.addSubview(&label);
@@ -4592,6 +4709,7 @@ impl Notch {
             if new_on { p.primary } else { p.secondary },
             rect(0.0, 0.0, new_w, 28.0),
         );
+        rounded(&plus, 14.0);
         plus.setTitle(ns_string!("New"));
         plus.setFont(Some(&font));
         plus.setImagePosition(NSCellImagePosition::ImageLeading);
@@ -4685,15 +4803,24 @@ impl Notch {
     ) -> Retained<NSView> {
         let p = self.palette;
         let font = self.font(11.5, Weight::Semibold);
-        let width = (9.0 + 13.0 + 5.0 + text_width(text, &font) + 9.0).min(180.0);
+        let natural = 9.0 + 13.0 + 5.0 + text_width(text, &font) + 9.0;
+        let width = natural.min(180.0);
+        // A name cut short would run to the chip's edge.
+        let inset = if natural > width { 8.0 } else { 0.0 };
         let frame = rect(right - width, y, width, 26.0);
         let chip = self.box_view(frame, if on { p.raised } else { p.row }, 13.0);
         if on && let Some(layer) = chip.layer() {
             layer.setBorderWidth(1.0);
             layer.setBorderColor(Some(&rgb(p.done)));
         }
-        let button =
-            self.symbol_button(symbol, text, action, p.primary, rect(0.0, 0.0, width, 26.0));
+        let button = self.symbol_button(
+            symbol,
+            text,
+            action,
+            p.primary,
+            rect(inset, 0.0, width - 2.0 * inset, 26.0),
+        );
+        rounded(&button, 13.0);
         button.setTitle(&NSString::from_str(text));
         button.setFont(Some(&font));
         button.setImagePosition(NSCellImagePosition::ImageLeading);
@@ -4820,6 +4947,8 @@ impl Notch {
         }
         let button = self.new_button(title, action, rect(0.0, 0.0, width, height));
         button.setTransparent(true);
+        button.setContentTintColor(Some(&ns_color(color)));
+        rounded(&button, height / 2.0);
         view.addSubview(&button);
         view
     }
@@ -4833,12 +4962,7 @@ impl Notch {
         top: CGFloat,
         height: CGFloat,
     ) -> Retained<NSView> {
-        let p = self.palette;
-        let drawer = self.box_view(rect(left, top - height, width, height), p.row, p.row_radius);
-        if let (Some(border), Some(layer)) = (p.row_border, drawer.layer()) {
-            layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&cg(border)));
-        }
+        let drawer = self.card(rect(left, top - height, width, height));
         content.addSubview(&drawer);
         drawer
     }
@@ -4868,7 +4992,7 @@ impl Notch {
         let button = self.pill_button(
             title,
             action,
-            Some(if on { p.allow } else { p.inset.into() }),
+            Some(if on { p.allow } else { p.chip.into() }),
             if on { p.allow_text } else { p.working_text },
             rect(x, y, width, 26.0),
         );
@@ -4908,7 +5032,7 @@ impl Notch {
             + LINE
             + if busy.is_empty() { 0.0 } else { GAP + LINE }
             + if timed { GAP + LINE } else { 0.0 }
-            + GAP
+            + 2.0 * GAP
             + 32.0
             + if current.is_some() { GAP + 28.0 } else { 0.0 }
             + 12.0;
@@ -4916,7 +5040,7 @@ impl Notch {
         let inner = width - 24.0;
         let mut y = height - 12.0 - 18.0;
         drawer.addSubview(
-            &self.heading("Keep the Mac awake", rect(12.0, y + 2.0, inner / 2.0, 14.0)),
+            &self.heading("Keep the Mac awake", rect(10.0, y + 2.0, inner / 2.0, 14.0)),
         );
         let status = self.label(
             &current.map_or("Off".to_string(), |awake| {
@@ -4935,9 +5059,8 @@ impl Notch {
             |y: CGFloat, heading: Option<&str>, choices: Vec<(String, String, bool, &str)>| {
                 let mut x = 12.0;
                 if let Some(heading) = heading {
-                    let font = self.font(10.0, Weight::Semibold);
-                    let w = text_width(&heading.to_uppercase(), &font) + 6.0;
-                    drawer.addSubview(&self.heading(heading, rect(x, y + 6.0, w, 14.0)));
+                    let w = self.heading_width(heading);
+                    drawer.addSubview(&self.heading(heading, rect(x - 2.0, y + 6.0, w, 14.0)));
                     x += w + 6.0;
                 }
                 for (title, id, on, hint) in choices {
@@ -5027,12 +5150,8 @@ impl Notch {
             );
         }
 
-        y -= GAP + 32.0;
-        drawer.addSubview(&self.box_view(
-            rect(12.0, y + 32.0 + GAP / 2.0, inner, 1.0),
-            p.raised,
-            0.0,
-        ));
+        y -= 2.0 * GAP + 32.0;
+        drawer.addSubview(&self.box_view(rect(12.0, y + 32.0 + GAP, inner, 1.0), p.border, 0.0));
         let power = model.power;
         let lid_note = if !model.lid_ready {
             "Asks for your password once".to_string()
@@ -5091,7 +5210,7 @@ impl Notch {
         let seg_x = 12.0 + inner - seg_w;
         drawer.addSubview(&self.box_view(
             rect(seg_x, y + 1.0, seg_w, 30.0),
-            p.raised,
+            p.chip,
             8.0_f64.min(p.row_radius),
         ));
         let mut x = seg_x + 2.0;
@@ -5260,9 +5379,8 @@ impl Notch {
         let inner = width - 24.0;
         let mut y = height - 12.0 - 26.0;
 
-        let font = self.font(10.0, Weight::Semibold);
-        let start_w = text_width("START IN", &font) + 6.0;
-        drawer.addSubview(&self.heading("Start in", rect(12.0, y + 6.0, start_w, 14.0)));
+        let start_w = self.heading_width("Start in");
+        drawer.addSubview(&self.heading("Start in", rect(10.0, y + 6.0, start_w, 14.0)));
         if self.compose.projects.is_empty() {
             drawer.addSubview(&self.label(
                 "No recent projects. Run Claude Code in one first.",
@@ -5293,7 +5411,7 @@ impl Notch {
         }
 
         y -= 10.0 + 14.0;
-        drawer.addSubview(&self.heading("What should it do?", rect(12.0, y, inner, 14.0)));
+        drawer.addSubview(&self.heading("What should it do?", rect(10.0, y, inner, 14.0)));
         y -= 4.0 + 30.0;
         let well = self.box_view(
             rect(12.0, y, inner, 30.0),
@@ -5302,7 +5420,7 @@ impl Notch {
         );
         if let Some(layer) = well.layer() {
             layer.setBorderWidth(1.0);
-            layer.setBorderColor(Some(&cg(p.raised)));
+            layer.setBorderColor(Some(&cg(p.border)));
         }
         drawer.addSubview(&well);
         let field = NSTextField::initWithFrame(
@@ -5432,7 +5550,10 @@ impl Notch {
         let detail_of = |row: &RowView| {
             self.question_text(row).or_else(|| {
                 let detail = row.detail.as_deref()?;
-                Some(detail.strip_prefix("Bash: ").unwrap_or(detail).to_string())
+                Some(match detail.strip_prefix("Bash: ") {
+                    Some(command) => format!("{PROMPT}{command}"),
+                    None => detail.to_string(),
+                })
             })
         };
         let groups = {
@@ -5531,6 +5652,9 @@ impl Notch {
         } else if let Some(done) = group {
             y = self.more_button(content, view, done, left, width, y);
         }
+        if group != Some(Group::NeedsYou) {
+            y -= CARD_GAP - FLAT_GAP;
+        }
         if self.keyboard && !self.composing() {
             y = self.key_hints(content, view, left, width, y);
         }
@@ -5571,8 +5695,7 @@ impl Notch {
             ),
         };
         let y = top - GROUP_HEAD;
-        let font = self.font(10.0, Weight::Semibold);
-        let title_w = text_width(&title.to_uppercase(), &font) + 6.0;
+        let title_w = self.heading_width(&title);
         let label = self.heading(&title, rect(left + 4.0, y + 4.0, title_w, 14.0));
         self.hint(&label, hint);
         content.addSubview(&label);
@@ -5792,7 +5915,7 @@ impl Notch {
         let shortcut = crate::hotkey::display(&self.config.shortcuts.new_session);
         let foot = if shortcut.is_empty() { 0.0 } else { 8.0 + 15.0 };
         let height = 22.0 + 18.0 + 8.0 + 30.0 + 8.0 + 28.0 + foot + 22.0;
-        let card = self.box_view(rect(left, y - height, width, height), p.row, p.row_radius);
+        let card = self.card(rect(left, y - height, width, height));
         let centered = |label: Retained<NSTextField>| {
             label.setAlignment(NSTextAlignment::Center);
             card.addSubview(&label);
@@ -5994,7 +6117,7 @@ impl Notch {
     /// A session in three lines at most: name and model; title and status;
     /// a quiet line for helpers, background work and Guard. The moon and
     /// the arrow are its only buttons. Under them, what it asks, its run's
-    /// buttons, and opened, Now, Plan, Helpers and Guard in one grid.
+    /// buttons, and opened, Now, Tasks, Helpers and Guard in one grid.
     fn session_row(
         &self,
         row: &RowView,
@@ -6004,15 +6127,30 @@ impl Notch {
     ) -> Retained<NSView> {
         let p = self.palette;
         let clickable = row.open_label.is_some() || row.expandable();
-        let view = self.row_box(frame, clickable.then_some(row.id.as_str()));
+        let card = is_card(row);
+        let (fills, radius) = if card {
+            (RowFills::still(p.row), p.row_radius)
+        } else {
+            let rest = if row.expanded || selected {
+                p.hover
+            } else {
+                Fill {
+                    alpha: 0.0,
+                    ..p.hover
+                }
+            };
+            let hover = p.hover;
+            (RowFills { rest, hover }, FLAT_RADIUS.min(p.row_radius))
+        };
+        let view = self.row_box(frame, clickable.then_some(row.id.as_str()), fills, radius);
         self.name(&view, &row.spoken());
         if let Some(layer) = view.layer() {
             if selected {
                 layer.setBorderWidth(1.5);
                 layer.setBorderColor(Some(&rgb(p.secondary)));
-            } else if let Some(border) = p.row_border {
+            } else if card {
                 layer.setBorderWidth(1.0);
-                layer.setBorderColor(Some(&cg(border)));
+                layer.setBorderColor(Some(&cg(p.border)));
             }
         }
         let (w, h) = (frame.size.width, frame.size.height);
@@ -6024,43 +6162,10 @@ impl Notch {
             return view;
         }
         let head = head_height(row);
+        let pad = row_pad(row);
         let mid = h - head / 2.0;
-        let glyph = self.image_view(
-            self.claude_glyph.as_deref(),
-            rect(12.0, mid - GLYPH / 2.0, GLYPH, GLYPH),
-            7.0,
-        );
-        if row.tone == Tone::Clay
-            && let Some(layer) = glyph.layer()
-        {
-            layer.setBorderWidth(1.5);
-            layer.setBorderColor(Some(&rgb(p.waiting)));
-        }
-        view.addSubview(&glyph);
-        if row.run.is_some() {
-            let badge = self.box_view(
-                rect(12.0 + GLYPH - 7.0, mid - GLYPH / 2.0 - 3.0, 10.0, 10.0),
-                Fill {
-                    rgb: RUN_BLUE,
-                    alpha: 1.0,
-                },
-                5.0,
-            );
-            let config =
-                NSImageSymbolConfiguration::configurationWithPointSize_weight(6.0, unsafe {
-                    NSFontWeightBold
-                });
-            let arrow = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                ns_string!("arrow.up.right"),
-                None,
-            )
-            .and_then(|image| image.imageWithSymbolConfiguration(&config));
-            let arrow = NSImageView::imageViewWithImage(&arrow.unwrap_or_default(), self.mtm);
-            arrow.setFrame(rect(0.0, 0.0, 10.0, 10.0));
-            arrow.setContentTintColor(Some(&ns_color(0xFFFFFF)));
-            badge.addSubview(&arrow);
-            view.addSubview(&badge);
-        }
+        let name_y = h - pad - 17.0;
+        view.addSubview(&self.mark_view(row.tone, rect(12.0, name_y + 5.0, DOT, DOT)));
 
         let mut right = w - 10.0;
         if let Some(open) = row.open_label {
@@ -6126,10 +6231,10 @@ impl Notch {
             right -= 6.0;
         }
         let text_w = right - TEXT_X - 4.0;
-        self.name_line(&view, row, rect(TEXT_X, h - 10.0 - 17.0, text_w, 17.0));
+        self.name_line(&view, row, rect(TEXT_X, name_y, text_w, 17.0));
         // The status shares the title's line, flush right. It gets up to
         // half the line and is cut at its end; the title takes the rest.
-        let line_y = h - 10.0 - 17.0 - 1.0 - 16.0;
+        let line_y = name_y - 1.0 - 16.0;
         let status_w =
             (text_width(&row.status, &self.font(12.0, Weight::Regular)) + 6.0).min(text_w / 2.0);
         let status = self.label(
@@ -6170,8 +6275,8 @@ impl Notch {
             let inner = box_h - 10.0;
             let ask_box = self.box_view(
                 rect(10.0, top - inner, bw, inner),
-                p.inset,
-                10.0_f64.min(p.row_radius),
+                p.well,
+                8.0_f64.min(p.row_radius),
             );
             let mut b = BOX_PAD;
             match (&row.approval, &row.ask) {
@@ -6199,9 +6304,9 @@ impl Notch {
             if let Some(detail) = detail {
                 if let Some(lane) = self.lane(row) {
                     let lane_label = self.label(
-                        &lane.to_uppercase(),
-                        10.0,
-                        Weight::Bold,
+                        lane,
+                        HEADING_SIZE,
+                        Weight::Semibold,
                         if row.loses.is_some() {
                             p.waiting_text
                         } else {
@@ -6216,9 +6321,17 @@ impl Notch {
                     ask_box.addSubview(&lane_label);
                 }
                 let x = self.command_x(row);
+                // No wider than the command: over Deny and Allow beside it, it
+                // would take their clicks.
+                let text = detail.view.frame();
                 let holder = NSView::initWithFrame(
                     NSView::alloc(self.mtm),
-                    rect(x - 8.0, b - 4.0, bw - x + 8.0, detail.height + 8.0),
+                    rect(
+                        x - 8.0,
+                        b - 4.0,
+                        text.origin.x + text.size.width,
+                        detail.height + 8.0,
+                    ),
                 );
                 holder.addSubview(&detail.view);
                 ask_box.addSubview(&holder);
@@ -6299,10 +6412,7 @@ impl Notch {
     /// Where a request's command starts in its box: after the lane.
     fn command_x(&self, row: &RowView) -> CGFloat {
         match self.lane(row) {
-            Some(lane) => {
-                let font = self.font(10.0, Weight::Bold);
-                8.0 + (text_width(&lane.to_uppercase(), &font) + 4.0).min(LANE_MAX) + 8.0
-            }
+            Some(lane) => 8.0 + self.heading_width(lane).min(LANE_MAX) + 6.0,
             None => 8.0,
         }
     }
@@ -6494,6 +6604,13 @@ impl Notch {
             if room < 30.0 {
                 break;
             }
+            if let Some(lines) = part.lines {
+                let lines = self.lines_changed(lines, &part.hint);
+                lines.setFrameOrigin(CGPoint::new(x, frame.origin.y));
+                x += lines.frame().size.width;
+                view.addSubview(&lines);
+                continue;
+            }
             let text_w = (text_width(&part.text, &font) + 2.0).min(room);
             let label = self.label(
                 &part.text,
@@ -6516,6 +6633,31 @@ impl Notch {
                 x += 50.0;
             }
         }
+    }
+
+    /// `+128 −41`, added and removed in their own colours, a side with none
+    /// left out. Sized to fit, for its caller to place.
+    fn lines_changed(&self, (added, removed): (usize, usize), hint: &str) -> Retained<NSView> {
+        let p = self.palette;
+        let font = self.font(11.0, Weight::Regular);
+        let holder = NSView::initWithFrame(NSView::alloc(self.mtm), CGRect::ZERO);
+        let mut x = 0.0;
+        for (n, sign, color) in [(added, '+', p.added), (removed, '−', p.removed)] {
+            if n == 0 {
+                continue;
+            }
+            if x > 0.0 {
+                x += 5.0;
+            }
+            let text = format!("{sign}{n}");
+            let w = text_width(&text, &font);
+            let frame = rect(x - 2.0, 0.0, w + 6.0, 14.0);
+            holder.addSubview(&self.label(&text, 11.0, Weight::Regular, color, frame));
+            x += w;
+        }
+        holder.setFrameSize(CGSize::new(x, 14.0));
+        self.hint(&holder, hint);
+        holder
     }
 
     /// A round button beside a row's text: the moon or the arrow. Lit, it
@@ -6548,7 +6690,7 @@ impl Notch {
             let fill = match (on, p.allow) {
                 (true, Paint::Fill(fill)) => cg(fill),
                 (true, Paint::SystemAccent) => accent_color(),
-                (false, _) => cg(p.raised),
+                (false, _) => cg(p.chip),
             };
             layer.setBackgroundColor(Some(&fill));
             layer.setCornerRadius(frame.size.height / 2.0);
@@ -6657,7 +6799,7 @@ impl Notch {
                     let option = self.pill_button(
                         &title,
                         sel!(answerQuestion:),
-                        Some(Paint::from(if chosen { p.raised } else { p.row })),
+                        Some(Paint::from(if chosen { p.raised } else { p.chip })),
                         p.primary,
                         rect(8.0, y, right - 8.0, OPTION_HEIGHT),
                     );
@@ -6771,13 +6913,14 @@ impl Notch {
             + expansion_height(row)
     }
 
-    /// A finished session on one line: a grey dot, the name, the title and
-    /// how long ago. The whole row opens it.
+    /// A finished session on one line: its dot, bright until you've seen it,
+    /// the name, the title, the lines it changed and how long ago. The whole
+    /// row opens it.
     fn compact_row(&self, view: &NSView, row: &RowView, w: CGFloat, h: CGFloat) {
         let p = self.palette;
         let mid = h / 2.0;
-        view.addSubview(&self.mark_view(Tone::Grey, rect(12.0, mid - DOT / 2.0, DOT, DOT)));
-        let x = 26.0;
+        view.addSubview(&self.mark_view(row.tone, rect(12.0, mid - DOT / 2.0, DOT, DOT)));
+        let x = TEXT_X;
         let status_font = self.font(12.0, Weight::Regular);
         let status_w = (text_width(&row.status, &status_font) + 6.0).min((w - x) / 2.0);
         let status = self.label(
@@ -6789,13 +6932,25 @@ impl Notch {
         );
         status.setAlignment(NSTextAlignment::Right);
         view.addSubview(&status);
-        let room = w - 12.0 - status_w - 10.0 - x;
+        let mut room = w - 12.0 - status_w - 10.0 - x;
+        for part in &row.quiet {
+            let Some(lines) = part.lines else { continue };
+            let lines = self.lines_changed(lines, &part.hint);
+            let lines_w = lines.frame().size.width;
+            lines.setFrameOrigin(CGPoint::new(x + room - lines_w, mid - 7.0));
+            view.addSubview(&lines);
+            room -= lines_w + 10.0;
+        }
         let name_w = (text_width(&row.name, &self.font(12.5, Weight::Semibold)) + 6.0).min(room);
         view.addSubview(&self.label(
             &row.name,
             12.5,
             Weight::Semibold,
-            p.working_text,
+            if row.tone == Tone::Fresh {
+                p.primary
+            } else {
+                p.secondary
+            },
             rect(x - 2.0, mid - 8.0, name_w, 16.0),
         ));
         let title_x = x + name_w + 6.0;
@@ -6860,7 +7015,7 @@ impl Notch {
                 alpha: 1.0,
             }
         } else {
-            p.inset
+            p.chip
         };
         let chip = self.box_view(rect(x, y, width, CHIP_HEIGHT), fill, 5.0);
         if ring > 0.0
@@ -6907,8 +7062,9 @@ impl Notch {
         view.addSubview(&chip);
     }
 
-    /// A row's status mark: the clay dot waits, the turning ring works, a
-    /// grey dot is done.
+    /// A session's status mark. Clay with a halo waits on you, a turning arc
+    /// works, a whole ring has only background work left; a bright dot is
+    /// done and news to you, a grey one seen, and a hollow one stopped.
     fn mark_view(&self, tone: Tone, frame: CGRect) -> Retained<NSView> {
         let p = self.palette;
         let view = NSView::initWithFrame(NSView::alloc(self.mtm), frame);
@@ -6918,19 +7074,29 @@ impl Notch {
         let layer = CALayer::new();
         layer.setFrame(rect(0.0, 0.0, DOT, DOT));
         layer.setCornerRadius(DOT / 2.0);
+        let ring = |color: Fill| {
+            layer.setBorderWidth(1.5);
+            layer.setBorderColor(Some(&cg(color)));
+        };
         match tone {
-            Tone::Clay => layer.setBackgroundColor(Some(&rgb(p.waiting))),
+            Tone::Clay => {
+                layer.setBackgroundColor(Some(&rgb(p.waiting)));
+                root.addSublayer(&halo(p.waiting));
+            }
+            Tone::Background => ring(p.working.into()),
+            Tone::Stopped => ring(p.done.into()),
+            Tone::Fresh => layer.setBackgroundColor(Some(&rgb(p.primary))),
             Tone::Grey => layer.setBackgroundColor(Some(&rgb(p.done))),
             Tone::Green => {
-                layer.setBorderWidth(1.5);
-                layer.setBorderColor(Some(&cg(Fill {
+                ring(Fill {
                     rgb: p.working,
                     alpha: 0.28,
-                })));
+                });
                 let arc = arc_layer();
                 arc.setStrokeColor(Some(&rgb(p.working)));
                 if reduce_motion() {
-                    arc.setStrokeEnd(1.0);
+                    // Still, and short of the whole ring background work has.
+                    arc.setStrokeEnd(0.6);
                 } else {
                     arc.setStrokeEnd(0.25);
                     spin(&layer);
@@ -6953,13 +7119,21 @@ impl Notch {
         let Some(music) = music else {
             let p = self.palette;
             let height = 22.0 + 44.0 + 8.0 + 18.0 + 8.0 + 15.0 + 8.0 + 28.0 + 22.0;
-            let card = self.box_view(rect(left, y - height, width, height), p.row, p.row_radius);
+            let card = self.card(rect(left, y - height, width, height));
             let mut top = height - 22.0 - 44.0;
-            card.addSubview(&self.box_view(
-                rect((width - 44.0) / 2.0, top, 44.0, 44.0),
-                p.inset,
-                10.0,
-            ));
+            let note = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("music.note"),
+                None,
+            );
+            let well = self.box_view(rect((width - 44.0) / 2.0, top, 44.0, 44.0), p.chip, 10.0);
+            let icon = NSImageView::initWithFrame(
+                NSImageView::alloc(self.mtm),
+                rect(12.0, 12.0, 20.0, 20.0),
+            );
+            icon.setImage(note.as_deref());
+            icon.setContentTintColor(Some(&ns_color(p.secondary)));
+            well.addSubview(&icon);
+            card.addSubview(&well);
             let centered = |label: Retained<NSTextField>| {
                 label.setAlignment(NSTextAlignment::Center);
                 card.addSubview(&label);
@@ -6986,7 +7160,7 @@ impl Notch {
             let button = self.pill_button(
                 title,
                 sel!(openSpotify:),
-                Some(p.inset.into()),
+                Some(p.chip.into()),
                 p.primary,
                 rect((width - w) / 2.0, top, w, 28.0),
             );
@@ -6996,7 +7170,7 @@ impl Notch {
             return y - height - 8.0;
         };
         let p = self.palette;
-        let card = self.box_view(rect(left, y - 108.0, width, 108.0), p.row, p.row_radius);
+        let card = self.card(rect(left, y - 108.0, width, 108.0));
         let art = music.art.as_deref().and_then(image);
         card.addSubview(&self.image_view(art.as_deref(), rect(12.0, 12.0, 84.0, 84.0), 12.0));
         let open = self.new_button("", sel!(openSpotify:), rect(12.0, 12.0, 84.0, 84.0));
@@ -7046,7 +7220,7 @@ impl Notch {
                         alpha: 1.0,
                     }
                 } else {
-                    p.inset
+                    p.chip
                 },
                 size / 2.0,
             );
@@ -7057,6 +7231,7 @@ impl Notch {
                 if big { 0x000000 } else { p.primary },
                 rect(0.0, 0.0, size, size),
             );
+            rounded(&button, size / 2.0);
             disc.addSubview(&button);
             card.addSubview(&disc);
         }
@@ -7080,7 +7255,7 @@ impl Notch {
 
         let track = NSView::initWithFrame(NSView::alloc(self.mtm), rect(x, 43.0, w, 4.0));
         let base = CALayer::new();
-        base.setBackgroundColor(Some(&cg(p.inset)));
+        base.setBackgroundColor(Some(&cg(p.chip)));
         base.setCornerRadius(2.0);
         base.setMasksToBounds(true);
         track.setLayer(Some(&base));
@@ -7160,7 +7335,7 @@ impl Notch {
     /// The title, General / Guard, and Done: the same on both pages.
     fn settings_header(&self, content: &NSView, left: CGFloat, width: CGFloat, y: CGFloat) {
         let p = self.palette;
-        let track = self.box_view(rect(0.0, 0.0, 0.0, 32.0), p.row, 16.0);
+        let track = NSView::initWithFrame(NSView::alloc(self.mtm), CGRect::ZERO);
         let mut x = 2.0;
         for (page, title) in SETTINGS_PAGES.into_iter().enumerate() {
             let tab = self.tab(
@@ -7229,7 +7404,7 @@ impl Notch {
         let row_height = 56.0;
         let lanes_height = row_height * Lane::ALL.len() as CGFloat;
         y -= 8.0 + lanes_height;
-        let lanes = self.box_view(rect(left, y, width, lanes_height), p.row, 16.0);
+        let lanes = self.card(rect(left, y, width, lanes_height));
         for (i, lane) in Lane::ALL.into_iter().enumerate() {
             let row_y = lanes_height - (i + 1) as CGFloat * row_height;
             let examples = match lane {
@@ -7274,7 +7449,7 @@ impl Notch {
             if i > 0 {
                 lanes.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height - 0.5, width - 28.0, 1.0),
-                    p.inset,
+                    p.border,
                     0.0,
                 ));
             }
@@ -7322,14 +7497,14 @@ impl Notch {
         y -= 18.0;
         let row_h = 46.0;
         y -= 2.0 * row_h;
-        let group = self.box_view(rect(left, y, width, 2.0 * row_h), p.row, 16.0);
+        let group = self.card(rect(left, y, width, 2.0 * row_h));
         content.addSubview(&group);
         let switch_x = width - 14.0 - 38.0;
         let row_y = |i: usize| (1 - i) as CGFloat * row_h;
         for i in 1..2 {
             group.addSubview(&self.box_view(
                 rect(14.0, row_y(i) + row_h, width - 14.0, 1.0),
-                p.inset,
+                p.border,
                 0.0,
             ));
         }
@@ -7372,7 +7547,7 @@ impl Notch {
             action,
             Some(p.raised.into()),
             p.primary,
-            rect(switch_x - 12.0 - button_w, row_y(0) + 10.0, button_w, 26.0),
+            rect(switch_x - 18.0 - button_w, row_y(0) + 10.0, button_w, 26.0),
         );
         shell.setFont(Some(&self.font(12.0, Weight::Semibold)));
         self.hint(
@@ -7389,7 +7564,7 @@ impl Notch {
             0,
             "Slow commands",
             Some(detail),
-            switch_x - 12.0 - button_w - 26.0,
+            switch_x - 18.0 - button_w - 26.0,
         );
         group.addSubview(&self.switch(
             Switch::SlowCommands,
@@ -7420,7 +7595,7 @@ impl Notch {
         y -= 18.0 + 14.0;
         content.addSubview(&self.section("Never report", rect(left + 4.0, y, width, 14.0)));
         y -= 8.0 + 40.0;
-        content.addSubview(&self.box_view(rect(left, y, width, 40.0), p.row, 16.0));
+        content.addSubview(&self.card(rect(left, y, width, 40.0)));
         let field = NSTextField::initWithFrame(
             NSTextField::alloc(self.mtm),
             rect(left + 14.0, y + 11.0, width - 28.0, 18.0),
@@ -7472,7 +7647,7 @@ impl Notch {
 
         y -= 28.0;
         content.addSubview(&self.section("Show in the notch", rect(left + 4.0, y, width, 14.0)));
-        let tile_height = 88.0;
+        let tile_height = 94.0;
         y -= 8.0 + tile_height;
         let tile_width = (width - 20.0) / 3.0;
         let music = NSImage::imageWithSystemSymbolName_accessibilityDescription(
@@ -7504,7 +7679,7 @@ impl Notch {
         ];
         for (i, (switch, name, detail, glyph, hint)) in tiles.into_iter().enumerate() {
             let x = left + i as CGFloat * (tile_width + 10.0);
-            let tile = self.box_view(rect(x, y, tile_width, tile_height), self.palette.row, 16.0);
+            let tile = self.card(rect(x, y, tile_width, tile_height));
             let icon = self.image_view(
                 glyph.as_deref(),
                 rect(12.0, tile_height - 12.0 - 32.0, 32.0, 32.0),
@@ -7547,7 +7722,7 @@ impl Notch {
         content.addSubview(&self.section("Look", rect(left + 4.0, y, column, 14.0)));
         content.addSubview(&self.section("Opens when you", rect(right + 4.0, y, column, 14.0)));
         y -= 8.0;
-        let look = self.box_view(rect(left, y - 84.0, column, 84.0), self.palette.row, 16.0);
+        let look = self.card(rect(left, y - 84.0, column, 84.0));
         look.addSubview(&self.label(
             "Theme",
             13.0,
@@ -7558,12 +7733,12 @@ impl Notch {
         look.addSubview(&self.theme_popup(rect(column - 14.0 - 140.0, 49.0, 140.0, 24.0)));
         look.addSubview(&self.box_view(
             rect(14.0, 42.0, column - 14.0, 1.0),
-            self.palette.inset,
+            self.palette.border,
             0.0,
         ));
         let allow_label = self.label(
             "Allow button",
-            13.0,
+            self.fitting("Allow button", 13.0, 100.0),
             Weight::Regular,
             self.palette.primary,
             rect(14.0, 13.0, 100.0, 17.0),
@@ -7582,7 +7757,7 @@ impl Notch {
         ));
         content.addSubview(&look);
 
-        let opens = self.box_view(rect(right, y - 84.0, column, 84.0), self.palette.row, 16.0);
+        let opens = self.card(rect(right, y - 84.0, column, 84.0));
         let open_on = OPEN_ON.iter().position(|o| *o == config.notch.open_on);
         opens.addSubview(&self.segmented(
             &["Hover", "Click", "Shortcut"],
@@ -7654,7 +7829,7 @@ impl Notch {
         y -= 18.0 + 14.0;
         content.addSubview(&self.section("Quiet hours", rect(left + 4.0, y, width, 14.0)));
         y -= 8.0 + 46.0;
-        let quiet = self.box_view(rect(left, y, width, 46.0), p.row, 16.0);
+        let quiet = self.card(rect(left, y, width, 46.0));
         let switch_x = width - 14.0 - 38.0;
         quiet.addSubview(&self.switch(
             Switch::QuietHours,
@@ -7662,7 +7837,7 @@ impl Notch {
             rect(switch_x, 12.0, 38.0, 22.0),
         ));
         let hours = &self.config.quiet_hours;
-        let to_x = switch_x - 14.0 - 74.0;
+        let to_x = switch_x - 20.0 - 74.0;
         let to = self.small_popup(
             &quiet_times(&hours.to),
             &hours.to,
@@ -7771,7 +7946,7 @@ impl Notch {
         let p = self.palette;
         let (head, row_h) = (24.0, 30.0);
         let height = head + 4.0 + row_h * RuleEvent::ALL.len() as CGFloat;
-        let group = self.box_view(rect(0.0, 0.0, width, height), p.row, 16.0);
+        let group = self.card(rect(0.0, 0.0, width, height));
         let (show_x, secs_x, sound_x, tick_x) = (144.0, 330.0, 396.0, width - 14.0 - 20.0);
         let head_y = height - head + 4.0;
         for (title, x, w) in [
@@ -7792,7 +7967,11 @@ impl Notch {
             ns_string!("moon.fill"),
             Some(ns_string!("Comes through quiet hours")),
         ) {
-            let view = self.image_view(Some(&moon), rect(tick_x + 3.0, head_y, 13.0, 13.0), 0.0);
+            let view = NSImageView::initWithFrame(
+                NSImageView::alloc(self.mtm),
+                rect(tick_x + 3.0, head_y, 13.0, 13.0),
+            );
+            view.setImage(Some(&moon));
             view.setContentTintColor(Some(&ns_color(p.secondary)));
             self.hint(&view, "Ticked: comes through quiet hours.");
             group.addSubview(&view);
@@ -7803,7 +7982,7 @@ impl Notch {
             if i > 0 {
                 group.addSubview(&self.box_view(
                     rect(14.0, row_y + row_h, width - 14.0, 1.0),
-                    p.inset,
+                    p.border,
                     0.0,
                 ));
             }
@@ -7816,12 +7995,13 @@ impl Notch {
                 RuleEvent::Helper | RuleEvent::Track | RuleEvent::Notify => p.done,
             };
             group.addSubview(&self.box_view(rect(14.0, row_y + 11.0, 8.0, 8.0), dot, 4.0));
+            let room = show_x - 28.0 - 4.0;
             let label = self.label(
                 name,
-                12.5,
+                self.fitting(name, 12.5, room),
                 Weight::Regular,
                 p.primary,
-                rect(28.0, row_y + 7.0, show_x - 28.0 - 4.0, 16.0),
+                rect(28.0, row_y + 7.0, room, 16.0),
             );
             self.hint(&label, hint);
             group.addSubview(&label);
@@ -7856,6 +8036,7 @@ impl Notch {
                     .map_or(-1, |i| i as isize),
             );
             segments.setTag(i as isize);
+            self.tone_segments(&segments);
             self.name(&segments, &format!("{name}: shows as"));
             group.addSubview(&segments);
 
@@ -7979,6 +8160,7 @@ impl Notch {
             .unwrap_or(0);
         control.setTag(tag as isize);
         control.sizeToFit();
+        self.tone_segments(&control);
         Retained::into_super(Retained::into_super(control))
     }
 
@@ -7988,13 +8170,13 @@ impl Notch {
         let p = self.palette;
         let row_height = 46.0;
         let height = row_height * rows.len() as CGFloat;
-        let group = self.box_view(rect(0.0, 0.0, width, height), p.row, 16.0);
+        let group = self.card(rect(0.0, 0.0, width, height));
         for (i, (title, detail, control, hint)) in rows.into_iter().enumerate() {
             let row_y = height - (i + 1) as CGFloat * row_height;
             if i > 0 {
                 group.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height, width - 14.0, 1.0),
-                    p.inset,
+                    p.border,
                     0.0,
                 ));
             }
@@ -8120,7 +8302,7 @@ impl Notch {
         self.settings_header(&content, left, width, y);
 
         y -= 14.0 + 64.0;
-        let about = self.box_view(rect(left, y, width, 64.0), p.row, 16.0);
+        let about = self.card(rect(left, y, width, 64.0));
         let icon =
             NSImageView::initWithFrame(NSImageView::alloc(self.mtm), rect(14.0, 12.0, 40.0, 40.0));
         icon.setImage(
@@ -8221,18 +8403,14 @@ impl Notch {
             ("Wake me when done", &self.config.shortcuts.wake),
         ];
         let keys_height = row_height * shortcuts.len() as CGFloat;
-        let keys = self.box_view(
-            rect(left, y - keys_height, column, keys_height),
-            p.row,
-            16.0,
-        );
+        let keys = self.card(rect(left, y - keys_height, column, keys_height));
         let key_font = self.font(11.5, Weight::Semibold);
         for (i, (name, combo)) in shortcuts.into_iter().enumerate() {
             let row_y = keys_height - (i + 1) as CGFloat * row_height;
             if i > 0 {
                 keys.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height, column - 14.0, 1.0),
-                    p.inset,
+                    p.border,
                     0.0,
                 ));
             }
@@ -8273,11 +8451,7 @@ impl Notch {
         content.addSubview(&keys);
 
         let peal_height = row_height * 2.0;
-        let peal = self.box_view(
-            rect(right, y - peal_height, column, peal_height),
-            p.row,
-            16.0,
-        );
+        let peal = self.card(rect(right, y - peal_height, column, peal_height));
         for (i, (title, detail, button, action)) in [
             (
                 "Settings file",
@@ -8294,7 +8468,7 @@ impl Notch {
             if i > 0 {
                 peal.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height, column - 14.0, 1.0),
-                    p.inset,
+                    p.border,
                     0.0,
                 ));
             }
@@ -8330,9 +8504,9 @@ impl Notch {
 
     fn section(&self, title: &str, frame: CGRect) -> Retained<NSTextField> {
         self.label(
-            &title.to_uppercase(),
-            11.0,
-            Weight::Bold,
+            title,
+            HEADING_SIZE,
+            Weight::Semibold,
             self.palette.done,
             frame,
         )
@@ -8342,14 +8516,14 @@ impl Notch {
     fn switch_group(&self, rows: &[(Switch, &str, &str)], width: CGFloat) -> Retained<NSView> {
         let row_height = 46.0;
         let height = row_height * rows.len() as CGFloat;
-        let group = self.box_view(rect(0.0, 0.0, width, height), self.palette.row, 16.0);
+        let group = self.card(rect(0.0, 0.0, width, height));
         let text_width = width - 14.0 - 38.0 - 22.0;
         for (i, (switch, title, detail)) in rows.iter().enumerate() {
             let row_y = height - (i + 1) as CGFloat * row_height;
             if i > 0 {
                 group.addSubview(&self.box_view(
                     rect(14.0, row_y + row_height, width - 14.0, 1.0),
-                    self.palette.inset,
+                    self.palette.border,
                     0.0,
                 ));
             }
@@ -8376,8 +8550,17 @@ impl Notch {
         group
     }
 
+    /// At the right end of `frame`: how wide a switch is depends on macOS.
     fn switch(&self, switch: Switch, name: &str, frame: CGRect) -> Retained<NSSwitch> {
         let control = NSSwitch::initWithFrame(NSSwitch::alloc(self.mtm), frame);
+        control.setControlSize(NSControlSize::Small);
+        let size: CGSize = unsafe { msg_send![&*control, fittingSize] };
+        control.setFrame(rect(
+            frame.origin.x + frame.size.width - size.width,
+            frame.origin.y + (frame.size.height - size.height) / 2.0,
+            size.width,
+            size.height,
+        ));
         self.name(&control, name);
         control.setState(if switch.get(&self.config) {
             NSControlStateValueOn
@@ -8410,7 +8593,16 @@ impl Notch {
         };
         control.setFrame(frame);
         control.setSelectedSegment(selected as isize);
+        self.tone_segments(&control);
         control
+    }
+
+    /// The picked segment in the panel's grey, unless the theme's Allow is the
+    /// system accent too.
+    fn tone_segments(&self, control: &NSSegmentedControl) {
+        if let Paint::Fill(_) = self.palette.allow {
+            control.setSelectedSegmentBezelColor(Some(&ns_color(0x5A5A5E)));
+        }
     }
 
     /// Glass needs macOS 26; before that it says so, and draws as Hardware.
@@ -8458,15 +8650,34 @@ impl Notch {
         view
     }
 
-    /// A row's box. With a session, clicking it opens that session.
-    fn row_box(&self, frame: CGRect, session: Option<&str>) -> Retained<NSView> {
+    /// A box of its own on the panel: a drawer, a player, a group of settings.
+    fn card(&self, frame: CGRect) -> Retained<NSView> {
+        let p = self.palette;
+        let card = self.box_view(frame, p.row, p.row_radius);
+        if let Some(layer) = card.layer() {
+            layer.setBorderWidth(1.0);
+            layer.setBorderColor(Some(&cg(p.border)));
+        }
+        card
+    }
+
+    /// A row's box. With a session, clicking it opens that session, and one
+    /// that lies flat lights up under the pointer.
+    fn row_box(
+        &self,
+        frame: CGRect,
+        session: Option<&str>,
+        fills: RowFills,
+        radius: CGFloat,
+    ) -> Retained<NSView> {
         let Some(session) = session else {
-            return self.box_view(frame, self.palette.row, self.palette.row_radius);
+            return self.box_view(frame, fills.rest, radius);
         };
-        let view: Retained<PealRowView> =
-            unsafe { msg_send![PealRowView::alloc(self.mtm), initWithFrame: frame] };
+        let view = PealRowView::alloc(self.mtm).set_ivars(fills);
+        let view: Retained<PealRowView> = unsafe { msg_send![super(view), initWithFrame: frame] };
         let _: () = unsafe { msg_send![&*view, setIdentifier: &*NSString::from_str(session)] };
-        self.fill_view(&view, self.palette.row, self.palette.row_radius);
+        self.fill_view(&view, fills.rest, radius);
+        view.addTrackingArea(&hover_area(&view));
         Retained::into_super(view)
     }
 
@@ -8555,12 +8766,12 @@ impl Notch {
         button.setFont(Some(&self.font(13.0, Weight::Semibold)));
         button.setContentTintColor(Some(&ns_color(tint)));
         button.setWantsLayer(true);
-        if let (Some(layer), Some(paint)) = (button.layer(), background) {
-            let color = match paint {
+        if let Some(layer) = button.layer() {
+            let color = background.map(|paint| match paint {
                 Paint::Fill(fill) => cg(fill),
                 Paint::SystemAccent => accent_color(),
-            };
-            layer.setBackgroundColor(Some(&color));
+            });
+            layer.setBackgroundColor(color.as_deref());
             layer.setCornerRadius(
                 self.palette
                     .button_radius
@@ -8780,7 +8991,7 @@ impl Notch {
             12.0 + 13.0 + 6.0 + 22.0 + 6.0 + 6.0 + 6.0 + 15.0 + 10.0 + 14.0 + 12.0;
         let p = self.palette;
         let top = y - 4.0;
-        let strip = self.box_view(rect(left, top - HEIGHT, width, HEIGHT), p.row, p.row_radius);
+        let strip = self.card(rect(left, top - HEIGHT, width, HEIGHT));
         let (ring, hand) = self.dial_colors(usage);
         let grey = |color: u32| if usage.stale { p.done } else { color };
         let column_w = (width - 24.0 - 16.0) / 2.0;
@@ -8819,7 +9030,7 @@ impl Notch {
             };
             let x = 12.0 + i as CGFloat * (column_w + 16.0);
             let mut y = HEIGHT - 12.0 - 13.0;
-            let label = self.heading(heading, rect(x, y, column_w, 13.0));
+            let label = self.heading(heading, rect(x - 2.0, y, column_w, 13.0));
             self.hint(&label, hint);
             strip.addSubview(&label);
             y -= 6.0 + 22.0;
@@ -8852,7 +9063,7 @@ impl Notch {
         top - HEIGHT - 10.0
     }
 
-    /// An opened row: Now, Plan, Helpers and Guard, two to a line, each a
+    /// An opened row: Now, Tasks, Helpers and Guard, two to a line, each a
     /// heading over a few lines.
     fn expansion(&self, view: &NSView, row: &RowView, frame: CGRect) {
         let p = self.palette;
@@ -8863,7 +9074,7 @@ impl Notch {
         for pair in cells.chunks(2) {
             for (i, (heading, lines)) in pair.iter().enumerate() {
                 let x = frame.origin.x + i as CGFloat * (column_w + 16.0);
-                view.addSubview(&self.heading(heading, rect(x, top - 13.0, column_w, 13.0)));
+                view.addSubview(&self.heading(heading, rect(x - 2.0, top - 14.0, column_w, 14.0)));
                 for (j, line) in lines.iter().enumerate() {
                     let y = top - 13.0 - 4.0 - (j + 1) as CGFloat * CELL_LINE;
                     let text = |text: &str, color: u32, x: CGFloat, w: CGFloat, weight: Weight| {
@@ -8876,16 +9087,51 @@ impl Notch {
                         ));
                     };
                     match line {
-                        CellLine::Trail(age, tool, argument) => {
-                            text(age, p.done, x, 36.0, Weight::Regular);
-                            let tool_w = (text_width(tool, &bold) + 2.0).min(column_w / 2.0);
-                            text(tool, p.primary, x + 40.0, tool_w, Weight::Semibold);
-                            let arg_x = x + 40.0 + tool_w + 4.0;
+                        CellLine::Trail(step) => {
+                            let (color, age_color) = match step.state {
+                                StepState::Running => (p.working, p.done),
+                                StepState::Done => (p.done, p.done),
+                                StepState::Failed | StepState::Denied => (p.removed, p.removed),
+                            };
+                            let dot = rect(x + 1.0, y + 5.0, DOT, DOT);
+                            // The rail that joins a call to the one before it.
+                            if matches!(lines.get(j + 1), Some(CellLine::Trail(_))) {
+                                view.addSubview(&self.box_view(
+                                    rect(
+                                        x + 1.0 + (DOT - 1.0) / 2.0,
+                                        y + 5.0 - (CELL_LINE - DOT) + 1.0,
+                                        1.0,
+                                        CELL_LINE - DOT - 2.0,
+                                    ),
+                                    p.chip,
+                                    0.0,
+                                ));
+                            }
+                            let mark = self.box_view(dot, color, DOT / 2.0);
+                            if step.state == StepState::Running
+                                && let Some(layer) = mark.layer()
+                            {
+                                layer.addSublayer(&halo(p.working));
+                            }
+                            view.addSubview(&mark);
+                            let age_w = text_width(&step.age, &self.font(11.5, Weight::Regular));
+                            let end = x + column_w - age_w;
                             text(
-                                argument,
+                                &step.age,
+                                age_color,
+                                end - 2.0,
+                                age_w + 2.0,
+                                Weight::Regular,
+                            );
+                            let tool_x = x + 16.0;
+                            let tool_w = (text_width(&step.tool, &bold) + 2.0).min(column_w / 2.0);
+                            text(&step.tool, p.primary, tool_x, tool_w, Weight::Semibold);
+                            let arg_x = tool_x + tool_w + 4.0;
+                            text(
+                                &step.argument,
                                 p.secondary,
                                 arg_x,
-                                x + column_w - arg_x,
+                                (end - 8.0 - arg_x).max(0.0),
                                 Weight::Regular,
                             );
                         }
@@ -8975,7 +9221,16 @@ fn button(
         button.setTarget(Some(target));
         button.setAction(Some(action));
     }
+    button.addTrackingArea(&hover_area(&button));
     button
+}
+
+/// Gives a button that has no fill corners, so the pointer lights it up.
+fn rounded(button: &PealButton, radius: CGFloat) {
+    button.setWantsLayer(true);
+    if let Some(layer) = button.layer() {
+        layer.setCornerRadius(radius);
+    }
 }
 
 /// Fades a new row in as it drops into place; with Reduce Motion, the fade
@@ -9419,8 +9674,7 @@ const QUESTION_FOOT: CGFloat = 28.0;
 
 /// A line in an opened row's grid.
 enum CellLine<'a> {
-    /// How long ago, the tool, and on what.
-    Trail(&'a str, &'a str, &'a str),
+    Trail(&'a Step),
     Step(TodoState, &'a str),
     /// Something bold, then what it's on: a helper, or a Guard lane.
     Pair(&'a str, &'a str),
@@ -9434,7 +9688,7 @@ const CELL_LINE: CGFloat = 16.0;
 /// step being done.
 const PLAN_LINES: usize = 5;
 
-/// An opened row's cells, in order: Now always, then Plan, Helpers and
+/// An opened row's cells, in order: Now always, then Tasks, Helpers and
 /// Guard when it has them.
 fn expansion_cells(row: &RowView) -> Vec<(String, Vec<CellLine<'_>>)> {
     let mut cells = Vec::new();
@@ -9442,7 +9696,7 @@ fn expansion_cells(row: &RowView) -> Vec<(String, Vec<CellLine<'_>>)> {
         .trail
         .iter()
         .take(CELL_LINES)
-        .map(|(age, tool, argument)| CellLine::Trail(age, tool, argument))
+        .map(CellLine::Trail)
         .collect();
     if now.is_empty() {
         now.push(CellLine::Quiet("Nothing yet".into()));
@@ -9450,7 +9704,7 @@ fn expansion_cells(row: &RowView) -> Vec<(String, Vec<CellLine<'_>>)> {
     cells.push(("Now".to_string(), now));
     if let Some(plan) = &row.plan {
         cells.push((
-            format!("Plan · {}", plan.progress),
+            format!("Tasks · {}", plan.progress),
             plan_window(&plan.steps)
                 .iter()
                 .map(|(step, state)| CellLine::Step(*state, step))
@@ -9486,9 +9740,19 @@ fn expansion_cells(row: &RowView) -> Vec<(String, Vec<CellLine<'_>>)> {
     cells
 }
 
+/// Only what needs you is a card; the rest lies flat until the pointer is
+/// on it, so the list reads as one and the requests stand out.
+fn is_card(row: &RowView) -> bool {
+    row.group == Group::NeedsYou
+}
+
+fn row_pad(row: &RowView) -> CGFloat {
+    if is_card(row) { CARD_PAD } else { FLAT_PAD }
+}
+
 /// The space between a row and the next.
 fn row_gap(row: &RowView) -> CGFloat {
-    if row.compact { COMPACT_GAP } else { ROW_GAP }
+    if is_card(row) { CARD_GAP } else { FLAT_GAP }
 }
 
 /// The quiet third line shows unless the list is busy.
@@ -9497,7 +9761,7 @@ fn shows_quiet(row: &RowView) -> bool {
 }
 
 fn head_height(row: &RowView) -> CGFloat {
-    ROW_HEAD + if shows_quiet(row) { QUIET_LINE } else { 0.0 }
+    row_pad(row) * 2.0 + ROW_LINES + if shows_quiet(row) { QUIET_LINE } else { 0.0 }
 }
 
 /// A dispatched session's buttons, when it isn't waiting on you.
@@ -9830,6 +10094,44 @@ fn status_layers(root: &CALayer, scale: CGFloat) -> StatusLayers {
     }
 }
 
+/// The ring around a mark that asks for you, or is the one running.
+fn halo(color: u32) -> Retained<CALayer> {
+    let halo = CALayer::new();
+    let size = DOT + 2.0 * HALO;
+    halo.setFrame(rect(-HALO, -HALO, size, size));
+    halo.setCornerRadius(size / 2.0);
+    halo.setBorderWidth(HALO);
+    halo.setBorderColor(Some(&cg(Fill {
+        rgb: color,
+        alpha: 0.35,
+    })));
+    halo
+}
+
+/// Says when the pointer is over a view.
+fn under_pointer(view: &NSView) -> bool {
+    let Some(window) = view.window() else {
+        return false;
+    };
+    let at = view.convertPoint_fromView(window.mouseLocationOutsideOfEventStream(), None);
+    let size = view.bounds().size;
+    (0.0..size.width).contains(&at.x) && (0.0..size.height).contains(&at.y)
+}
+
+fn hover_area(view: &NSView) -> Retained<NSTrackingArea> {
+    unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            CGRect::ZERO,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect,
+            Some(view),
+            None,
+        )
+    }
+}
+
 /// The working ring's arc: a quarter of the circle, turned by `spin`.
 fn arc_layer() -> Retained<CAShapeLayer> {
     let arc = CAShapeLayer::new();
@@ -9857,11 +10159,14 @@ fn arc_layer() -> Retained<CAShapeLayer> {
     arc
 }
 
+/// Drawn before a shell command, and no part of it.
+const PROMPT: &str = "$ ";
+
 /// The program a shell command runs, as a UTF-16 range of the detail
-/// ("Bash: npm run build" → "npm").
+/// ("$ npm run build" → "npm").
 fn program(detail: &str) -> Option<NSRange> {
-    let command = detail.strip_prefix("Bash: ")?;
-    let start = "Bash: ".encode_utf16().count();
+    let command = detail.strip_prefix(PROMPT)?;
+    let start = PROMPT.encode_utf16().count();
     let name = command.split_whitespace().next()?;
     let skipped = command.len() - command.trim_start().len();
     let offset = command[..skipped].encode_utf16().count();
@@ -10003,14 +10308,14 @@ pub fn cg(fill: Fill) -> CFRetained<CGColor> {
 
 /// The accent colour from System Settings, read at draw time.
 fn accent_color() -> CFRetained<CGColor> {
-    let accent = NSColor::controlAccentColor();
-    let color: *mut CGColor = unsafe { msg_send![&*accent, CGColor] };
-    match std::ptr::NonNull::new(color) {
-        // SAFETY: NSColor returns a valid CGColor it owns; retaining it
-        // keeps it alive past the NSColor.
-        Some(color) => unsafe { CFRetained::retain(color) },
-        None => rgb(0x0A84FF),
-    }
+    layer_color(&NSColor::controlAccentColor()).unwrap_or_else(|| rgb(0x0A84FF))
+}
+
+fn layer_color(color: &NSColor) -> Option<CFRetained<CGColor>> {
+    let color: *mut CGColor = unsafe { msg_send![color, CGColor] };
+    // SAFETY: NSColor returns a valid CGColor it owns; retaining it keeps it
+    // alive past the NSColor.
+    std::ptr::NonNull::new(color).map(|color| unsafe { CFRetained::retain(color) })
 }
 
 pub fn without_actions(f: impl FnOnce()) {
@@ -10078,11 +10383,11 @@ mod tests {
 
     #[test]
     fn the_program_of_a_shell_command_is_found_in_utf16() {
-        let range = program("Bash: npm run build").unwrap();
-        assert_eq!((range.location, range.length), (6, 3));
-        let range = program("Bash:   é-tool --x").unwrap();
-        assert_eq!((range.location, range.length), (8, 6));
+        let range = program("$ npm run build").unwrap();
+        assert_eq!((range.location, range.length), (2, 3));
+        let range = program("$   é-tool --x").unwrap();
+        assert_eq!((range.location, range.length), (4, 6));
         assert!(program("Edit: ~/src/main.rs").is_none());
-        assert!(program("Bash: ").is_none());
+        assert!(program("$ ").is_none());
     }
 }

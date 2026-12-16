@@ -172,9 +172,81 @@ fn read_hook() -> io::Result<Message> {
 }
 
 /// A hook's stdin without `tool_response`: a tool's whole output, which can
-/// run to megabytes and which nothing in Peal reads. Skipped while parsing,
-/// never built.
+/// run to megabytes. Skipped while parsing, never built, but for the patch an
+/// edit comes with, which is counted.
 struct Payload(serde_json::Value);
+
+/// The one part of a `tool_response` Peal reads. Other tools answer with
+/// text, lists or objects of their own, and any shape must parse.
+struct Patch(Option<(usize, usize)>);
+
+impl<'de> serde::Deserialize<'de> for Patch {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Response;
+        impl<'de> serde::de::Visitor<'de> for Response {
+            type Value = Patch;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a tool's response")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Patch, A::Error> {
+                let mut lines = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "structuredPatch" {
+                        lines = patch_lines(&map.next_value()?);
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(Patch(lines))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Patch, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(Patch(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+            fn visit_unit<E>(self) -> Result<Patch, E> {
+                Ok(Patch(None))
+            }
+        }
+        deserializer.deserialize_any(Response)
+    }
+}
+
+/// The lines a patch adds and removes; `None` for an empty one.
+fn patch_lines(patch: &serde_json::Value) -> Option<(usize, usize)> {
+    let lines = || {
+        patch
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|hunk| hunk["lines"].as_array())
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+    };
+    let starting = |sign| lines().filter(|line| line.starts_with(sign)).count();
+    lines().next()?;
+    Some((starting('+'), starting('-')))
+}
 
 impl<'de> serde::Deserialize<'de> for Payload {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -189,12 +261,26 @@ impl<'de> serde::Deserialize<'de> for Payload {
                 mut map: A,
             ) -> Result<Payload, A::Error> {
                 let mut fields = serde_json::Map::new();
+                let mut patch = None;
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "tool_response" {
-                        map.next_value::<serde::de::IgnoredAny>()?;
+                        patch = map.next_value::<Patch>()?.0;
                     } else {
                         fields.insert(key, map.next_value()?);
                     }
+                }
+                let created = || {
+                    let content = fields.get("tool_input")?["content"].as_str()?;
+                    let wrote = fields.get("tool_name")? == "Write"
+                        && fields.get("hook_event_name")? == "PostToolUse";
+                    // A new file has no patch: every line of it is added.
+                    wrote.then(|| (content.lines().count(), 0))
+                };
+                if let Some((added, removed)) = patch.or_else(created) {
+                    fields.insert(
+                        peal_proto::LINES_CHANGED.into(),
+                        serde_json::json!({ "added": added, "removed": removed }),
+                    );
                 }
                 Ok(Payload(fields.into()))
             }
@@ -334,6 +420,69 @@ mod tests {
         let keys: Vec<&String> = payload.as_object().unwrap().keys().collect();
         assert_eq!(keys, ["session_id", "cwd", "hook_event_name"]);
         assert!(serde_json::from_str::<Payload>("[1]").is_err());
+    }
+
+    fn changed(event: serde_json::Value) -> serde_json::Value {
+        let Payload(payload) = serde_json::from_str(&event.to_string()).unwrap();
+        payload[peal_proto::LINES_CHANGED].clone()
+    }
+
+    #[test]
+    fn an_edit_s_patch_is_counted_and_left_out() {
+        let edit = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_response": {
+                "filePath": "/w/a.rs",
+                "structuredPatch": [
+                    { "oldStart": 1, "lines": [" a", "-b", "+c", "+d"] },
+                    { "oldStart": 9, "lines": ["+e"] },
+                ],
+                "userModified": false,
+            },
+        });
+        assert_eq!(
+            changed(edit),
+            serde_json::json!({ "added": 3, "removed": 1 })
+        );
+    }
+
+    #[test]
+    fn a_new_file_counts_every_line() {
+        let write = |event: &str| {
+            changed(serde_json::json!({
+                "hook_event_name": event,
+                "tool_name": "Write",
+                "tool_input": { "file_path": "/w/a", "content": "one\ntwo\n" },
+                "tool_response": { "type": "create", "structuredPatch": [] },
+            }))
+        };
+        assert_eq!(
+            write("PostToolUse"),
+            serde_json::json!({ "added": 2, "removed": 0 })
+        );
+        assert!(write("PreToolUse").is_null());
+    }
+
+    #[test]
+    fn a_tool_s_response_can_have_any_shape() {
+        for response in [
+            serde_json::json!("text"),
+            serde_json::json!([{ "type": "text" }, 1]),
+            serde_json::json!(null),
+            serde_json::json!(true),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!({ "structuredPatch": "no" }),
+            serde_json::json!({ "structuredPatch": [{ "lines": 3 }, 4] }),
+        ] {
+            let event = serde_json::json!({
+                "hook_event_name": "PostToolUse",
+                "tool_name": "Edit",
+                "tool_response": response,
+            });
+            assert!(changed(event).is_null());
+        }
     }
 
     fn args(list: &[&str]) -> Vec<String> {

@@ -1,5 +1,8 @@
 //! Which Claude Code hook events deserve a banner, and what they say.
 
+use std::fs;
+use std::path::Path;
+
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,8 @@ pub enum Activity {
     Working,
     Waiting,
     Finished,
+    /// You interrupted the turn, so nothing finished.
+    Stopped,
     Ended,
 }
 
@@ -62,6 +67,10 @@ pub fn activity(payload: &Value) -> Option<Activity> {
     Some(match field("hook_event_name")? {
         "SessionStart" => Activity::Started,
         "UserPromptSubmit" | "PostToolUse" => Activity::Working,
+        // Esc fails the call it cuts short. That hook runs in the background
+        // and can land after `Interrupt`, where Working would be wrong.
+        "PostToolUseFailure" if payload["is_interrupt"] == true => return None,
+        "PostToolUseFailure" => Activity::Working,
         "PreToolUse" => match field("tool_name") {
             Some("AskUserQuestion" | "ExitPlanMode") => Activity::Waiting,
             _ => Activity::Working,
@@ -81,6 +90,7 @@ pub fn activity(payload: &Value) -> Option<Activity> {
             Some(_) => return None,
         },
         "Stop" => Activity::Finished,
+        "Interrupt" => Activity::Stopped,
         "SessionEnd" => Activity::Ended,
         "SubagentStart" | "SubagentStop" => Activity::Subagent,
         _ => return None,
@@ -120,7 +130,7 @@ pub fn hold(payload: &Value) -> Hold {
         },
         (Some("Notification"), Some("permission_prompt")) => Hold::Reminder,
         (Some("PreToolUse"), _) => Hold::ToolStart,
-        (Some("PostToolUse"), _) => Hold::ToolEnd,
+        (Some("PostToolUse" | "PostToolUseFailure"), _) => Hold::ToolEnd,
         _ => Hold::Release,
     }
 }
@@ -406,15 +416,52 @@ pub fn step(payload: &Value) -> Option<(String, Option<String>)> {
         return None;
     }
     let tool = payload["tool_name"].as_str()?;
-    if tool == "TodoWrite" {
+    if matches!(
+        tool,
+        "TodoWrite" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet"
+    ) {
         return None;
     }
+    Some(named(tool, &payload["tool_input"]))
+}
+
+/// A call as the trail names it.
+pub fn named(tool: &str, input: &Value) -> (String, Option<String>) {
     // An MCP tool is named for its server too: the last part says what it does.
     let name = match tool.strip_prefix("mcp__") {
         Some(rest) => rest.rsplit("__").next().unwrap_or(rest),
         None => tool,
     };
-    Some((name.to_string(), argument(tool, &payload["tool_input"])))
+    (name.to_string(), argument(tool, input))
+}
+
+/// How a call on the trail stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepState {
+    Running,
+    Done,
+    Failed,
+    /// You said no, from the notch.
+    Denied,
+}
+
+/// The call an event ends, by its `tool_use_id`, and how it went.
+pub fn outcome(payload: &Value) -> Option<(String, StepState)> {
+    let state = match payload["hook_event_name"].as_str()? {
+        "PostToolUse" => StepState::Done,
+        "PostToolUseFailure" => StepState::Failed,
+        _ => return None,
+    };
+    Some((payload["tool_use_id"].as_str()?.to_string(), state))
+}
+
+/// Lines an edit added and removed, as `peal hook` counted them.
+pub fn lines_changed(payload: &Value) -> Option<(usize, usize)> {
+    let lines = &payload[peal_proto::LINES_CHANGED];
+    Some((
+        lines["added"].as_u64()? as usize,
+        lines["removed"].as_u64()? as usize,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -438,15 +485,64 @@ pub fn plan(payload: &Value) -> Option<Vec<(String, TodoState)>> {
         todos
             .iter()
             .filter_map(|todo| {
-                let state = match todo["status"].as_str()? {
-                    "completed" => TodoState::Done,
-                    "in_progress" => TodoState::Doing,
-                    _ => TodoState::Pending,
-                };
-                Some((todo["content"].as_str()?.trim().to_string(), state))
+                Some((
+                    todo["content"].as_str()?.trim().to_string(),
+                    todo_state(todo["status"].as_str()?),
+                ))
             })
             .collect(),
     )
+}
+
+/// The session's task list, for events that can have changed it. Newer Claude
+/// Code keeps it as files under `~/.claude/tasks`, one per task, where a
+/// resumed session finds it again, and its tools only say what they changed.
+pub fn tasks(payload: &Value, home: &Path) -> Option<Vec<(String, TodoState)>> {
+    match payload["hook_event_name"].as_str()? {
+        "UserPromptSubmit" => {}
+        "PostToolUse"
+            if matches!(
+                payload["tool_name"].as_str(),
+                Some("TaskCreate" | "TaskUpdate")
+            ) => {}
+        _ => return None,
+    }
+    let session = payload["session_id"].as_str()?;
+    if !session
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return None;
+    }
+    let dir = home.join(".claude/tasks").join(session);
+    let mut tasks: Vec<(u64, String, TodoState)> = fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
+        .filter_map(|entry| {
+            let task: Value = serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+            Some((
+                task["id"].as_str()?.parse().unwrap_or(u64::MAX),
+                task["subject"].as_str()?.trim().to_string(),
+                todo_state(task["status"].as_str()?),
+            ))
+        })
+        .collect();
+    tasks.sort_by_key(|(id, ..)| *id);
+    Some(
+        tasks
+            .into_iter()
+            .map(|(_, subject, state)| (subject, state))
+            .collect(),
+    )
+}
+
+fn todo_state(status: &str) -> TodoState {
+    match status {
+        "completed" => TodoState::Done,
+        "in_progress" => TodoState::Doing,
+        _ => TodoState::Pending,
+    }
 }
 
 /// What Allow would approve, in full: the whole command, every line of it,
@@ -610,6 +706,15 @@ mod tests {
             Some(Activity::Waiting)
         );
         assert_eq!(at("Stop", json!({})), Some(Activity::Finished));
+        assert_eq!(at("Interrupt", json!({})), Some(Activity::Stopped));
+        assert_eq!(
+            at("PostToolUseFailure", json!({"is_interrupt": false})),
+            Some(Activity::Working)
+        );
+        assert_eq!(
+            at("PostToolUseFailure", json!({"is_interrupt": true})),
+            None
+        );
         assert_eq!(
             at("Notification", json!({"notification_type": "idle_prompt"})),
             Some(Activity::Finished)
@@ -761,10 +866,47 @@ mod tests {
             None
         );
         assert_eq!(pre(json!({"tool_name": "TodoWrite"})), None);
+        assert_eq!(pre(json!({"tool_name": "TaskUpdate"})), None);
         assert_eq!(
             step(&hook("PostToolUse", json!({"tool_name": "Bash"}))),
             None
         );
+    }
+
+    #[test]
+    fn the_task_list_is_read_from_its_files() {
+        let home = std::env::temp_dir().join(format!("peal-tasks-{}", std::process::id()));
+        let dir = home.join(".claude/tasks/s-1");
+        fs::create_dir_all(&dir).unwrap();
+        for (id, subject, status) in [
+            ("10", "Run the suite", "pending"),
+            ("1", "Read the limits", "completed"),
+            ("2", " Write the middleware ", "in_progress"),
+        ] {
+            let task = json!({"id": id, "subject": subject, "status": status, "blocks": []});
+            fs::write(dir.join(format!("{id}.json")), task.to_string()).unwrap();
+        }
+        // One still being written, and Claude Code's own bookkeeping.
+        fs::write(dir.join("3.json"), "{\"id\": \"3\", ").unwrap();
+        fs::write(dir.join(".highwatermark"), "10").unwrap();
+        let event = |event: &str, session: &str, tool: &str| json!({"hook_event_name": event, "session_id": session, "tool_name": tool});
+        let listed = Some(vec![
+            ("Read the limits".into(), TodoState::Done),
+            ("Write the middleware".into(), TodoState::Doing),
+            ("Run the suite".into(), TodoState::Pending),
+        ]);
+        let read = |payload: Value| tasks(&payload, &home);
+        assert_eq!(read(event("PostToolUse", "s-1", "TaskUpdate")), listed);
+        assert_eq!(read(event("PostToolUse", "s-1", "TaskCreate")), listed);
+        assert_eq!(read(event("UserPromptSubmit", "s-1", "")), listed);
+        assert_eq!(read(event("PreToolUse", "s-1", "TaskUpdate")), None);
+        assert_eq!(read(event("PostToolUse", "s-1", "Bash")), None);
+        assert_eq!(read(event("PostToolUse", "s-2", "TaskUpdate")), None);
+        assert_eq!(
+            read(event("PostToolUse", "../tasks/s-1", "TaskUpdate")),
+            None
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Ask, TodoState};
+use crate::claude::{Ask, StepState, TodoState};
 use crate::config::{PanelConfig, Rule};
 use crate::guard::Lane;
 use crate::store::{Alike, AwakeRow, MusicRow, PanelModel, SessionRow, SessionState};
@@ -49,13 +49,31 @@ pub struct Quiet {
     pub hint: String,
     /// Plan progress carries a short bar.
     pub bar: Option<f64>,
+    /// Lines added and removed, each in its own colour.
+    pub lines: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
     Clay,
-    Grey,
     Green,
+    /// Its turn is over, and what it left running isn't.
+    Background,
+    /// Finished since you last looked.
+    Fresh,
+    Grey,
+    /// You interrupted it.
+    Stopped,
+}
+
+/// A call on the trail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Step {
+    pub state: StepState,
+    pub tool: String,
+    pub argument: String,
+    /// How long ago, after how it ended if that was badly.
+    pub age: String,
 }
 
 /// A dispatched session's own part of its row.
@@ -111,8 +129,8 @@ pub struct RowView {
     pub run: Option<RunView>,
     /// The to-do list, when the session keeps one.
     pub plan: Option<PlanView>,
-    /// The latest calls, newest first: how long ago, the tool, and on what.
-    pub trail: Vec<(String, String, String)>,
+    /// The latest calls, newest first.
+    pub trail: Vec<Step>,
     /// Opened to show Now, Plan, Helpers and Guard.
     pub expanded: bool,
     /// Its helpers, oldest first: type, the call it's on, and how long ago.
@@ -147,6 +165,12 @@ impl RowView {
         [
             Some(self.name.as_str()),
             Some(self.title.as_str()),
+            // Drawn as its mark and its group.
+            match self.tone {
+                Tone::Green => Some("Working"),
+                Tone::Fresh | Tone::Grey if self.compact => Some("Finished"),
+                _ => None,
+            },
             Some(self.status.as_str()),
             self.detail.as_deref(),
             Some(&*quiet.join(", ")),
@@ -408,20 +432,41 @@ fn row(session: &SessionRow) -> RowView {
         ),
         SessionState::Working => (
             match &session.detail {
-                Some(detail) => format!("Working · {detail}"),
+                _ if !session.mid_turn && session.background > 0 => {
+                    format!("{} in background · {age}", session.background)
+                }
+                _ if !session.mid_turn => "Waiting on helpers".to_string(),
+                Some(detail) => detail.clone(),
                 None => format!("Working · {age}"),
             },
-            Tone::Green,
+            if session.mid_turn {
+                Tone::Green
+            } else {
+                Tone::Background
+            },
             None,
             Group::Working,
         ),
-        SessionState::Finished if session.run.as_ref().is_some_and(|run| run.stopped) => (
-            format!("Stopped · {ago}"),
-            Tone::Grey,
+        SessionState::Finished
+            if session.stopped || session.run.as_ref().is_some_and(|run| run.stopped) =>
+        {
+            (
+                format!("Stopped · {ago}"),
+                Tone::Stopped,
+                None,
+                Group::Finished,
+            )
+        }
+        SessionState::Finished => (
+            ago,
+            if session.unseen {
+                Tone::Fresh
+            } else {
+                Tone::Grey
+            },
             None,
             Group::Finished,
         ),
-        SessionState::Finished => (ago, Tone::Grey, None, Group::Finished),
     };
     let plan = (!session.plan.is_empty()).then(|| {
         let done = session
@@ -498,11 +543,17 @@ fn row(session: &SessionRow) -> RowView {
             .trail
             .iter()
             .map(|step| {
-                (
-                    step_age(step.age),
-                    step.tool.clone(),
-                    step.argument.clone().unwrap_or_default(),
-                )
+                let age = step_age(step.age);
+                Step {
+                    state: step.state,
+                    tool: step.tool.clone(),
+                    argument: step.argument.clone().unwrap_or_default(),
+                    age: match step.state {
+                        StepState::Failed => format!("Failed · {age}"),
+                        StepState::Denied => format!("Denied · {age}"),
+                        _ => age,
+                    },
+                }
             })
             .collect(),
         expanded: false,
@@ -535,6 +586,7 @@ fn quiet(session: &SessionRow, plan: Option<&PlanView>, trace: bool) -> Vec<Quie
             text,
             hint: hint.to_string(),
             bar,
+            lines: None,
         });
     };
     if let Some(run) = &session.run {
@@ -557,8 +609,8 @@ fn quiet(session: &SessionRow, plan: Option<&PlanView>, trace: bool) -> Vec<Quie
     }
     if let Some(plan) = plan {
         add(
-            format!("Plan {}", plan.progress),
-            "Steps of its to-do list done. Open the row to see them.",
+            format!("Tasks {}", plan.progress),
+            "Tasks on its list that are done. Open the row to see them.",
             Some(plan.fraction),
         );
     }
@@ -575,7 +627,8 @@ fn quiet(session: &SessionRow, plan: Option<&PlanView>, trace: bool) -> Vec<Quie
             None,
         ),
     }
-    if session.background > 0 {
+    // Once the turn is over, the status says it.
+    if session.background > 0 && session.mid_turn {
         add(
             format!("{} in background", session.background),
             "Commands, monitors or workflows it left running. It counts as working until they end.",
@@ -600,6 +653,27 @@ fn quiet(session: &SessionRow, plan: Option<&PlanView>, trace: bool) -> Vec<Quie
             "What let its last call through without asking you: a saved rule, or Allow all.",
             None,
         );
+    }
+    if session.changed != (0, 0) {
+        let (added, removed) = session.changed;
+        parts.push(Quiet {
+            text: format!("{added} lines added, {removed} removed"),
+            hint: "Lines its edits added and removed since your last prompt. What shell commands change isn't counted.".into(),
+            bar: None,
+            lines: Some(session.changed),
+        });
+    }
+    // Last, since it's the one that can run long.
+    if let Some((task, _)) = plan
+        .filter(|_| session.mid_turn)
+        .and_then(|plan| plan.steps.iter().find(|(_, s)| *s == TodoState::Doing))
+    {
+        parts.push(Quiet {
+            text: task.clone(),
+            hint: "The task it's on now.".into(),
+            bar: None,
+            lines: None,
+        });
     }
     parts
 }
@@ -895,7 +969,10 @@ mod tests {
             plan: Vec::new(),
             run: None,
             helpers: Vec::new(),
-            mid_turn: false,
+            mid_turn: state == SessionState::Working,
+            changed: (0, 0),
+            stopped: false,
+            unseen: false,
             guarded: Vec::new(),
             approval: None,
             request: None,
@@ -928,9 +1005,41 @@ mod tests {
     #[test]
     fn working_row_names_the_tool_without_a_detail_box() {
         let row = row(&session(SessionState::Working, 400));
-        assert_eq!(row.status, "Working · Bash: git push");
+        assert_eq!(row.status, "Bash: git push");
         assert_eq!(row.tone, Tone::Green);
         assert_eq!(row.detail, None);
+    }
+
+    #[test]
+    fn a_turn_that_is_over_says_what_it_left_running() {
+        let mut s = session(SessionState::Working, 130);
+        s.mid_turn = false;
+        s.subagents = 1;
+        assert_eq!(row(&s).status, "Waiting on helpers");
+        s.background = 1;
+        assert_eq!(row(&s).status, "1 in background · 2 min");
+        assert_eq!(row(&s).tone, Tone::Background);
+    }
+
+    #[test]
+    fn finished_rows_tell_new_seen_and_stopped_apart() {
+        let mut s = session(SessionState::Finished, 130);
+        assert_eq!(row(&s).tone, Tone::Grey);
+        s.unseen = true;
+        assert_eq!(row(&s).tone, Tone::Fresh);
+        s.stopped = true;
+        assert_eq!(row(&s).tone, Tone::Stopped);
+        assert_eq!(row(&s).status, "Stopped · 2 min ago");
+    }
+
+    #[test]
+    fn lines_changed_end_the_quiet_line() {
+        let mut s = session(SessionState::Finished, 0);
+        s.subagents = 1;
+        s.changed = (128, 41);
+        let last = row(&s).quiet.pop().unwrap();
+        assert_eq!(last.lines, Some((128, 41)));
+        assert_eq!(last.text, "128 lines added, 41 removed");
     }
 
     #[test]
@@ -980,7 +1089,7 @@ mod tests {
         assert_eq!(
             r.spoken(),
             format!(
-                "{}. {}. {}. 2 helpers, 1 in background",
+                "{}. {}. Working. {}. 2 helpers, 1 in background",
                 r.name, r.title, r.status
             )
         );
@@ -1192,11 +1301,13 @@ mod tests {
                 tool: "Bash".into(),
                 argument: Some("npm test".into()),
                 age: Duration::from_secs(5),
+                state: StepState::Running,
             },
             crate::store::TrailStep {
                 tool: "Edit".into(),
                 argument: Some("total.ts".into()),
                 age: Duration::from_secs(130),
+                state: StepState::Failed,
             },
         ];
         let other = with_id("b", session(SessionState::Working, 0));
@@ -1215,8 +1326,18 @@ mod tests {
         assert_eq!(
             v.rows[0].trail,
             vec![
-                ("now".into(), "Bash".into(), "npm test".into()),
-                ("2 min".into(), "Edit".into(), "total.ts".into()),
+                Step {
+                    state: StepState::Running,
+                    tool: "Bash".into(),
+                    argument: "npm test".into(),
+                    age: "now".into(),
+                },
+                Step {
+                    state: StepState::Failed,
+                    tool: "Edit".into(),
+                    argument: "total.ts".into(),
+                    age: "Failed · 2 min".into(),
+                },
             ]
         );
         assert!(v.rows[0].expanded);
@@ -1226,11 +1347,16 @@ mod tests {
         assert_eq!(
             v.rows[0].quiet[0],
             Quiet {
-                text: "Plan 2 of 5".into(),
-                hint: "Steps of its to-do list done. Open the row to see them.".into(),
+                text: "Tasks 2 of 5".into(),
+                hint: "Tasks on its list that are done. Open the row to see them.".into(),
                 bar: Some(0.4),
+                lines: None,
             }
         );
+        assert_eq!(v.rows[0].quiet.last().unwrap().text, "Fix it");
+        let mut over = model.clone();
+        over.sessions[0].mid_turn = false;
+        assert_eq!(view(&over, opened("a")).rows[0].quiet.len(), 1);
     }
 
     #[test]

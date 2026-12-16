@@ -42,12 +42,19 @@ impl From<Fill> for Paint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Palette {
     pub row: Fill,
-    /// Drawn around each row, for themes whose rows have no fill of their own.
-    pub row_border: Option<Fill>,
+    /// The hairline around a card, and between the rows of one.
+    pub border: Fill,
     pub row_radius: f64,
+    /// A row under the pointer, the one opened, or the keyboard's: the
+    /// others lie flat on the panel.
+    pub hover: Fill,
     /// The command block inside a waiting row.
+    pub well: Fill,
+    /// The model and the round buttons, on a row with no fill of its own.
+    pub chip: Fill,
+    /// Fields, and the empty part of a bar.
     pub inset: Fill,
-    /// The selected tab and the small round buttons.
+    /// The selected tab.
     pub raised: Fill,
     pub primary: u32,
     pub secondary: u32,
@@ -57,6 +64,9 @@ pub struct Palette {
     pub working: u32,
     pub working_text: u32,
     pub done: u32,
+    /// Lines an edit added and removed; a call that failed is `removed` too.
+    pub added: u32,
+    pub removed: u32,
     /// What the week's hand turns as the week runs out.
     pub used_up: u32,
     pub allow: Paint,
@@ -71,8 +81,11 @@ pub struct Palette {
 
 const HARDWARE: Palette = Palette {
     row: solid(0x1C1C1E),
-    row_border: None,
-    row_radius: 14.0,
+    border: clear(0xFFFFFF, 0.11),
+    row_radius: 12.0,
+    hover: clear(0xFFFFFF, 0.08),
+    well: clear(0x000000, 0.45),
+    chip: clear(0xFFFFFF, 0.12),
     inset: solid(0x2C2C2E),
     raised: solid(0x3A3A3C),
     primary: 0xF5F5F7,
@@ -83,6 +96,8 @@ const HARDWARE: Palette = Palette {
     working: 0x30D158,
     working_text: 0xD1D1D6,
     done: 0x8E8E93,
+    added: 0x7FD99A,
+    removed: 0xF2938C,
     used_up: 0xFF453A,
     allow: Paint::Fill(solid(0xF5F5F7)),
     allow_text: 0x000000,
@@ -100,7 +115,6 @@ const SYSTEM: Palette = Palette {
     allow: Paint::SystemAccent,
     allow_text: 0xFFFFFF,
     button_radius: Some(7.0),
-    row_radius: 12.0,
     ..HARDWARE
 };
 
@@ -108,7 +122,8 @@ const SYSTEM: Palette = Palette {
 /// works, a check is done.
 const MONO: Palette = Palette {
     row: clear(0x000000, 0.0),
-    row_border: Some(clear(0xFFFFFF, 0.22)),
+    border: clear(0xFFFFFF, 0.22),
+    well: solid(0x141414),
     inset: solid(0x141414),
     raised: solid(0x2C2C2E),
     code: 0xD1D1D6,
@@ -117,6 +132,8 @@ const MONO: Palette = Palette {
     working: 0xAEAEB2,
     working_text: 0xAEAEB2,
     done: 0x8E8E93,
+    added: 0xD1D1D6,
+    removed: 0x8E8E93,
     used_up: 0xFFFFFF,
     allow: Paint::Fill(solid(0xFFFFFF)),
     ..HARDWARE
@@ -124,8 +141,11 @@ const MONO: Palette = Palette {
 
 const TERMINAL: Palette = Palette {
     row: solid(0x0B100D),
-    row_border: Some(clear(0x5AF78E, 0.16)),
+    border: clear(0x5AF78E, 0.16),
     row_radius: 6.0,
+    hover: clear(0x5AF78E, 0.09),
+    well: solid(0x000000),
+    chip: clear(0x5AF78E, 0.14),
     inset: solid(0x000000),
     raised: solid(0x1B241E),
     primary: 0xD7E4DA,
@@ -136,6 +156,8 @@ const TERMINAL: Palette = Palette {
     working: 0x5AF78E,
     working_text: 0x5AF78E,
     done: 0x6B7A70,
+    added: 0x5AF78E,
+    removed: 0xFF8080,
     used_up: 0xFF5555,
     allow: Paint::Fill(solid(0xFFB86C)),
     allow_text: 0x000000,
@@ -147,6 +169,7 @@ const TERMINAL: Palette = Palette {
 const GLASS: Palette = Palette {
     row: clear(0xFFFFFF, 0.08),
     row_radius: 16.0,
+    well: clear(0x000000, 0.35),
     inset: clear(0x000000, 0.35),
     raised: clear(0xFFFFFF, 0.16),
     primary: 0xFFFFFF,

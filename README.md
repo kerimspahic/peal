@@ -60,6 +60,14 @@ can wait at the same time as the main agent: the row shows the oldest request
 and counts the rest, and answering one brings up the next. Finished sessions
 fold into one-line rows, so a busy day still fits.
 
+Only a request is drawn as a card; everything else lies flat and lights up
+under the pointer. Each row leads with a mark for its state: a clay dot with a
+halo needs you, a turning green arc is working, a whole green ring has only
+background work left, a bright dot finished since you last looked, a grey one
+you've seen, and a hollow grey ring you stopped with Esc. `+128 −41` is what
+its edits added and removed since your last prompt; changes made by shell
+commands aren't counted.
+
 ![The open notch: a request that can't be undone, held behind Touch ID with a subagent's request queued behind it, a working session with two subagents, and three finished sessions on one line each](docs/screenshots/panel.png)
 
 `peal notify` gives any script the same drop-down:
@@ -115,9 +123,11 @@ Claude Code later, run it then:
 peal install-hooks
 ```
 
-This backs up `~/.claude/settings.json`, adds Peal's handler to the eight hook
+This backs up `~/.claude/settings.json`, adds Peal's handler to the twelve hook
 events it uses, leaves every other hook alone, and prints what changed. Running
-it again changes nothing.
+it again changes nothing. One of them, `Interrupt`, needs Claude Code 2.1.335:
+with an older `claude` in the terminal it is left out, since that version would
+warn about it in every session.
 
 ### From source
 
@@ -168,8 +178,8 @@ it, so a request nobody answers in time is denied.
 
 **Work on a separate branch** (on by default) runs it in a git worktree on a
 new `peal/…` branch from your current commit, so it can't edit files under
-your open editor. A dispatched session's row has an arrow on its glyph and its
-branch as a chip: **Stop** while it works, then **Continue in Terminal**
+your open editor. A dispatched session's row says "Started from Peal" and has
+its branch as a chip: **Stop** while it works, then **Continue in Terminal**
 (`claude --resume` in its folder), **Open in VS Code** and **Show the branch**.
 The drawer lists your recent runs under the form.
 
@@ -216,12 +226,22 @@ through half an hour of a session working, which would normally renew it),
 Peal says so once: run `claude auth login`. Until then the numbers stop and a
 session started from Peal fails.
 
-### A session's trail and plan
+### A session's trail and tasks
 
-Click a session's row to open it: the last five tool calls its main agent
-made, and, when it keeps a to-do list, the plan with what's done, what it's on
-and what's next. The plan's progress also shows on the row as a chip, such as
-"2 of 5". A row with nothing to show opens its session instead.
+Click a session's row to open it: the last calls its main agent made, joined
+by a line, with the running one lit and any that failed or that you denied
+marked, and, when it keeps a task list, what's done, what it's on and what's
+next. The row itself shows how far along it is and the task it's on now, such as
+"Tasks 2 of 5 · Write the middleware". A row with nothing to show opens its
+session instead.
+
+Claude Code gives its task tools to Opus 4.7, Sonnet 4.6, Haiku 4.5 and earlier
+models. Newer ones, such as Opus 5.5, keep no list until you turn it on in
+`~/.claude/settings.json`:
+
+```json
+{ "env": { "CLAUDE_CODE_ENABLE_TODO_TOOLS": "1" } }
+```
 
 ### Allow all
 

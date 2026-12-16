@@ -13,12 +13,20 @@ const HOOKS: &[(&str, Option<&str>)] = &[
     ("PreToolUse", None),
     ("PermissionRequest", None),
     ("PostToolUse", None),
+    ("PostToolUseFailure", None),
     ("Notification", None),
     ("Stop", None),
+    (INTERRUPT, None),
     ("SubagentStart", None),
     ("SubagentStop", None),
     ("SessionEnd", None),
 ];
+
+const INTERRUPT: &str = "Interrupt";
+
+/// The first Claude Code with `Interrupt`. An older one opens every terminal
+/// session with a warning about a hook event it doesn't know.
+const INTERRUPT_SINCE: [u32; 3] = [2, 1, 335];
 
 #[derive(Debug, PartialEq)]
 pub enum Change {
@@ -43,7 +51,7 @@ pub fn run() -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err),
     };
-    let changes = merge(&mut settings, &command)?;
+    let changes = merge(&mut settings, &command, knows_interrupt())?;
 
     if changes
         .iter()
@@ -75,6 +83,27 @@ pub fn uninstall() -> io::Result<()> {
         println!("{event:<18} Removed");
     }
     Ok(())
+}
+
+/// Whether the `claude` in the terminal has the `Interrupt` event. Without
+/// one, only the editor's is left, which updates itself.
+fn knows_interrupt() -> bool {
+    let Some(claude) = peal_proto::claude() else {
+        return true;
+    };
+    std::process::Command::new(claude)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|out| version(&String::from_utf8_lossy(&out.stdout)))
+        .is_some_and(|version| version >= INTERRUPT_SINCE)
+}
+
+/// `2.1.346 (Claude Code)` as numbers that compare.
+fn version(text: &str) -> Option<[u32; 3]> {
+    let mut parts = text.split_whitespace().next()?.split('.');
+    let mut next = || parts.next()?.parse().ok();
+    Some([next()?, next()?, next()?])
 }
 
 /// Writes the settings back, first copying the file it replaces: one copy per
@@ -111,7 +140,11 @@ fn settings_path() -> io::Result<PathBuf> {
 
 /// Adds Peal's handler to each event, or repoints an existing one at `command`.
 /// Every other hook in the file is left exactly as it was.
-pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static str, Change)>> {
+pub fn merge(
+    settings: &mut Value,
+    command: &str,
+    interrupt: bool,
+) -> io::Result<Vec<(&'static str, Change)>> {
     let not_an_object =
         || io::Error::other("~/.claude/settings.json: expected objects for `hooks`");
     let hooks = settings
@@ -124,6 +157,9 @@ pub fn merge(settings: &mut Value, command: &str) -> io::Result<Vec<(&'static st
 
     let mut changes = Vec::new();
     for &(event, matcher) in HOOKS {
+        if event == INTERRUPT && !interrupt && !hooks.contains_key(event) {
+            continue;
+        }
         let groups = hooks
             .entry(event)
             .or_insert_with(|| json!([]))
@@ -263,7 +299,7 @@ mod tests {
     #[test]
     fn adds_every_hook_to_empty_settings() {
         let mut settings = json!({});
-        let changes = merge(&mut settings, CMD).unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.iter().all(|(_, c)| *c == Change::Added));
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["command"], CMD);
         assert_eq!(settings["hooks"]["Stop"][0]["hooks"][0]["async"], true);
@@ -275,9 +311,30 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_waits_for_a_claude_code_that_knows_it() {
+        let mut settings = json!({});
+        merge(&mut settings, CMD, false).unwrap();
+        assert!(settings["hooks"].get("Interrupt").is_none());
+        merge(&mut settings, CMD, true).unwrap();
+        assert!(settings["hooks"].get("Interrupt").is_some());
+        // Added once, it stays: a version that can't be read is no reason to
+        // take it out.
+        let changes = merge(&mut settings, CMD, false).unwrap();
+        assert!(changes.contains(&("Interrupt", Change::Unchanged)));
+    }
+
+    #[test]
+    fn versions_compare_as_numbers() {
+        assert_eq!(version("2.1.346 (Claude Code)\n"), Some([2, 1, 346]));
+        assert!(version("2.1.99").unwrap() < INTERRUPT_SINCE);
+        assert!(version("3.0.0").unwrap() > INTERRUPT_SINCE);
+        assert_eq!(version("command not found"), None);
+    }
+
+    #[test]
     fn permission_request_runs_synchronously_with_a_timeout() {
         let mut settings = json!({});
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         let handler = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
         assert_eq!(handler["command"], CMD);
         assert!(handler.get("async").is_none());
@@ -290,7 +347,7 @@ mod tests {
         let mut settings = json!({ "hooks": { "PermissionRequest": [{
             "hooks": [{ "type": "command", "command": CMD, "async": true }]
         }] } });
-        let changes = merge(&mut settings, CMD).unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.contains(&("PermissionRequest", Change::Updated)));
         assert!(changes.contains(&("Stop", Change::Added)));
         let groups = settings["hooks"]["PermissionRequest"].as_array().unwrap();
@@ -302,9 +359,9 @@ mod tests {
     #[test]
     fn is_idempotent() {
         let mut settings = json!({});
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         let before = settings.clone();
-        let changes = merge(&mut settings, CMD).unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.iter().all(|(_, c)| *c == Change::Unchanged));
         assert_eq!(settings, before);
     }
@@ -312,8 +369,13 @@ mod tests {
     #[test]
     fn repoints_a_moved_install() {
         let mut settings = json!({});
-        merge(&mut settings, "'/old/Peal.app/Contents/MacOS/peal' hook").unwrap();
-        let changes = merge(&mut settings, CMD).unwrap();
+        merge(
+            &mut settings,
+            "'/old/Peal.app/Contents/MacOS/peal' hook",
+            true,
+        )
+        .unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.iter().all(|(_, c)| *c == Change::Updated));
         assert_eq!(settings["hooks"]["Stop"].as_array().unwrap().len(), 1);
     }
@@ -324,7 +386,7 @@ mod tests {
             "matcher": "AskUserQuestion|ExitPlanMode",
             "hooks": [{ "type": "command", "command": CMD, "async": true }]
         }] } });
-        let changes = merge(&mut settings, CMD).unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.contains(&("PreToolUse", Change::Updated)));
         assert!(settings["hooks"]["PreToolUse"][0].get("matcher").is_none());
         assert_eq!(settings["hooks"]["PreToolUse"].as_array().unwrap().len(), 1);
@@ -336,7 +398,7 @@ mod tests {
             "model": "opus",
             "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "other.sh" }] }] }
         });
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         assert_eq!(settings["model"], "opus");
         let stop = settings["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
@@ -374,7 +436,7 @@ mod tests {
             ] },
             { "hooks": [{ "type": "command", "command": "peal hook" }] }
         ] } });
-        let changes = merge(&mut settings, CMD).unwrap();
+        let changes = merge(&mut settings, CMD, true).unwrap();
         assert!(changes.contains(&("Stop", Change::Updated)));
         let stop = settings["hooks"]["Stop"].as_array().unwrap();
         assert_eq!(stop.len(), 2);
@@ -382,7 +444,7 @@ mod tests {
         assert_eq!(stop[1]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(stop[1]["hooks"][0]["command"], "other.sh");
         assert!(
-            merge(&mut settings, CMD)
+            merge(&mut settings, CMD, true)
                 .unwrap()
                 .iter()
                 .all(|(_, c)| *c == Change::Unchanged)
@@ -392,7 +454,7 @@ mod tests {
     #[test]
     fn keeps_key_order() {
         let mut settings: Value = serde_json::from_str(r#"{"zeta":1,"alpha":2}"#).unwrap();
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         let keys: Vec<_> = settings.as_object().unwrap().keys().cloned().collect();
         assert_eq!(keys, ["zeta", "alpha", "hooks"]);
     }
@@ -404,7 +466,7 @@ mod tests {
             "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "other.sh" }] }] }
         });
         let mut settings = original.clone();
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         let removed = remove(&mut settings);
         assert_eq!(removed.len(), HOOKS.len());
         assert_eq!(settings, original);
@@ -414,7 +476,7 @@ mod tests {
     #[test]
     fn removing_from_settings_peal_filled_leaves_no_hooks_key() {
         let mut settings = json!({ "model": "opus" });
-        merge(&mut settings, CMD).unwrap();
+        merge(&mut settings, CMD, true).unwrap();
         remove(&mut settings);
         assert_eq!(settings, json!({ "model": "opus" }));
     }

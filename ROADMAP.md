@@ -86,7 +86,18 @@ Past the phases, each release adds to what's built:
   `pkill` skips the process that started it, and the button's update is
   started by Peal itself.
 
-Next: **0.11**.
+Next: **0.11**, built and checked on screen, not released: the new look,
+after Claude Code's own in VS Code. Only what needs you is a card, the other
+rows lie flat and light up under the pointer; a status mark leads each row in
+place of the Claude glyph; headings in sentence case; requests in a dark well
+behind a `$`. The usage, keep awake, wake me and New drawers, the Shelf, the
+player and all six Settings pages share one card with a hairline, pickers in
+the panel's grey, and buttons that light up under the pointer. New with it:
+Claude Code's newer task list on the working row, with the task it's on; a session you stop with Esc says so at once
+(`Interrupt`), failed and denied calls are marked in an opened row
+(`PostToolUseFailure`), lines added and removed per turn, and finished rows
+stay bright until you've seen them. Fixed: on a one-line request, most of Deny
+and Allow took no clicks, since 0.9.
 
 ## 0. Skeleton (done)
 
