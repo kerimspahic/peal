@@ -365,6 +365,34 @@ two-hour keep awake ending mid-way is the failure that matters. A set time or
 at launch if its time hasn't run out. "Until sessions finish" isn't: the
 sessions themselves start over empty.
 
+**Only what needs you is a card (0.11).** Every row used to be a filled box
+with the same Claude glyph, so a request looked like its neighbours. Now the
+rest lie flat on the panel with a hover fill, and the glyph's place goes to a
+mark for the state. Clay still means "needs you" alone; the marks also differ
+in shape, for Mono and for anyone who can't tell the colours apart.
+
+**A stop is its own ending (0.11).** Claude Code skips `Stop` on Esc, so a
+session showed as working until the idle prompt a minute later. `Interrupt`
+(2.1.335) ends it at once. The call it cuts short reports afterwards, from an
+async hook, so a tool's end never revives a stopped session; only a new prompt
+or call does. An idle prompt without an `Interrupt` still reads as finished:
+it also follows a turn that failed.
+
+**The CLI counts lines, the agent adds them up (0.11).** A tool's output can
+run to megabytes, so the CLI still drops it, but counts an edit's patch while
+skipping past it and sends two numbers. It sees edits only: a file changed by
+a shell command would need git, and Peal doesn't read your repositories for it.
+
+**Tasks are read from Claude Code's files (0.11).** `TodoWrite` sends its whole
+list with every call, so the hook is enough. The newer `TaskCreate` and
+`TaskUpdate` only say what they changed, and the new task's number is in the
+output the CLI drops. Claude Code keeps the list in `~/.claude/tasks/<session>`,
+one file per task, so the agent reads it there after each of those calls and at
+each prompt. That also gets it right when Peal starts mid-session or a session
+is resumed. A list shared between sessions with `CLAUDE_CODE_TASK_LIST_ID` is
+under another name, and isn't shown. If the files ever change shape, the list
+goes missing and nothing else does.
+
 **Buttons are made with a frame, not sized to fit.** On macOS 26,
 `buttonWithTitle:target:action:` lays the button out through SwiftUI, about
 1 ms a button, and the open panel has dozens. It is also the likely end of
@@ -456,9 +484,11 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 | `UserPromptSubmit` | Marks it working; clears a stale "waiting" |
 | `PreToolUse` | Marks it working, with the tool name |
 | `PermissionRequest` | Marks it waiting and holds the hook (synchronous, 300 s timeout) until Allow, Deny, an event that means it was answered elsewhere (see above), or 240 s. Claude Code's own prompt shows in parallel, and the first answer wins |
-| `PostToolUse` | Marks it working; for the call it waited on, that means it was answered elsewhere. The CLI drops `tool_response` before sending |
+| `PostToolUse` | Marks it working; for the call it waited on, that means it was answered elsewhere. The CLI drops `tool_response` before sending, but for the lines an edit changed |
+| `PostToolUseFailure` | The same, and marks the call failed on the trail. Ignored when an interrupt caused it |
 | `Notification` | Question or elicitation: marks it waiting. Idle prompt: finished |
 | `Stop` | Marks it finished; it clears itself after 10 minutes |
+| `Interrupt` | Marks it stopped, with no arrival. Added only when the terminal's Claude Code knows it (2.1.335) |
 | `SessionEnd` | Removes the session; async events that land after it are ignored for 10 minutes |
 
 `peal install-hooks` merges these into `~/.claude/settings.json`. Before any

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use peal_proto::APPROVAL_WAIT;
 
-use crate::claude::{Activity, Ask, Call, Hold, Subagent, TodoState};
+use crate::claude::{Activity, Ask, Call, Hold, StepState, Subagent, TodoState};
 use crate::config::Rule;
 use crate::dispatch::Run;
 use crate::guard::Lane;
@@ -83,7 +83,13 @@ pub struct SessionEvent {
     pub prompt: bool,
     /// A tool the main agent started, and what on, for the trail.
     pub step: Option<(String, Option<String>)>,
-    /// The main agent's to-do list, when it wrote one.
+    /// The call the event is about, as Claude Code numbers it.
+    pub tool_use: Option<String>,
+    /// How the call it ends went.
+    pub outcome: Option<(String, StepState)>,
+    /// Lines an edit added and removed, a subagent's included.
+    pub changed: Option<(usize, usize)>,
+    /// Its to-do list or task list, when it changed.
     pub plan: Option<Vec<(String, TodoState)>>,
 }
 
@@ -92,9 +98,11 @@ const TRAIL: usize = 5;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Step {
+    id: Option<String>,
     tool: String,
     argument: Option<String>,
     at: Instant,
+    state: StepState,
 }
 
 /// A step of the trail, as the panel shows it.
@@ -103,6 +111,7 @@ pub struct TrailStep {
     pub tool: String,
     pub argument: Option<String>,
     pub age: Duration,
+    pub state: StepState,
 }
 
 /// Guard's lane for a request (`None` when it can't tell), what running it
@@ -207,6 +216,10 @@ struct Session {
     plan: Vec<(String, TodoState)>,
     /// What Guard allowed this turn by itself, oldest first.
     guarded: Vec<(Lane, String)>,
+    /// Lines added and removed since your last prompt.
+    changed: (usize, usize),
+    /// The turn ended because you interrupted it.
+    stopped: bool,
 }
 
 impl Session {
@@ -351,6 +364,12 @@ pub struct SessionRow {
     pub mid_turn: bool,
     /// What Guard allowed this turn by itself, oldest first.
     pub guarded: Vec<(Lane, String)>,
+    /// Lines added and removed since your last prompt.
+    pub changed: (usize, usize),
+    /// You interrupted its last turn.
+    pub stopped: bool,
+    /// Finished since the panel was last open.
+    pub unseen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -544,6 +563,8 @@ pub struct Store {
     /// When the panel was last opened: sessions that finished before then
     /// have been seen, so the wing stops saying "done".
     seen: Option<Instant>,
+    /// When the panel last closed.
+    left: Option<Instant>,
     awake: Option<KeepAwake>,
     lid: Lid,
     lid_ready: bool,
@@ -563,19 +584,52 @@ impl Store {
     pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) -> Option<u64> {
         let id = event.id.clone();
         let step = event.step.clone();
+        let tool_use = event.tool_use.clone();
+        let outcome = event.outcome.clone();
+        let changed = event.changed;
+        let prompt = event.prompt;
         let plan = event.plan.clone();
         let held = self.apply_state(event, activity, now);
         if let Some(session) = self.sessions.get_mut(&id) {
+            // A call that was refused or cut short never reports its end.
+            if prompt || matches!(activity, Activity::Finished | Activity::Stopped) {
+                for step in &mut session.trail {
+                    if step.state == StepState::Running {
+                        step.state = StepState::Done;
+                    }
+                }
+            }
+            if prompt {
+                session.changed = (0, 0);
+            }
+            if let Some((added, removed)) = changed {
+                session.changed.0 += added;
+                session.changed.1 += removed;
+            }
+            if let Some((ended, state)) = outcome
+                && let Some(step) = session
+                    .trail
+                    .iter_mut()
+                    .find(|step| step.id.as_ref() == Some(&ended))
+            {
+                step.state = state;
+            }
             if let Some((tool, argument)) = step {
                 session.trail.push_front(Step {
+                    id: tool_use,
                     tool,
                     argument,
                     at: now,
+                    state: StepState::Running,
                 });
                 session.trail.truncate(TRAIL);
             }
             if let Some(plan) = plan {
                 session.plan = plan;
+            }
+            // A list that's all done belongs to the work before this prompt.
+            if prompt && session.plan.iter().all(|(_, s)| *s == TodoState::Done) {
+                session.plan.clear();
             }
         }
         held
@@ -631,7 +685,7 @@ impl Store {
             }
             Activity::Working => SessionState::Working,
             Activity::Waiting => SessionState::Waiting,
-            Activity::Finished => SessionState::Finished,
+            Activity::Finished | Activity::Stopped => SessionState::Finished,
         };
         // A background subagent working after its turn ended: the session
         // shows as working while it runs, and finished again once it stops.
@@ -644,6 +698,14 @@ impl Store {
         {
             finished.last_event = now;
             finished.hear(heard, now);
+            return None;
+        }
+        // The hook of the call you cut short runs in the background, and can
+        // land after the interrupt.
+        if event.hold == Hold::ToolEnd
+            && let Some(stopped) = self.sessions.get_mut(&event.id).filter(|s| s.stopped)
+        {
+            stopped.hear(heard, now);
             return None;
         }
         let approval = match event.hold {
@@ -680,13 +742,18 @@ impl Store {
         let mut previous = self.sessions.remove(&event.id);
         // A turn ends with Stop once its foreground subagents are done, so
         // any still running are background ones, and carry on. Only an
-        // interrupt, which ends the turn with the idle prompt alone, takes
-        // them with it.
-        let interrupted = state == SessionState::Finished
-            && event.idle_prompt
-            && previous
-                .as_ref()
-                .is_some_and(|p| p.state != SessionState::Finished);
+        // interrupt takes them with it; one that lives on is counted again
+        // at its next call. Claude Code before 2.1.335 doesn't report one:
+        // the idle prompt alone ends that turn, as it does one that failed.
+        let interrupted = activity == Activity::Stopped
+            || state == SessionState::Finished
+                && event.idle_prompt
+                && previous
+                    .as_ref()
+                    .is_some_and(|p| p.state != SessionState::Finished);
+        let stopped = activity == Activity::Stopped
+            || state == SessionState::Finished && previous.as_ref().is_some_and(|p| p.stopped);
+        let changed = previous.as_ref().map_or((0, 0), |p| p.changed);
         if interrupted && let Some(previous) = previous.as_mut() {
             previous.subagents.clear();
         }
@@ -753,6 +820,8 @@ impl Store {
                 trail,
                 plan,
                 guarded,
+                changed,
+                stopped,
             },
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
@@ -912,6 +981,26 @@ impl Store {
         }
     }
 
+    /// Deny was pressed: the call it refuses never runs, and no hook says so.
+    pub fn refuse(&mut self, id: &str, request: u64) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(call) = session
+            .wait(request)
+            .and_then(|wait| wait.call.as_ref())
+            .filter(|call| call.agent.is_none())
+        else {
+            return;
+        };
+        let (tool, argument) = crate::claude::named(&call.tool, &call.input);
+        if let Some(step) = session.trail.iter_mut().find(|step| {
+            step.state == StepState::Running && step.tool == tool && step.argument == argument
+        }) {
+            step.state = StepState::Denied;
+        }
+    }
+
     /// Allow or Deny was pressed. The session carries on, as it will once
     /// Claude Code reads the answer, unless another agent is still waiting.
     /// False if that request has already gone, even if another has taken its
@@ -1041,6 +1130,7 @@ impl Store {
         self.live(now).map(|(_, s)| s).filter(move |s| {
             s.shown_state(now) == SessionState::Finished
                 && now.duration_since(s.since) < DONE_SHOWN
+                && !s.stopped
                 && self.seen.is_none_or(|seen| s.since > seen)
         })
     }
@@ -1160,6 +1250,11 @@ impl Store {
         self.seen = Some(now);
     }
 
+    /// The panel closed: what it showed as finished has been seen.
+    pub fn left_panel(&mut self, now: Instant) {
+        self.left = Some(now);
+    }
+
     /// Waiting first, oldest at the top so a stale approval stands out; then
     /// working, then finished, most recent first.
     pub fn panel(&self, now: Instant) -> PanelModel {
@@ -1209,6 +1304,7 @@ impl Store {
                         tool: step.tool.clone(),
                         argument: step.argument.clone(),
                         age: now.duration_since(step.at),
+                        state: step.state,
                     })
                     .collect(),
                 plan: s.plan.clone(),
@@ -1225,6 +1321,10 @@ impl Store {
                         .collect()
                 },
                 guarded: s.guarded.clone(),
+                changed: s.changed,
+                stopped: s.stopped,
+                unseen: s.shown_state(now) == SessionState::Finished
+                    && self.left.is_none_or(|left| s.since > left),
             })
             .collect();
         let rank = |state| match state {
@@ -1605,6 +1705,143 @@ mod tests {
         store.set_track(track("t2", true), now);
         store.set_art("t1", "/late.jpg".into());
         assert_eq!(store.model(now), wings(Left::Art(None), Right::Meter));
+    }
+
+    #[test]
+    fn an_interrupt_stops_the_session_and_nothing_is_done() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let a = || event("a", "/p/peal");
+        store.apply(a(), Activity::Working, now);
+        store.apply(a(), Activity::Stopped, now);
+        let row = |store: &Store| store.panel(now).sessions[0].clone();
+        assert_eq!(row(&store).state, SessionState::Finished);
+        assert!(row(&store).stopped);
+        assert_eq!(store.model(now), NotchModel::Idle);
+
+        // The call it cut short reports late, and the idle prompt later still.
+        let late = SessionEvent {
+            hold: Hold::ToolEnd,
+            ..a()
+        };
+        store.apply(late, Activity::Working, now);
+        assert!(row(&store).stopped);
+        let idle = SessionEvent {
+            idle_prompt: true,
+            ..a()
+        };
+        store.apply(idle, Activity::Finished, now);
+        assert!(row(&store).stopped);
+
+        let prompt = SessionEvent {
+            prompt: true,
+            ..a()
+        };
+        store.apply(prompt, Activity::Working, now);
+        assert!(!row(&store).stopped);
+        store.apply(a(), Activity::Finished, now);
+        assert!(!row(&store).stopped);
+    }
+
+    #[test]
+    fn the_trail_says_how_each_call_went() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let start = |id: &str| SessionEvent {
+            step: Some(("Bash".into(), Some(id.into()))),
+            tool_use: Some(id.into()),
+            hold: Hold::ToolStart,
+            ..event("a", "/p/peal")
+        };
+        let end = |id: &str, state| SessionEvent {
+            outcome: Some((id.into(), state)),
+            hold: Hold::ToolEnd,
+            ..event("a", "/p/peal")
+        };
+        for id in ["1", "2", "3"] {
+            store.apply(start(id), Activity::Working, now);
+        }
+        store.apply(end("2", StepState::Failed), Activity::Working, now);
+        store.apply(end("1", StepState::Done), Activity::Working, now);
+        let states = |store: &Store| -> Vec<StepState> {
+            let sessions = store.panel(now).sessions;
+            sessions[0].trail.iter().map(|step| step.state).collect()
+        };
+        assert_eq!(
+            states(&store),
+            [StepState::Running, StepState::Failed, StepState::Done]
+        );
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        assert_eq!(
+            states(&store),
+            [StepState::Done, StepState::Failed, StepState::Done]
+        );
+    }
+
+    #[test]
+    fn a_denied_call_is_marked_on_the_trail() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let input = serde_json::json!({ "command": "npm test" });
+        let (tool, argument) = crate::claude::named("Bash", &input);
+        let start = SessionEvent {
+            step: Some((tool, argument)),
+            hold: Hold::ToolStart,
+            ..event("a", "/p/peal")
+        };
+        store.apply(start, Activity::Working, now);
+        let ask = SessionEvent {
+            hold: Hold::Request { answerable: true },
+            call: Some(Call {
+                agent: None,
+                tool: "Bash".into(),
+                input,
+            }),
+            ..event("a", "/p/peal")
+        };
+        let request = store.apply(ask, Activity::Waiting, now).unwrap();
+        store.refuse("a", request);
+        store.answer("a", request, now);
+        assert_eq!(
+            store.panel(now).sessions[0].trail[0].state,
+            StepState::Denied
+        );
+    }
+
+    #[test]
+    fn lines_changed_add_up_until_the_next_prompt() {
+        let mut store = Store::default();
+        let now = Instant::now();
+        let edit = || SessionEvent {
+            changed: Some((3, 1)),
+            hold: Hold::ToolEnd,
+            ..event("a", "/p/peal")
+        };
+        store.apply(event("a", "/p/peal"), Activity::Working, now);
+        store.apply(edit(), Activity::Working, now);
+        store.apply(edit(), Activity::Working, now);
+        store.apply(event("a", "/p/peal"), Activity::Finished, now);
+        assert_eq!(store.panel(now).sessions[0].changed, (6, 2));
+        let prompt = SessionEvent {
+            prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(prompt, Activity::Working, now);
+        assert_eq!(store.panel(now).sessions[0].changed, (0, 0));
+    }
+
+    #[test]
+    fn a_finished_session_is_unseen_until_the_panel_closes() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        assert!(!store.panel(t0).sessions[0].unseen);
+        store.apply(event("a", "/p/peal"), Activity::Finished, t0);
+        store.saw_panel(t1);
+        assert!(store.panel(t1).sessions[0].unseen);
+        store.left_panel(t1);
+        assert!(!store.panel(t1).sessions[0].unseen);
     }
 
     #[test]
@@ -2459,6 +2696,18 @@ mod tests {
         );
         assert_eq!(row.trail[0].age, Duration::from_secs(5));
         assert_eq!(row.plan.len(), 2);
+        // Your next prompt keeps a list with work left, not one that's done.
+        let prompt = || SessionEvent {
+            prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(prompt(), Activity::Working, now);
+        assert_eq!(store.panel(now).sessions[0].plan.len(), 2);
+        store.apply(todos(&[TodoState::Done; 2]), Activity::Working, now);
+        assert_eq!(store.panel(now).sessions[0].plan.len(), 2);
+        store.apply(prompt(), Activity::Working, now);
+        assert!(store.panel(now).sessions[0].plan.is_empty());
+        store.apply(todos(&[TodoState::Doing]), Activity::Working, now);
         store.apply(todos(&[]), Activity::Working, now);
         assert!(store.panel(now).sessions[0].plan.is_empty());
         store.apply(event("a", "/p/peal"), Activity::Ended, now);

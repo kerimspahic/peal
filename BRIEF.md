@@ -46,14 +46,18 @@ never wider. Its top row, either side of the camera, holds the waiting and
 working counts on the left and a gear and a close chevron on the right; the
 `Claude Code` and `Music` tabs have the row below to themselves.
 
-- **Claude tab:** one row per session, with glyph; the project in bold, with
+- **Claude tab:** one row per session, led by its status mark (clay dot with a
+  halo, turning green arc, whole green ring for background work only, bright
+  dot for finished and not seen, grey dot for seen, hollow ring for stopped).
+  Waiting rows are cards; the rest lie flat, 8% white under the pointer, and
+  open on it. The project in bold, with
   chips for the model (`Opus 5.5`) and for running subagents (`2 subagents`,
   only while any run); the session title on a dimmer second line, since Claude
   Code's title often trails the work, with the status and elapsed time flush
   right on the same line (up to half of it, cut at its end; the title gives way first). When the
   line is too full, the name is cut short, never the panel widened. A small round arrow opens the session's app, and
   so does a click anywhere else on the row. The waiting row expands to show the
-  tool and command, with a shell command's program in bold. While the notch can
+  tool and command in a dark well, a shell command behind a `$` with its program in bold. While the notch can
   answer it, it also shows **Allow ↩** (the one filled button), **Deny** (text
   only), and a thin clay ring that runs down to the hold's deadline beside
   `3 min left`. Waiting rows sort oldest first, and the shortcut lands on the
@@ -94,6 +98,11 @@ working counts on the left and a gear and a close chevron on the right; the
 | Finished dot | `#8E8E93` (system grey) |
 | Needs you: dot, ring, text | clay `#E08A66`, text `#F0A07E` |
 
+Drawers, the player and Settings groups are cards like a waiting row: the same
+fill, an 11% white hairline and 12 pt corners, with hairlines between rows.
+Unpicked choices are 12% white, pickers the panel's grey, and a button under
+the pointer takes a tenth of its own text colour.
+
 Clay is the one custom colour. It is Claude's source accent and means "waiting on
 you". Spotify gets no accent: the album art is its colour. Art and glyphs get a
 0.5 pt hairline at 18% white, so a dark cover keeps its edge on the black.
@@ -103,7 +112,7 @@ These are the **Hardware** theme, the default. The others:
 | Theme | What changes |
 |---|---|
 | System | Allow takes the system accent; needs-you is system orange; buttons square off to 7 pt |
-| Mono | No colour: status reads from shape alone (filled dot, ring, check); rows are outlined |
+| Mono | No colour: status reads from shape alone (filled dot, ring, check); requests are outlined |
 | Terminal | Monospaced type, amber for needs-you, phosphor green for working, 4 pt corners |
 | Glass | Liquid Glass under the open panel, below the camera line; Hardware before macOS 26 |
 

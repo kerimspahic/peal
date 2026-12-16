@@ -635,6 +635,8 @@ pub fn notch_event(event: notch::Event) {
                 if notch.is_open() != was_open {
                     if notch.is_open() {
                         app.store.saw_panel(Instant::now());
+                    } else {
+                        app.store.left_panel(Instant::now());
                     }
                     refresh(app);
                 }
@@ -807,6 +809,9 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
     // Before the answer, which takes the wait the rule is read from.
     if decision == Decision::AllowAlways {
         app.store.note_always(session, request, now);
+    }
+    if decision == Decision::Deny {
+        app.store.refuse(session, request);
     }
     app.store.answer(session, request, now);
     if let Some((_, sender)) = app.held.remove(&(session.to_string(), request)) {
@@ -1380,7 +1385,13 @@ fn prepare(message: Message) -> Prepared {
             idle_prompt: field("notification_type") == Some("idle_prompt"),
             prompt: field("hook_event_name") == Some("UserPromptSubmit"),
             step: claude::step(&payload),
-            plan: claude::plan(&payload),
+            tool_use: field("tool_use_id").map(String::from),
+            outcome: claude::outcome(&payload),
+            changed: claude::lines_changed(&payload),
+            plan: claude::plan(&payload).or_else(|| {
+                let home = std::env::var_os("HOME")?;
+                claude::tasks(&payload, std::path::Path::new(&home))
+            }),
             guard: (field("hook_event_name") == Some("PermissionRequest")).then(|| {
                 let home = std::env::var("HOME").unwrap_or_default();
                 let tool = field("tool_name").unwrap_or_default();

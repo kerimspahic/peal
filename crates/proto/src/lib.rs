@@ -11,6 +11,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Must match `CFBundleIdentifier` in `Resources/Info.plist`.
 pub const BUNDLE_ID: &str = "io.github.kerimspahic.peal";
 
+/// What `peal hook` adds to the payload of an edit in place of the tool's
+/// whole output: `{"added": 3, "removed": 1}`.
+pub const LINES_CHANGED: &str = "peal_lines_changed";
+
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub v: u32,
@@ -31,8 +35,9 @@ impl Envelope {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Message {
     Notify(Notify),
-    /// A Claude Code hook's stdin, passed through untouched so the CLI never
-    /// needs updating when Claude Code adds fields.
+    /// A Claude Code hook's stdin, passed through as it came, so the CLI
+    /// never needs updating when Claude Code adds fields. Only a tool's
+    /// output is left out, with [`LINES_CHANGED`] in its place.
     Hook {
         payload: serde_json::Value,
         /// Bundle ID of the app the session runs in (VS Code, Terminal…), from
@@ -137,6 +142,20 @@ impl Reply {
             decision,
         }
     }
+}
+
+/// The CLI the terminal would run. Peal starts from launchd with a bare
+/// PATH, so it looks where the installers put it.
+pub fn claude() -> Option<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    [
+        home.join(".local/bin/claude"),
+        home.join(".claude/local/claude"),
+        PathBuf::from("/opt/homebrew/bin/claude"),
+        PathBuf::from("/usr/local/bin/claude"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
 }
 
 pub fn socket_path() -> Option<PathBuf> {

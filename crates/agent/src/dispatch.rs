@@ -89,20 +89,6 @@ fn scratch(folder: &str) -> bool {
         .any(|prefix| folder.starts_with(prefix))
 }
 
-/// The CLI the terminal would run. Peal starts from launchd with a bare
-/// PATH, so it looks where the installers put it.
-fn claude() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    [
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-        PathBuf::from("/opt/homebrew/bin/claude"),
-        PathBuf::from("/usr/local/bin/claude"),
-    ]
-    .into_iter()
-    .find(|path| path.is_file())
-}
-
 /// One dispatched run, as the history keeps it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Run {
@@ -238,7 +224,8 @@ pub fn start(
     separate: bool,
     ended: fn(String),
 ) -> io::Result<Run> {
-    let claude = claude().ok_or_else(|| io::Error::other("Claude Code's CLI wasn't found"))?;
+    let claude =
+        peal_proto::claude().ok_or_else(|| io::Error::other("Claude Code's CLI wasn't found"))?;
     let logs = crate::cache_dir()
         .ok_or_else(|| io::Error::other("no cache folder"))?
         .join("dispatch");
@@ -314,7 +301,8 @@ pub fn stop(session: &str) -> bool {
 
 /// Opens Terminal in the run's folder, resuming its session there.
 pub fn continue_in_terminal(run: &Run) -> io::Result<()> {
-    let claude = claude().ok_or_else(|| io::Error::other("Claude Code's CLI wasn't found"))?;
+    let claude =
+        peal_proto::claude().ok_or_else(|| io::Error::other("Claude Code's CLI wasn't found"))?;
     let quote = |text: &str| format!("'{}'", text.replace('\'', r"'\''"));
     let command = format!(
         "cd {} && {} --resume {}",
