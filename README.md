@@ -68,7 +68,7 @@ you've seen, and a hollow grey ring you stopped with Esc. `+128 −41` is what
 its edits added and removed since your last prompt; changes made by shell
 commands aren't counted.
 
-![The open notch: a request that can't be undone, held behind Touch ID with a subagent's request queued behind it, a working session with two subagents, and three finished sessions on one line each](docs/screenshots/panel.png)
+![The open notch: a request that can't be undone, held behind Touch ID with a helper's request queued behind it, a session with only background work left, one working through its tasks, one stopped and one finished](docs/screenshots/panel.png)
 
 `peal notify` gives any script the same drop-down:
 
