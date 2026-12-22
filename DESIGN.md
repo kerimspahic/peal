@@ -155,11 +155,23 @@ request carries no `tool_use_id`; matched on the field that says what it does,
 such as `command` or `file_path`, since others like `description` can differ)
 stays waiting, and held, until one of:
 that call's `PostToolUse` (allowed), a `PreToolUse` from the same agent for a
-different call (denied, and it moved on), or `UserPromptSubmit`, `Stop`,
-`SessionEnd` or another notification. A `PostToolUse` for another call, any
-event from another agent, a late async `PreToolUse` for the same call and
-the `permission_prompt` reminder change nothing. A second request in the same
-session replaces the first, which falls back to the editor. Switching off
+different call (denied, and it moved on), its agent's `SubagentStop`, or
+`UserPromptSubmit`, `Stop`, `SessionEnd` or another notification. A
+`PostToolUse` for another call, any event from another agent, a late async
+`PreToolUse` for the same call and the `permission_prompt` reminder change
+nothing.
+
+Calls made side by side look like moving on, and aren't. Recorded from Claude
+Code 2.1.352, two parallel reads send `PreToolUse` A, `PermissionRequest` A
+29 ms later, `PreToolUse` B at 87 ms, `PermissionRequest` B at 110 ms. So a
+new call within two seconds of a request's own start is its sibling: both
+wait, and the row shows the older. `PreToolUse` and `PostToolUse` do carry a
+`tool_use_id`, which tells two calls with the same input apart once a request
+is matched to its own `PreToolUse`. A background helper outlives its session's
+turn, so `Stop`, and the prompt after it, leave its requests held.
+
+A call still open, one whose end hasn't been reported, keeps its session for
+an hour rather than ten minutes: a long build sends nothing while it runs. Switching off
 "Approve from the notch" lets go of every held request.
 
 The detail Allow approves is shown whole: every line of the command, the full
@@ -393,6 +405,16 @@ is resumed. A list shared between sessions with `CLAUDE_CODE_TASK_LIST_ID` is
 under another name, and isn't shown. If the files ever change shape, the list
 goes missing and nothing else does.
 
+**`peal run` is a connection, not a pair of events.** It starts the command
+first, so Peal can't delay it, then sends that it started and keeps the socket
+open; the end goes down the same line. A `peal run` that is killed closes the
+connection, so a row can't be left behind and nothing polls. If Peal restarted
+meanwhile, the end goes on a new connection. The command inherits the terminal
+and its process group, so ⌃C and ⌃Z reach it directly; `peal run` ignores ⌃C
+with a handler, because a signal set to be ignored stays ignored in the
+command. The zsh hook reports the same command a moment later, and is told
+apart by its terminal.
+
 **Buttons are made with a frame, not sized to fit.** On macOS 26,
 `buttonWithTitle:target:action:` lays the button out through SwiftUI, about
 1 ms a button, and the open panel has dozens. It is also the likely end of
@@ -426,7 +448,7 @@ A Cargo workspace, split so the CLI links nothing from AppKit:
 
 - `crates/proto`: the message types shared by both sides, as `serde` structs with
   a version field. No other dependencies.
-- `crates/cli`: the `peal` binary. Parses `notify`, `hook`, `install-hooks` and
+- `crates/cli`: the `peal` binary. Parses `notify`, `run`, `hook`, `install-hooks` and
   `uninstall-hooks`,
   talks to the socket, and starts the agent if it isn't running.
 - `crates/agent`: the `peal-agent` binary. Everything else.
@@ -502,7 +524,9 @@ event that leaves empty, so installing then uninstalling returns the file to
 what it was.
 
 If the agent isn't running, the CLI starts it (`open -g` on the bundle) and
-retries for up to a second. If that fails, it exits 0 with no output, so Claude
+retries for up to a second. Not after **Quit Peal**, which leaves a `quit` file
+beside the socket: the next hook would undo it within seconds. The agent
+removes the file whenever it starts. If that fails, it exits 0 with no output, so Claude
 Code falls back to its own behaviour. The CLI never blocks a session for longer
 than the approval timeout.
 

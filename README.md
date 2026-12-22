@@ -17,12 +17,14 @@ written in Rust on AppKit.
   track-change notifications. Peal shows the current track's art in the notch,
   opens into a small player on hover, and drops down when the track changes.
   It's driven by Spotify's own playback events, not by polling.
+- **Any command you're waiting on.** `peal run cargo build` shows it in the
+  notch while it runs, and says how it ended.
 - **A sender for anything else.** `peal notify` gives any script the same
   drop-down.
 
 No dock icon, no menu bar item, no preferences window. Settings sit behind a
 gear in the open notch and are saved to one JSON file; **Quit Peal** is at the
-bottom of them.
+bottom of them. Once quit, Peal stays quit until you open it or log in again.
 
 > **Status: early.** Peal works and is in daily use, but releases are ad-hoc
 > signed rather than signed with an Apple Developer ID. See
@@ -178,7 +180,8 @@ it, so a request nobody answers in time is denied.
 
 **Work on a separate branch** (on by default) runs it in a git worktree on a
 new `peal/…` branch from your current commit, so it can't edit files under
-your open editor. A dispatched session's row says "Started from Peal" and has
+your open editor. A project in a folder of a larger repository starts in that
+same folder of the worktree. A dispatched session's row says "Started from Peal" and has
 its branch as a chip: **Stop** while it works, then **Continue in Terminal**
 (`claude --resume` in its folder), **Open in VS Code** and **Show the branch**.
 The drawer lists your recent runs under the form.
@@ -267,6 +270,24 @@ since it would lose work sitting unseen. Click **Stop** in the strip, or press
 ⌃⌥W opens the notch so you can pick one with the arrow keys and press ⌃⌥W
 again.
 
+### Watching a command
+
+```sh
+peal run cargo build --release
+```
+
+Put `peal run` before any command and it runs as it would have: the same
+input and output, the same exit code, and Ctrl-C still reaches it. While it runs it
+has a row under Working with how long it has been going, and the wings show
+the minutes when no session or track needs them. When it ends, however short
+it was, Peal says "Passed · 2 min 14 s" or "Failed · exit 1 · 48 s", unless its
+terminal is in front or you stopped it with Ctrl-C. A click brings the
+terminal back.
+
+It runs one program, so an alias, a pipe or `&&` needs a shell around it:
+`peal run sh -c 'make && make test'`. If Peal isn't running, the command runs
+all the same.
+
 ### Slow commands
 
 ```sh
@@ -345,7 +366,11 @@ for Allow or Deny.
   it, and a row that a rule let go on says "allowed by" that rule.
 - **Held requests let go on their own.** A held request is released as soon as
   its tool call runs (you allowed it in the editor), its agent moves on (you
-  denied it), or the session stops or ends.
+  denied it), or the session stops or ends. Requests an agent makes side by
+  side wait side by side, one after the other in the same row.
+- **One press, one answer.** A key held down, or the second click of a
+  double-click, never lands on the next request. Keys answer only a row you
+  can see.
 
 ## Guard
 
@@ -369,8 +394,9 @@ lose, such as "Deletes build and everything in it". Always isn't offered there,
 or in a lane set to Touch ID: saving the rule would skip the check next time.
 
 It's rules, not a model, and every doubt goes to Ask: `$(…)`, `sh -c`, pipes
-into a shell, unknown programs, paths outside the project, writes into `.git`,
-and MCP tools are never sorted. Claude Code's own allow and deny rules come
+into a shell, unknown programs, options that name a program to run, paths
+outside the project, writes into `.git`, `.claude` or `.mcp.json`, and MCP
+tools are never sorted. Claude Code's own allow and deny rules come
 first, so only what it would ask you about reaches Guard. A build can run any
 code its scripts contain, so think before setting Builds to Allow.
 

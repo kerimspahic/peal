@@ -94,7 +94,18 @@ Past the phases, each release adds to what's built:
   finished rows bright until you've seen them. Fixed: on a one-line request,
   most of Deny and Allow took no clicks, since 0.9.
 
-Next: **0.12**.
+- **0.12:** `peal run <command>`, which shows a command in the notch while it
+  runs and says how it ended. The rest is a review of the whole app. Requests
+  an agent makes side by side no longer replace each other, and a background
+  helper's request outlasts its session's turn; a long tool call no longer
+  drops its session after 10 minutes. Return, a double-click or a click while
+  the notch opens can't answer a request you didn't see. Allow all needs the
+  whole input to match. Guard asks about more ways a harmless-looking command
+  can run another, and about writes into `.claude` and `.mcp.json`. Starting a
+  session no longer freezes the notch, and keeps to the project's folder in a
+  worktree. Quit stays quit, and switches lid-closed sleep back on.
+
+Next: **0.13**.
 
 ## 0. Skeleton (done)
 
