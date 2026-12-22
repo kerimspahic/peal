@@ -188,7 +188,10 @@ pub fn fetch(now: i64) -> Result<Usage, Trouble> {
 
 /// Claude Code's access token, if it has a minute left.
 fn sign_in(now: i64) -> Result<String, Trouble> {
-    let user = std::env::var("USER").map_err(|_| Trouble::NoSignIn)?;
+    // An app started at login may have only LOGNAME.
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .map_err(|_| Trouble::NoSignIn)?;
     let output = Command::new("/usr/bin/security")
         .args([
             "find-generic-password",

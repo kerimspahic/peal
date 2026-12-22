@@ -16,14 +16,14 @@ pub const BUNDLE_ID: &str = "io.github.kerimspahic.peal";
 pub const LINES_CHANGED: &str = "peal_lines_changed";
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub struct Envelope {
+pub struct Envelope<M = Message> {
     pub v: u32,
     #[serde(flatten)]
-    pub message: Message,
+    pub message: M,
 }
 
-impl Envelope {
-    pub fn new(message: Message) -> Self {
+impl<M> Envelope<M> {
+    pub fn new(message: M) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             message,
@@ -58,6 +58,21 @@ pub enum Message {
     /// A terminal command that ran long, from the shell hook
     /// `peal install-shell` adds.
     Command(CommandDone),
+    /// `peal run` started a command. The connection stays open while it runs,
+    /// and carries a second line as it ends: the [`Message::Command`]. Closed
+    /// without one, `peal run` itself was ended.
+    Run(CommandStarted),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommandStarted {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -73,6 +88,9 @@ pub struct CommandDone {
     /// The terminal app's bundle ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// Under `peal run`: news however short it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watched: bool,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -161,6 +179,12 @@ pub fn claude() -> Option<PathBuf> {
 pub fn socket_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(PathBuf::from(home).join("Library/Application Support/Peal/peal.sock"))
+}
+
+/// There while Peal is quit by hand, so hooks leave it that way. The agent
+/// removes it as it starts, however it was started.
+pub fn quit_marker() -> Option<PathBuf> {
+    Some(socket_path()?.with_file_name("quit"))
 }
 
 #[cfg(test)]

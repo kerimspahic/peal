@@ -597,6 +597,31 @@ fn mark(button: &NSButton, session: &str, request: Option<u64>) {
     let _: () = unsafe { msg_send![button, setIdentifier: &*NSString::from_str(&mark)] };
 }
 
+/// A double-click's second click. The first answered what was there, and
+/// the next request may have moved up under the cursor since.
+fn second_click() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    NSApplication::sharedApplication(mtm)
+        .currentEvent()
+        // Anything but a mouse event has no click count, and throws.
+        .filter(|event| {
+            matches!(
+                event.r#type(),
+                NSEventType::LeftMouseDown | NSEventType::LeftMouseUp
+            )
+        })
+        .is_some_and(|event| event.clickCount() > 1)
+}
+
+/// The request a button was drawn for, to answer it.
+fn answers_for(button: &NSButton) -> Option<(String, u64)> {
+    let (session, request) = drawn_for(button)?;
+    let request = request?;
+    (!second_click()).then_some((session, request))
+}
+
 fn run_action(button: &NSButton, act: RunAct) {
     if let Some((session, _)) = drawn_for(button) {
         crate::notch_event(Event::Action(Action::Run(session, act)));
@@ -648,7 +673,11 @@ define_class!(
         fn send_event(&self, event: &NSEvent) {
             let opening = OPENING.get().is_some_and(|until| Instant::now() < until);
             if opening && event.r#type() == NSEventType::LeftMouseDown {
-                crate::notch_event(Event::HeldClick(event.locationInWindow()));
+                // The second half of a double-click on the notch is not a
+                // click on what grew under it.
+                if event.clickCount() < 2 {
+                    crate::notch_event(Event::HeldClick(event.locationInWindow()));
+                }
                 return;
             }
             let _: () = unsafe { msg_send![super(self), sendEvent: event] };
@@ -699,7 +728,11 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            crate::notch_event(Event::Key(event.keyCode()));
+            let code = event.keyCode();
+            // A key held down moves the selection, but answers only once.
+            if !event.isARepeat() || matches!(code, KEY_UP | KEY_DOWN) {
+                crate::notch_event(Event::Key(code));
+            }
         }
 
         // Peal is never the active app, so without this the first click
@@ -988,6 +1021,14 @@ define_class!(
     }
 );
 
+/// What a click lands on: a button by what it does and for what, or a row by
+/// its session.
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Button(Option<Sel>, isize, Option<String>),
+    Row(String),
+}
+
 /// A row's fill, and its fill under the pointer.
 #[derive(Debug, Clone, Copy)]
 struct RowFills {
@@ -1071,14 +1112,14 @@ define_class!(
         }
         #[unsafe(method(allow:))]
         fn allow(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 crate::notch_event(Event::Action(Action::Allow(session, request)));
             }
         }
         #[unsafe(method(allowAll:))]
         fn allow_all(&self, sender: &NSButton) {
             let mark: Option<Retained<NSString>> = unsafe { msg_send![sender, identifier] };
-            let Some(mark) = mark else {
+            let Some(mark) = mark.filter(|_| !second_click()) else {
                 return;
             };
             let members = mark
@@ -1097,13 +1138,13 @@ define_class!(
         }
         #[unsafe(method(allowAlways:))]
         fn allow_always(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 crate::notch_event(Event::Action(Action::AllowAlways(session, request)));
             }
         }
         #[unsafe(method(answerQuestion:))]
         fn answer_question(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 let option = sender.tag().max(0) as usize;
                 crate::notch_event(Event::Action(Action::AnswerQuestion(session, request, option)));
             }
@@ -1122,19 +1163,19 @@ define_class!(
         }
         #[unsafe(method(approveAcceptEdits:))]
         fn approve_accept_edits(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 crate::notch_event(Event::Action(Action::ApproveAcceptEdits(session, request)));
             }
         }
         #[unsafe(method(keepPlanning:))]
         fn keep_planning(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 crate::notch_event(Event::Action(Action::KeepPlanning(session, request)));
             }
         }
         #[unsafe(method(deny:))]
         fn deny(&self, sender: &NSButton) {
-            if let Some((session, Some(request))) = drawn_for(sender) {
+            if let Some((session, request)) = answers_for(sender) {
                 crate::notch_event(Event::Action(Action::Deny(session, request)));
             }
         }
@@ -1457,6 +1498,8 @@ pub struct Notch {
     mode: Mode,
     model: NotchModel,
     panel_model: PanelModel,
+    /// When that was: a playing track has moved on since.
+    modelled: Instant,
     shown: Option<PanelView>,
     body: Body,
     inside: bool,
@@ -1518,9 +1561,9 @@ pub struct Notch {
     checking: bool,
     /// The session whose row is open on its trail and plan.
     expanded: Option<String>,
-    /// Where a click made while the panel opened was aimed, in the clip's
-    /// coordinates once laid out.
-    held_click: Option<CGPoint>,
+    /// A click made while the panel opened: where it was aimed, in the clip's
+    /// coordinates once laid out, and what was there.
+    held_click: Option<(CGPoint, Target)>,
     shelf: Shelf,
     /// Something the shelf could hold is being dragged over the notch.
     drop_hover: bool,
@@ -1701,6 +1744,7 @@ impl Notch {
             mode: Mode::Closed,
             model: NotchModel::Idle,
             panel_model: PanelModel::default(),
+            modelled: Instant::now(),
             shown: None,
             body,
             inside: false,
@@ -1826,6 +1870,7 @@ impl Notch {
             _ => {}
         }
         self.panel_model = panel.clone();
+        self.modelled = Instant::now();
         let model_changed = *model != self.model || awake_before.is_some() != panel.awake.is_some();
         self.model = model.clone();
         match self.mode {
@@ -1901,9 +1946,10 @@ impl Notch {
             }
             Event::NewSession => self.open_new(),
             Event::Key(code) => return self.key(code),
-            // You clicked into another app: it has the keyboard again.
+            // You clicked into another app: it has the keyboard again. Told a
+            // turn later, by when the panel may have taken it back.
             Event::ResignedKey => {
-                if self.keyboard {
+                if self.keyboard && !self.panel.isKeyWindow() {
                     self.close();
                 }
             }
@@ -1992,11 +2038,7 @@ impl Notch {
             .or_else(|| (working.len() == 1).then(|| working[0].clone()));
         if pick.is_none() && !working.is_empty() {
             self.drawer = Some(Drawer::Wake);
-            if self.keyboard {
-                self.show_open(Tab::Sessions, true);
-            } else {
-                self.open_for_keyboard();
-            }
+            self.open_for_keyboard();
         }
         pick.map(|id| Effect::Wake(Some(id)))
     }
@@ -2047,6 +2089,7 @@ impl Notch {
 
     /// Redraws what shows the shelf.
     fn shelf_changed(&mut self) {
+        self.drop_thumbs();
         match self.mode {
             Mode::Closed => self.show_closed(),
             Mode::Open(Tab::Shelf) => self.show_open(Tab::Shelf, true),
@@ -2078,34 +2121,47 @@ impl Notch {
         // About the layer's position, as Core Animation applies it.
         let at = drawn.position();
         let scale = |m: CGFloat| if m.abs() < 0.01 { 1.0 } else { m };
-        self.held_click = Some(CGPoint::new(
+        let point = CGPoint::new(
             at.x + (seen.x - at.x - t.m41) / scale(t.m11),
             at.y + (seen.y - at.y - t.m42) / scale(t.m22),
-        ));
+        );
+        self.held_click = self.target_at(point).map(|(_, target)| (point, target));
     }
 
-    /// The held click, done on what is there now that the panel has landed.
+    /// The held click, done once the panel has landed, if what it was on is
+    /// still there: a request can come in or be answered meanwhile.
     fn release_click(&mut self) {
-        let Some(point) = self.held_click.take() else {
+        let Some((point, held)) = self.held_click.take().filter(|_| self.is_open()) else {
             return;
         };
-        let Some((content, _)) = self.content.as_ref().filter(|_| self.is_open()) else {
+        let Some((view, target)) = self.target_at(point).filter(|(_, now)| *now == held) else {
             return;
         };
-        let mut hit = content.hitTest(point);
-        while let Some(view) = hit {
-            if view.isKindOfClass(NSButton::class()) {
+        match target {
+            Target::Button(..) => {
                 let _: () = unsafe { msg_send![&*view, performClick: None::<&AnyObject>] };
-                return;
+            }
+            Target::Row(id) => crate::notch_event(Event::Action(Action::Row(id))),
+        }
+    }
+
+    /// The button or row at a point of the panel.
+    fn target_at(&self, point: CGPoint) -> Option<(Retained<NSView>, Target)> {
+        let mut view = self.content.as_ref()?.0.hitTest(point)?;
+        loop {
+            let id = || {
+                let id: Option<Retained<NSString>> = unsafe { msg_send![&*view, identifier] };
+                id.map(|id| id.to_string())
+            };
+            if let Some(button) = view.downcast_ref::<NSButton>() {
+                let target = Target::Button(button.action(), button.tag(), id());
+                return Some((view, target));
             }
             if view.isKindOfClass(PealRowView::class()) {
-                let id: Option<Retained<NSString>> = unsafe { msg_send![&*view, identifier] };
-                if let Some(id) = id {
-                    crate::notch_event(Event::Action(Action::Row(id.to_string())));
-                }
-                return;
+                let target = Target::Row(id()?);
+                return Some((view, target));
             }
-            hit = unsafe { view.superview() };
+            view = unsafe { view.superview() }?;
         }
     }
 
@@ -2210,7 +2266,7 @@ impl Notch {
     }
 
     fn can_open(&self) -> bool {
-        !self.is_open() && self.model != NotchModel::Idle && self.over_wings()
+        !self.is_open() && self.wings_model() != NotchModel::Idle && self.over_wings()
     }
 
     fn is_idle(&self, body: Body) -> bool {
@@ -2235,6 +2291,8 @@ impl Notch {
                 .is_some_and(|m| m.track.playing);
             if playing && !has_sessions {
                 Tab::Music
+            } else if !has_sessions && self.shelf.transit().next().is_some() {
+                Tab::Shelf
             } else {
                 Tab::Sessions
             }
@@ -2370,6 +2428,7 @@ impl Notch {
     /// How starting a dispatched session went. Started, it shows up in the
     /// Claude tab within a second or two, as its first hooks arrive.
     pub fn dispatched(&mut self, result: Result<(), String>) {
+        self.compose.starting = false;
         match result {
             Ok(()) => {
                 self.compose.error = None;
@@ -2425,15 +2484,19 @@ impl Notch {
             self.close();
             return None;
         }
+        // The rest answer or move among the rows: only while they show.
+        if self.mode != Mode::Open(Tab::Sessions) || self.composing() {
+            return None;
+        }
         match code {
-            KEY_UP | KEY_DOWN if self.mode == Mode::Open(Tab::Sessions) && !self.composing() => {
+            KEY_UP | KEY_DOWN => {
                 let next = match self.selection() {
-                    Some(selected) => panel_view::step(
-                        &self.panel_model,
-                        &selected,
-                        code == KEY_UP,
-                        self.row_limits(),
-                    ),
+                    Some(selected) => {
+                        let rows: Vec<&str> =
+                            self.drawn().iter().map(|row| row.id.as_str()).collect();
+                        panel_view::step(&rows, &selected, code == KEY_UP)
+                            .or_else(|| panel_view::first_selection(&self.panel_model))
+                    }
                     None => panel_view::first_selection(&self.panel_model),
                 };
                 if next != self.selection() {
@@ -2459,7 +2522,7 @@ impl Notch {
                 return Some(Effect::Wake(Some(id)));
             }
             KEY_1 | KEY_2 | KEY_3 | KEY_4 => {
-                let selected = self.selection()?;
+                let selected = self.drawn_selection()?;
                 let request = self.selected.as_ref()?.1?;
                 if !matches!(self.row(&selected)?.ask, Some(Ask::Questions(_))) {
                     return None;
@@ -2470,7 +2533,7 @@ impl Notch {
                 return self.act(Action::AnswerQuestion(selected, request, option));
             }
             KEY_RETURN | KEY_ENTER => {
-                let selected = self.selection()?;
+                let selected = self.drawn_selection()?;
                 let request = self.selected.as_ref()?.1?;
                 // A question has no answer Return could stand for, only a
                 // step past the options picked.
@@ -2512,7 +2575,7 @@ impl Notch {
                     bundle_id: row.host?,
                     folder: Some(row.folder),
                     session: row.in_extension.then_some(row.id),
-                    tty: None,
+                    tty: row.tty,
                 }));
             }
             Action::Row(id) => {
@@ -2533,7 +2596,11 @@ impl Notch {
                 self.redraw_open();
             }
             Action::AllowAll(members) => {
-                // Only the requests still on screen; the rest were answered
+                // They all ask for the same: one row that shows it is enough.
+                if !members.iter().any(|(id, _)| self.is_drawn(id)) {
+                    return None;
+                }
+                // Only the requests still waiting; the rest were answered
                 // elsewhere meanwhile.
                 let members: Vec<(String, u64)> = members
                     .into_iter()
@@ -2776,7 +2843,6 @@ impl Notch {
             Action::ShelfRemove(id) => {
                 self.shelf.remove(id);
                 self.shelf.save();
-                self.thumbs.borrow_mut().remove(&id);
                 self.shelf_changed();
             }
             Action::DispatchProject(index) => {
@@ -2796,15 +2862,19 @@ impl Notch {
                 let prompt = self.compose.prompt.as_ref()?.stringValue().to_string();
                 let prompt = prompt.trim();
                 let folder = self.compose.projects.get(self.compose.project)?;
-                if prompt.is_empty() {
+                if prompt.is_empty() || self.compose.starting {
                     return None;
                 }
-                return Some(Effect::Dispatch {
+                let start = Effect::Dispatch {
                     folder: folder.clone(),
                     prompt: prompt.to_string(),
                     mode: crate::dispatch::MODES.get(self.compose.mode)?.1,
                     worktree: self.compose.separate,
-                });
+                };
+                self.compose.starting = true;
+                self.compose.error = None;
+                self.redraw_new();
+                return Some(start);
             }
             Action::AwakeMenu => self.toggle_drawer(Drawer::Awake),
             Action::KeepAwake(choice) => {
@@ -2983,6 +3053,21 @@ impl Notch {
         (self.row(id)?.request == *request).then(|| id.clone())
     }
 
+    /// The rows on the canvas: those past its end are only counted.
+    fn drawn(&self) -> &[RowView] {
+        let rows = self.shown.as_ref().map_or(&[][..], |view| &view.rows);
+        &rows[..self.drawn_rows.len().min(rows.len())]
+    }
+
+    fn is_drawn(&self, id: &str) -> bool {
+        self.drawn().iter().any(|row| row.id == id)
+    }
+
+    /// The selected session, if you can see what a key would answer.
+    fn drawn_selection(&self) -> Option<String> {
+        self.selection().filter(|id| self.is_drawn(id))
+    }
+
     /// The picks so far on a request of questions, or none yet.
     fn answering_of(&self, id: &str, request: Option<u64>, questions: usize) -> Answering {
         let key = request_key(id, request);
@@ -3060,7 +3145,10 @@ impl Notch {
         let row = self.row(id)?;
         row.approval?;
         if row.request != Some(request)
-            || (decision != Decision::Deny && self.too_long.iter().any(|long| long == id))
+            || (matches!(
+                decision,
+                Decision::Allow | Decision::AllowAlways | Decision::AllowAcceptEdits
+            ) && self.too_long.iter().any(|long| long == id))
         {
             return None;
         }
@@ -3075,7 +3163,15 @@ impl Notch {
     /// rebuild the controls.
     fn change(&mut self, change: Change) -> Option<Effect> {
         self.config.apply(change.clone());
-        if self.restyle() && self.mode == Mode::Settings {
+        // These change what other controls on the page offer.
+        let reaches = matches!(
+            change,
+            Change::Rule(_, RuleChange::Show(_) | RuleChange::Seconds(_))
+                | Change::QuietFrom(_)
+                | Change::QuietTo(_)
+                | Change::Alert(_)
+        );
+        if (self.restyle() || reaches) && self.mode == Mode::Settings {
             self.show_settings();
         }
         Some(Effect::Configure(change))
@@ -3199,6 +3295,7 @@ impl Notch {
     fn show_sliver(&mut self) -> Option<CGFloat> {
         if self.shelf.prune() {
             self.shelf.save();
+            self.drop_thumbs();
         }
         let ids: Vec<u64> = if self.sliver_open() {
             self.shelf.transit().map(|item| item.id).collect()
@@ -3248,6 +3345,10 @@ impl Notch {
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
+        let since = std::mem::replace(&mut self.modelled, Instant::now()).elapsed();
+        if let Some(music) = &mut self.panel_model.music {
+            music.track.play_on(since);
+        }
         let selected = self.selection();
         let mut view = panel_view::view(
             &self.panel_model,
@@ -3499,9 +3600,10 @@ impl Notch {
         });
         // While a shape shrinks, the window is still the larger size; clicks
         // there belong to the app underneath, not to a panel that is closing.
-        let shrinking = to.width < from.width || to.height < from.height;
+        // One that stays open keeps them: the next click is meant for it.
+        let closing = !self.is_open() && (to.width < from.width || to.height < from.height);
         self.panel
-            .setIgnoresMouseEvents(shrinking || self.ignores_mouse(idle));
+            .setIgnoresMouseEvents(closing || self.ignores_mouse(idle));
         if !idle {
             without_actions(|| self.shape.setOpacity(1.0));
         }
@@ -3674,7 +3776,10 @@ impl Notch {
         };
         match right {
             Right::Claude(status) => self.show_status(status, before),
-            Right::Awake(minutes) => self.show_awake_minutes(minutes),
+            Right::Awake(None) => self.show_wing_text("on"),
+            Right::Awake(Some(minutes)) => self.show_wing_text(&short_length(minutes)),
+            Right::Command(0) => self.show_wing_text("<1m"),
+            Right::Command(minutes) => self.show_wing_text(&short_length(minutes)),
             Right::Meter | Right::Paused | Right::Empty => self.hide_status(),
         }
         self.right = Some(right);
@@ -3691,6 +3796,7 @@ impl Notch {
             Left::Awake => self.steaming_cup(),
             Left::Asleep => self.wing_symbol("moon.fill", "Waking you when it's done"),
             Left::Shelf(_) => self.wing_symbol("tray.full.fill", "On the shelf"),
+            Left::Command => self.wing_symbol("terminal.fill", "A command is running"),
         };
         // The shelf's count, just past its tray.
         let held = &self.status.held;
@@ -3713,7 +3819,10 @@ impl Notch {
         // A clay ring while it needs you; otherwise a hairline, so dark art
         // doesn't vanish into the black. The cup is a glyph, not a picture:
         // no tile behind it.
-        if matches!(left, Left::Awake | Left::Asleep | Left::Shelf(_)) {
+        if matches!(
+            left,
+            Left::Awake | Left::Asleep | Left::Shelf(_) | Left::Command
+        ) {
             self.icon.setBackgroundColor(None);
             self.icon.setBorderWidth(0.0);
             unsafe { self.icon.setContentsGravity(kCAGravityResizeAspect) };
@@ -3749,20 +3858,14 @@ impl Notch {
         symbol.imageWithSymbolConfiguration(&color)
     }
 
-    /// Keep awake's minutes left, alone in the right wing, in the quiet
-    /// colour: `14m`, `1h 42m`, or `on` when it has no end.
-    fn show_awake_minutes(&self, minutes: Option<u64>) {
+    /// Alone in the right wing, in the quiet colour: keep awake's minutes
+    /// left, or how long a command has run.
+    fn show_wing_text(&self, text: &str) {
         self.hide_status();
-        let text = match minutes {
-            Some(m) if m < 60 => format!("{m}m"),
-            Some(m) if m % 60 == 0 => format!("{}h", m / 60),
-            Some(m) => format!("{}h {}m", m / 60, m % 60),
-            None => "on".into(),
-        };
         let count = &self.status.count;
         self.place_text(
             count,
-            &text,
+            text,
             &self.wing_font(),
             self.palette.secondary,
             self.right_edge - INSET,
@@ -4148,6 +4251,7 @@ impl Notch {
         let p = self.palette;
         if self.shelf.prune() {
             self.shelf.save();
+            self.drop_thumbs();
         }
         let mut y = y;
         if self.drop_hover {
@@ -4437,6 +4541,13 @@ impl Notch {
         slot
     }
 
+    /// Whole pictures, so only for what is still on the shelf.
+    fn drop_thumbs(&self) {
+        self.thumbs
+            .borrow_mut()
+            .retain(|id, _| self.shelf.get(*id).is_some());
+    }
+
     /// A picture as itself, anything else as Finder shows it.
     fn thumbnail(&self, item: &shelf::Item) -> Retained<NSImage> {
         if let Some(image) = self.thumbs.borrow().get(&item.id) {
@@ -4588,7 +4699,7 @@ impl Notch {
             self.panel_model
                 .sessions
                 .iter()
-                .filter(|s| s.state == state)
+                .filter(|s| s.state == state && !s.command)
                 .count()
         };
         let counts = [
@@ -5024,7 +5135,7 @@ impl Notch {
         let busy: Vec<&SessionRow> = model
             .sessions
             .iter()
-            .filter(|s| s.state != SessionState::Finished)
+            .filter(|s| s.state != SessionState::Finished && !s.command)
             .collect();
         let height = 12.0
             + 18.0
@@ -5440,6 +5551,7 @@ impl Notch {
             cell.setScrollable(true);
         }
         field.setStringValue(&NSString::from_str(&typed));
+        field.setEditable(!self.compose.starting);
         let target: &AnyObject = &self.actions;
         unsafe { field.setTarget(Some(target)) };
         unsafe { field.setAction(Some(sel!(dispatchStart:))) };
@@ -5465,13 +5577,18 @@ impl Notch {
         }
         let start_w = 74.0;
         let start = self.pill_button(
-            "Start  ↩",
+            if self.compose.starting {
+                "Starting…"
+            } else {
+                "Start  ↩"
+            },
             sel!(dispatchStart:),
             Some(p.allow),
             p.allow_text,
             rect(12.0 + inner - start_w, y - 1.0, start_w, 28.0),
         );
         start.setFont(Some(&self.font(12.5, Weight::Semibold)));
+        start.setEnabled(!self.compose.starting);
         drawer.addSubview(&start);
         let worktree = "In a worktree";
         let worktree_w = text_width(worktree, &self.font(12.0, Weight::Regular)) + 6.0;
@@ -5687,7 +5804,7 @@ impl Notch {
             ),
             Group::Working => (
                 format!("Working · {}", count(SessionState::Working)),
-                "In a turn right now. The moon wakes you when one is done.",
+                "In a turn right now, or a command under peal run. The moon wakes you when a session is done.",
             ),
             Group::Finished => (
                 "Finished".to_string(),
@@ -6177,10 +6294,7 @@ impl Notch {
                 false,
                 rect(right, mid - ACT / 2.0, ACT, ACT),
             );
-            self.hint(
-                &arrow,
-                &format!("{open}: back to the session where it runs."),
-            );
+            self.hint(&arrow, &format!("{open}: back to where it runs."));
             mark(&arrow, &row.id, None);
             view.addSubview(&arrow);
             right -= 6.0;
@@ -6284,7 +6398,9 @@ impl Notch {
                     self.answer_buttons(&ask_box, row, cut, bw, b);
                     b += (28.0 - 17.0) / 2.0;
                 }
-                (Some(approval), Some(ask)) => self.ask_bar(&ask_box, row, ask, approval, bw, b),
+                (Some(approval), Some(ask)) => {
+                    self.ask_bar(&ask_box, row, ask, approval, cut, bw, b)
+                }
                 (Some(approval), None) => self.allow_bar(&ask_box, row, approval, cut, bw, b),
                 (None, _) => {}
             }
@@ -6701,12 +6817,14 @@ impl Notch {
     /// A question's options, one button each, with Back, Next and the time
     /// left under them; or a plan's three answers. In the request's box,
     /// from `b` up.
+    #[allow(clippy::too_many_arguments)]
     fn ask_bar(
         &self,
         ask_box: &NSView,
         row: &RowView,
         ask: &Ask,
         approval: &ApprovalView,
+        cut: bool,
         bw: CGFloat,
         b: CGFloat,
     ) {
@@ -6845,7 +6963,10 @@ impl Notch {
                         "Send it back to plan more. Say what to change in the editor.",
                     ),
                 ];
-                for (title, action, fill, tint, hint) in buttons {
+                // Keep planning is safe whatever the plan says; approve only
+                // what you can read.
+                let offered = if cut { &buttons[2..] } else { &buttons[..] };
+                for &(title, action, fill, tint, hint) in offered {
                     let button_w = text_width(title, &font) + 22.0;
                     x -= button_w;
                     if x < 26.0 {
@@ -6859,11 +6980,15 @@ impl Notch {
                     ask_box.addSubview(&button);
                     x -= 6.0;
                 }
-                ask_box.addSubview(&self.countdown_ring(
-                    approval.fraction,
-                    approval.seconds,
-                    rect(8.0, b + 7.0, 14.0, 14.0),
-                ));
+                if cut {
+                    self.time_left(ask_box, approval, cut, b, x - 8.0);
+                } else {
+                    ask_box.addSubview(&self.countdown_ring(
+                        approval.fraction,
+                        approval.seconds,
+                        rect(8.0, b + 7.0, 14.0, 14.0),
+                    ));
+                }
             }
         }
     }
@@ -9519,6 +9644,15 @@ fn copy_file(path: &Path) {
     ]));
 }
 
+/// `14m`, `2h`, `1h 42m`.
+fn short_length(minutes: u64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
 /// The parts of the panel that need new views when they change; the progress
 /// and elapsed time move on their own.
 fn structure(view: &PanelView) -> PanelView {
@@ -9526,6 +9660,12 @@ fn structure(view: &PanelView) -> PanelView {
     for approval in view.rows.iter_mut().filter_map(|row| row.approval.as_mut()) {
         approval.fraction = 0.0;
         approval.seconds = 0.0;
+    }
+    // Other tabs show no rows, but for how many the wake drawer can pick.
+    if view.tab != Tab::Sessions && view.drawer != Some(Drawer::Wake) {
+        view.rows.clear();
+        view.alike = None;
+        (view.more_working, view.more_finished) = (0, 0);
     }
     if let Some(music) = &mut view.music {
         music.elapsed.clear();
@@ -9813,6 +9953,8 @@ struct Compose {
     prompt: Option<Retained<NSTextField>>,
     /// Why the last start failed.
     error: Option<String>,
+    /// A start is under way: adding a worktree can take a while.
+    starting: bool,
 }
 
 impl Default for Compose {
@@ -9824,6 +9966,7 @@ impl Default for Compose {
             separate: true,
             prompt: None,
             error: None,
+            starting: false,
         }
     }
 }

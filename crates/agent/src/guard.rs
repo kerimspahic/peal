@@ -118,13 +118,19 @@ impl Places {
     }
 
     /// Inside the project and outside any `.git` folder, whose hooks and
-    /// config would run code later. The `.git` match ignores case because
-    /// APFS does.
+    /// config would run code later, and Claude Code's own settings, which
+    /// say what it asks about. Case is ignored because APFS does.
     fn writable(&self, path: &str) -> bool {
-        self.project.as_deref().is_some_and(|p| within(path, p))
-            && !path
-                .split('/')
-                .any(|part| part.eq_ignore_ascii_case(".git"))
+        let mut parts = path.split('/').peekable();
+        let mut own = false;
+        while let Some(part) = parts.next() {
+            own |= part.eq_ignore_ascii_case(".git")
+                || part.eq_ignore_ascii_case(".mcp.json")
+                // A worktree in there is a checkout like any other.
+                || part.eq_ignore_ascii_case(".claude")
+                    && parts.peek() != Some(&"worktrees");
+        }
+        !own && self.project.as_deref().is_some_and(|p| within(path, p))
     }
 }
 
@@ -210,6 +216,8 @@ struct Segment {
     words: Vec<Word>,
     /// Files that output redirections write to.
     writes: Vec<Word>,
+    /// Takes its input from a file.
+    reads: bool,
     /// How it joins the next segment; None for the last.
     then: Option<Sep>,
 }
@@ -256,7 +264,7 @@ impl Lexer {
         }
         match self.redirect.take() {
             None => self.segment.words.push(word),
-            Some(Redirect::Read) => {}
+            Some(Redirect::Read) => self.segment.reads |= !harmless_sink(&word),
             Some(Redirect::Write) if harmless_sink(&word) => {}
             Some(Redirect::Dup) if harmless_sink(&word) || is_fd(&word) => {}
             Some(Redirect::Write | Redirect::Dup) => self.segment.writes.push(word),
@@ -300,6 +308,30 @@ fn brace_expands(bare: &str) -> bool {
     })
 }
 
+/// Whether what follows a `$` only looks a value up. Subscripts, offsets,
+/// `$[…]` and `${x@P}` evaluate what they hold, commands included, and
+/// `${x=y}` assigns.
+fn plain_expansion(rest: &[char]) -> bool {
+    match rest.first() {
+        Some('(' | '[') => false,
+        Some('{') => {
+            let inner = &rest[1..];
+            let inner = inner.strip_prefix(&['#']).unwrap_or(inner);
+            let name = inner
+                .iter()
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .count();
+            name > 0
+                && match inner.get(name) {
+                    Some('}' | '-' | '+' | '%' | '#' | '/' | '^' | ',') => true,
+                    Some(':') => matches!(inner.get(name + 1), Some('-' | '+')),
+                    _ => false,
+                }
+        }
+        _ => true,
+    }
+}
+
 /// Splits a command line into simple commands, or None for anything that
 /// can't be read without running it.
 fn lex(command: &str) -> Option<Vec<Segment>> {
@@ -323,6 +355,9 @@ fn lex(command: &str) -> Option<Vec<Segment>> {
             '&' if next == Some('>') => {
                 lx.end_word()?;
                 i += if cs.get(i + 2) == Some(&'>') { 2 } else { 1 };
+                if cs.get(i + 1) == Some(&'!') {
+                    return None;
+                }
                 lx.open(Redirect::Write)?;
             }
             '&' => lx.end_segment(Some(Sep::Then))?,
@@ -362,6 +397,10 @@ fn lex(command: &str) -> Option<Vec<Segment>> {
                     ('>', _) => Redirect::Write,
                     _ => Redirect::Read,
                 };
+                // zsh's `>!` is bash's `>|`: the file is the word after it.
+                if cs.get(i + 1) == Some(&'!') {
+                    return None;
+                }
                 lx.open(redirect)?;
             }
             '(' | ')' | '`' => return None,
@@ -410,7 +449,7 @@ fn lex(command: &str) -> Option<Vec<Segment>> {
                             }
                         }
                         '$' => {
-                            if cs.get(i + 1) == Some(&'(') {
+                            if !plain_expansion(&cs[i + 1..]) {
                                 return None;
                             }
                             let word = lx.word();
@@ -422,7 +461,7 @@ fn lex(command: &str) -> Option<Vec<Segment>> {
                 }
             }
             '$' => {
-                if matches!(next, Some('(' | '\'')) {
+                if next == Some('\'') || !plain_expansion(&cs[i + 1..]) {
                     return None;
                 }
                 lx.word().dynamic = true;
@@ -449,6 +488,8 @@ fn lex(command: &str) -> Option<Vec<Segment>> {
 struct Cx<'a> {
     places: &'a Places,
     cwd: Option<&'a str>,
+    /// Its input comes from a pipe or a file.
+    fed: bool,
 }
 
 impl Cx<'_> {
@@ -520,6 +561,7 @@ fn bash(command: &str, places: &Places) -> Option<Found> {
         let cx = Cx {
             places,
             cwd: cwd.as_deref(),
+            fed: piped || segment.reads,
         };
         let found = match simple(segment, &cx)? {
             Step::Empty => None,
@@ -601,10 +643,12 @@ fn simple(segment: &Segment, cx: &Cx) -> Option<Step> {
                 loses: None,
             };
         };
-        if let Some((name, _)) = first.text.split_once('=')
+        if let Some((name, value)) = first.text.split_once('=')
             && is_name(name)
         {
-            if !SAFE_VARIABLES.contains(&name) {
+            // Quoted, a value can still hold a command for a later
+            // expansion to run.
+            if !SAFE_VARIABLES.contains(&name) || holds_command(value) {
                 return None;
             }
             words = rest;
@@ -650,6 +694,11 @@ fn simple(segment: &Segment, cx: &Cx) -> Option<Step> {
         }
     }
     Some(Step::Run(found))
+}
+
+/// Text that is only text here, but runs once something evaluates it.
+fn holds_command(text: &str) -> bool {
+    text.contains("$(") || text.contains('`')
 }
 
 fn is_name(name: &str) -> bool {
@@ -706,11 +755,17 @@ fn run(name: &str, args: &[Word], cx: &Cx) -> Option<Found> {
         "ls" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep" | "pwd" | "echo"
         | "which" | "type" | "stat" | "du" | "df" | "diff" | "cmp" | "cut" | "tr" | "jq"
         | "uname" | "whoami" | "ps" | "lsof" | "printenv" | "basename" | "dirname" | "realpath"
-        | "readlink" | "true" | "false" | "sleep" | "test" | "[" | ":" => Found::of(Looks),
+        | "readlink" | "true" | "false" | "sleep" | ":" => Found::of(Looks),
+        // Shells work out `a[$(…)]` where these take a number or a name.
+        "test" | "[" => Found::when(
+            !has(args, &["-v"]) && !args.iter().any(|a| holds_command(&a.text)),
+            Looks,
+        ),
         // `-v` assigns a shell variable, PATH included.
         "printf" => Found::when(
             args.first()
-                .is_some_and(|f| !f.dynamic && !f.text.starts_with("-v")),
+                .is_some_and(|f| !f.dynamic && !f.text.starts_with("-v"))
+                && !args.iter().any(|a| holds_command(&a.text)),
             Looks,
         ),
         "env" => Found::when(args.is_empty(), Looks),
@@ -864,6 +919,8 @@ fn run(name: &str, args: &[Word], cx: &Cx) -> Option<Found> {
             ),
             ReachesOut,
         ),
+        // Fed, it runs its input there: a command Peal can't read.
+        "ssh" if cx.fed => None,
         "ssh" => ssh(args),
         "scp" => scp(args, cx),
         "docker" => docker(args),
@@ -902,6 +959,7 @@ fn git(args: &[Word], cx: &Cx) -> Option<Found> {
                 let here = Cx {
                     places: cx.places,
                     cwd: repo.as_deref(),
+                    fed: cx.fed,
                 };
                 repo = here.path(dir);
                 rest = more;
@@ -921,6 +979,7 @@ fn git(args: &[Word], cx: &Cx) -> Option<Found> {
     let repo = Cx {
         places: cx.places,
         cwd: repo.as_deref(),
+        fed: cx.fed,
     };
     let builds = Found::when(repo.at_home(), Builds);
     match sub.text.as_str() {
@@ -931,7 +990,7 @@ fn git(args: &[Word], cx: &Cx) -> Option<Found> {
         "grep" => Found::when(
             !rest
                 .iter()
-                .any(|a| a.text.starts_with("-O") || abbreviates(a, "--open-files-in-pager")),
+                .any(|a| is_cluster_with(a, "O") || abbreviates(a, "--open-files-in-pager")),
             Looks,
         ),
         "branch" => branch(rest, builds),
@@ -970,10 +1029,23 @@ fn git(args: &[Word], cx: &Cx) -> Option<Found> {
         "reset" => reset(rest, builds),
         "clean" => clean(rest),
         "rebase" | "filter-branch" | "filter-repo" => Found::cant(None),
-        "fetch" | "pull" | "clone" | "ls-remote" => Found::of(ReachesOut),
+        "fetch" | "pull" | "clone" | "ls-remote" => {
+            Found::when(!runs_transport(&sub.text, rest), ReachesOut)
+        }
         "push" => push(rest),
         _ => None,
     }
+}
+
+/// Whether a fetch names the program that does it, or brings settings or
+/// hooks of its own that could.
+fn runs_transport(sub: &str, args: &[Word]) -> bool {
+    const RUNS: [&str; 4] = ["--upload-pack", "--exec", "--config", "--template"];
+    args.iter().any(|a| {
+        RUNS.iter().any(|option| abbreviates(a, option))
+            || (sub == "clone" && is_cluster_with(a, "uc"))
+            || a.text.starts_with("ext::")
+    })
 }
 
 fn branch(args: &[Word], builds: Option<Found>) -> Option<Found> {
@@ -1556,8 +1628,8 @@ fn scp(args: &[Word], cx: &Cx) -> Option<Found> {
         if matches!(t, "-i" | "-P" | "-l" | "-c" | "-J") {
             words.next()?;
         } else if let Some(cluster) = t.strip_prefix('-') {
-            // -o, -F and -S can run a command of the caller's choosing.
-            if cluster.contains(['o', 'F', 'S']) {
+            // -o, -F, -S and -D can run a command of the caller's choosing.
+            if cluster.contains(['o', 'F', 'S', 'D']) {
                 return None;
             }
         } else if is_remote(t) {
@@ -1697,8 +1769,22 @@ fn gh(args: &[Word]) -> Option<Found> {
     if args.iter().any(|a| a.dynamic) || !COMMANDS.contains(&sub.text.as_str()) {
         return None;
     }
+    if sub.text == "codespace" && has(rest, &["ssh", "cp"]) {
+        return None;
+    }
     let is_delete = |t: &str| t.eq_ignore_ascii_case("delete");
-    let deletes = rest.iter().any(|a| a.text == "delete")
+    let deletes = rest.iter().any(|a| {
+        a.text == "delete" || a.text.starts_with("delete-") || a.text.ends_with("-delete")
+    }) || (sub.text == "pr"
+        && has(rest, &["merge", "close"])
+        && rest
+            .iter()
+            .any(|a| is_cluster_with(a, "d") || abbreviates(a, "--delete-branch")))
+        || (sub.text == "api"
+            && rest.iter().any(|a| {
+                let text = a.text.to_ascii_lowercase();
+                text.contains("mutation") && text.contains("delete")
+            }))
         || (sub.text == "api"
             && (rest.windows(2).any(|w| {
                 matches!(w[0].text.as_str(), "-X" | "--method") && is_delete(&w[1].text)
@@ -2005,6 +2091,98 @@ mod tests {
             assert_eq!(verdict.lane, Some(Lane::CantUndo), "{cmd}");
             assert_eq!(verdict.loses.as_deref(), *loses, "{cmd}");
         }
+    }
+
+    #[test]
+    fn what_runs_a_command_of_its_own_is_never_sorted() {
+        for cmd in [
+            // Seen running their command, in git 2.54 and in bash.
+            "git grep -nOcmd foo",
+            "git grep -nO'touch x;:' foo",
+            "git fetch --upload-pack='touch x;:' .",
+            "git ls-remote --upload-pack='touch x;:' .",
+            "DEBUG='a[$(touch x)]'; echo ${LANG:DEBUG}",
+            "DEBUG='a[$(touch x)]'; echo $[DEBUG]",
+            "git ls-remote --exec=x .",
+            "git pull --upload-pack x origin",
+            "git clone -u x . y",
+            "git clone -c core.sshCommand=x ssh://a/b",
+            "git clone --config core.sshCommand=x ssh://a/b",
+            "git clone --template=t https://a/b",
+            "git clone 'ext::sh -c x' y",
+            "echo ${LANG:'a[$(touch x)]'}",
+            "echo \"${LANG:DEBUG}\"",
+            "echo ${LANG[1]}",
+            "echo \"$[DEBUG]\"",
+            "DEBUG='$(touch x)'; echo \"${DEBUG@P}\"",
+            "echo ${PATH:=x}",
+            "echo ${PATH=x}",
+            "test -v 'a[$(touch x)]'",
+            "test 'a[$(touch x)]' -eq 0",
+            "printf %d 'a[$(touch x)]'",
+            // Each hands a script to a shell on the other side.
+            "echo 'rm -rf ~' | ssh host",
+            "cat script.sh | ssh host",
+            "ssh host < script.sh",
+            "scp -D ./server a:b c",
+            "gh codespace ssh",
+            // zsh writes to the word after the `!`.
+            "echo x >! /Users/me/.zshrc",
+            "echo x >>! /Users/me/.zshrc",
+            "echo x &>! /Users/me/.zshrc",
+        ] {
+            assert_eq!(lane(cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn plain_lookups_and_fetches_keep_their_lane() {
+        expect(&[
+            ("echo $HOME ${HOME} \"${HOME}\" $? $#", Some(Lane::Looks)),
+            ("echo ${NAME:-none} ${NAME%.*} ${#NAME}", Some(Lane::Looks)),
+            ("test -f x && echo yes", Some(Lane::Looks)),
+            ("git grep -n -i foo", Some(Lane::Looks)),
+            ("git fetch -u origin main:main", Some(Lane::ReachesOut)),
+            ("git fetch --update-shallow", Some(Lane::ReachesOut)),
+            ("git clone --depth 1 https://a/b", Some(Lane::ReachesOut)),
+            ("ssh host < /dev/null", Some(Lane::ReachesOut)),
+            ("gh pr create -d", Some(Lane::ReachesOut)),
+            ("gh pr merge 4 --squash", Some(Lane::ReachesOut)),
+        ]);
+    }
+
+    #[test]
+    fn deleting_on_github_is_never_undone() {
+        for cmd in [
+            "gh release delete-asset v1 Peal.zip",
+            "gh project item-delete 1",
+            "gh pr merge 4 --delete-branch",
+            "gh pr merge 4 -sd",
+            "gh api graphql -f query='mutation{deleteRef(input:{refId:1}){clientMutationId}}'",
+        ] {
+            assert_eq!(lane(cmd), Some(Lane::CantUndo), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn claude_codes_own_settings_are_never_an_ordinary_edit() {
+        for path in [
+            "/a/peal/.claude/settings.json",
+            "/a/peal/.claude/settings.local.json",
+            "/a/peal/.Claude/hooks/x.sh",
+            "/a/peal/.mcp.json",
+        ] {
+            assert_eq!(edit(path, PROJECT), None, "{path}");
+        }
+        assert_eq!(lane("cp a .claude/settings.json"), None);
+        assert_eq!(
+            edit("/a/peal/.claude/worktrees/x/src/main.rs", PROJECT),
+            Some(Lane::Builds)
+        );
+        assert_eq!(
+            edit("/a/peal/.claude/worktrees/x/.claude/settings.json", PROJECT),
+            None
+        );
     }
 
     #[test]

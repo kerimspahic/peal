@@ -45,7 +45,7 @@ use objc2_app_kit::{
     NSApplicationDidChangeScreenParametersNotification, NSWorkspace,
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue};
-use peal_proto::{APPROVAL_WAIT, Decision, Message, Notify};
+use peal_proto::{APPROVAL_WAIT, CommandDone, CommandStarted, Decision, Message, Notify};
 
 use banner::{Banner, Deduper};
 use claude::{Activity, Hold};
@@ -79,6 +79,8 @@ struct App {
     awake: Option<awake::Assertion>,
     /// Whether Peal last switched lid-closed sleep off.
     lid_applied: bool,
+    /// The terminal a `peal run` last ended in, and when.
+    watched: Option<(String, Instant)>,
     /// Dispatched runs, newest first, as the history file keeps them.
     runs: Vec<dispatch::Run>,
     /// The battery warnings already given this discharge.
@@ -118,6 +120,9 @@ fn main() {
     let mtm = MainThreadMarker::new().expect("peal-agent must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    if let Some(quit) = peal_proto::quit_marker() {
+        let _ = std::fs::remove_file(quit);
+    }
     // A hidden app's windows never show, and `open -j` launches hidden.
     app.unhideWithoutActivation();
 
@@ -133,6 +138,7 @@ fn main() {
         update: None,
         awake: None,
         lid_applied: false,
+        watched: None,
         // A run still open from before a restart can't be stopped or
         // followed any more: it counts as ended.
         runs: dispatch::history()
@@ -161,6 +167,7 @@ fn main() {
         app.store.set_power(power::read());
         app.store.set_lid_floor(app.config.warnings.lid_floor());
         app.store.set_runs(app.runs.clone());
+        dispatch::sweep_logs(&app.runs);
     });
     // A crash or a restart can leave lid-closed sleep off for good; nothing
     // is kept awake yet, so it goes back on. Two runs of sudo: off the main
@@ -688,18 +695,10 @@ pub fn notch_event(event: notch::Event) {
                 mode,
                 worktree,
             }) => {
-                let result = dispatch::start(&folder, &prompt, mode, worktree, dispatch_ended)
-                    .map_err(|err| format!("Couldn't start it: {err}"));
-                with_app(|app| {
-                    if let Ok(run) = &result {
-                        app.runs.insert(0, run.clone());
-                        dispatch::save_history(&app.runs);
-                        app.store.set_runs(app.runs.clone());
-                    }
-                    if let Some(notch) = &mut app.notch {
-                        notch.dispatched(result.map(|_| ()));
-                    }
-                    refresh(app);
+                std::thread::spawn(move || {
+                    let result = dispatch::start(&folder, &prompt, mode, worktree)
+                        .map_err(|err| format!("Couldn't start it: {err}"));
+                    DispatchQueue::main().exec_async(move || dispatched(result));
                 });
             }
             Some(notch::Effect::Run(session, act)) => with_app(|app| {
@@ -792,6 +791,16 @@ pub fn notch_event(event: notch::Event) {
             Some(notch::Effect::ReleaseNotes(version)) => update::open_notes(&version),
             Some(notch::Effect::CheckUpdate) => update::check_now(update_found, update_checked),
             Some(notch::Effect::Quit) => {
+                with_app(|app| {
+                    // It outlives Peal, and the Mac would never sleep again.
+                    if app.lid_applied {
+                        let _ = lid::set(false);
+                    }
+                });
+                // Hooks start Peal when it isn't running: not after this.
+                if let Some(quit) = peal_proto::quit_marker() {
+                    let _ = std::fs::write(quit, "");
+                }
                 let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
                 NSApplication::sharedApplication(mtm).terminate(None);
             }
@@ -885,6 +894,21 @@ fn power_changed() {
             });
             banner.clay = true;
             announce_in(app, banner);
+        }
+        refresh(app);
+    });
+}
+
+fn dispatched(result: Result<(dispatch::Run, std::process::Child), String>) {
+    with_app(|app| {
+        let result = result.map(|(run, child)| {
+            dispatch::follow(run.session.clone(), child, dispatch_ended);
+            app.runs.insert(0, run);
+            dispatch::save_history(&app.runs);
+            app.store.set_runs(app.runs.clone());
+        });
+        if let Some(notch) = &mut app.notch {
+            notch.dispatched(result);
         }
         refresh(app);
     });
@@ -1015,10 +1039,47 @@ fn announce_in(app: &mut App, mut banner: Banner) {
 /// Interrupted with ⌃C: you were there to stop it.
 const INTERRUPTED: i32 = 130;
 
-/// A slow terminal command ended. News only when it ran long enough, isn't
-/// one you live in (an editor, ssh), and its terminal isn't in front.
-fn command_done(app: &mut App, done: peal_proto::CommandDone) {
-    if done.code == INTERRUPTED || !app.config.commands.reports(&done.command, done.seconds) {
+/// How soon the shell hook tells of a `peal run` that has already told.
+const TOLD_TWICE: Duration = Duration::from_secs(3);
+
+/// A terminal command ended: one under `peal run`, or a slow one. That is
+/// news only when it ran long enough and isn't one you live in (an editor,
+/// ssh).
+fn command_done(app: &mut App, done: CommandDone) {
+    if done.watched {
+        app.watched = done.tty.clone().map(|tty| (tty, Instant::now()));
+        return command_news(app, done);
+    }
+    let told = app
+        .watched
+        .as_ref()
+        .is_some_and(|(tty, at)| done.tty.as_ref() == Some(tty) && at.elapsed() < TOLD_TWICE);
+    if !told && app.config.commands.reports(&done.command, done.seconds) {
+        command_news(app, done);
+    }
+}
+
+fn command_started(id: u64, what: CommandStarted) {
+    with_app(|app| {
+        app.store.command_started(id, what, Instant::now());
+        refresh(app);
+    });
+}
+
+/// `None` when `peal run` was ended before its command.
+fn command_ended(id: u64, done: Option<CommandDone>) {
+    with_app(|app| {
+        app.store.command_ended(id);
+        if let Some(done) = done {
+            command_done(app, done);
+        }
+        refresh(app);
+    });
+}
+
+/// Not news while its terminal is in front.
+fn command_news(app: &mut App, done: CommandDone) {
+    if done.code == INTERRUPTED {
         return;
     }
     let front = NSWorkspace::sharedWorkspace()
@@ -1092,6 +1153,16 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 fn on_message(message: Message, connection: socket::Connection) {
     if let Message::Command(done) = message {
         DispatchQueue::main().exec_async(move || with_app(|app| command_done(app, done)));
+        return;
+    }
+    if let Message::Run(what) = message {
+        let id = REQUESTS.fetch_add(1, Ordering::Relaxed);
+        DispatchQueue::main().exec_async(move || command_started(id, what));
+        let done = match connection.next() {
+            Some(Message::Command(done)) => Some(done),
+            _ => None,
+        };
+        DispatchQueue::main().exec_async(move || command_ended(id, done));
         return;
     }
     let prepared = prepare(message);
@@ -1314,7 +1385,7 @@ fn prepare(message: Message) -> Prepared {
             project_dir,
             entrypoint,
         } => (payload, host, project_dir, entrypoint),
-        Message::Command(_) => {
+        Message::Command(_) | Message::Run(_) => {
             return Prepared {
                 session: None,
                 banner: None,

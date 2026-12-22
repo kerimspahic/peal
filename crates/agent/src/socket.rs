@@ -14,7 +14,11 @@ const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 /// The connection a message arrived on. Dropping it closes the connection,
 /// which a waiting CLI reads as "no answer".
-pub struct Connection(UnixStream);
+pub struct Connection {
+    stream: UnixStream,
+    /// Read along with the first line, past its end.
+    ahead: Vec<u8>,
+}
 
 impl Connection {
     pub fn answer(mut self, decision: Decision) {
@@ -22,24 +26,36 @@ impl Connection {
             return;
         };
         line.push(b'\n');
-        let _ = self.0.set_write_timeout(Some(Duration::from_secs(2)));
-        if let Err(err) = self.0.write_all(&line) {
+        let _ = self.stream.set_write_timeout(Some(Duration::from_secs(2)));
+        if let Err(err) = self.stream.write_all(&line) {
             eprintln!("peal-agent: answer not delivered: {err}");
         }
     }
 
-    /// Whether the CLI hung up. It never sends more than its one line, so
+    /// The next message, however long it takes; `None` once the CLI has
+    /// gone.
+    pub fn next(&self) -> Option<Message> {
+        self.stream.set_read_timeout(None).ok()?;
+        let mut line = String::new();
+        BufReader::new(self.ahead.as_slice().chain(&self.stream).take(MAX_LINE))
+            .read_line(&mut line)
+            .ok()?;
+        let envelope: Envelope = serde_json::from_str(&line).ok()?;
+        (envelope.v == PROTOCOL_VERSION).then_some(envelope.message)
+    }
+
+    /// Whether the CLI hung up. A hook never sends more than its one line, so
     /// anything readable is the end of the stream.
     pub fn closed(&self) -> bool {
-        if self.0.set_nonblocking(true).is_err() {
+        if self.stream.set_nonblocking(true).is_err() {
             return false;
         }
-        let closed = match (&self.0).read(&mut [0; 1]) {
+        let closed = match (&self.stream).read(&mut [0; 1]) {
             Ok(0) => true,
             Ok(_) => false,
             Err(err) => err.kind() != io::ErrorKind::WouldBlock,
         };
-        let _ = self.0.set_nonblocking(false);
+        let _ = self.stream.set_nonblocking(false);
         closed
     }
 }
@@ -81,7 +97,8 @@ pub fn listen(on_message: fn(Message, Connection)) -> io::Result<()> {
 fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut line = String::new();
-    if let Err(err) = BufReader::new((&stream).take(MAX_LINE)).read_line(&mut line) {
+    let mut reader = BufReader::new((&stream).take(MAX_LINE));
+    if let Err(err) = reader.read_line(&mut line) {
         eprintln!("peal-agent: read failed: {err}");
         return;
     }
@@ -95,12 +112,64 @@ fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
     }
     match serde_json::from_str::<Envelope>(&line) {
         Ok(envelope) if envelope.v == PROTOCOL_VERSION => {
-            on_message(envelope.message, Connection(stream));
+            let ahead = reader.buffer().to_vec();
+            on_message(envelope.message, Connection { stream, ahead });
         }
         Ok(envelope) => eprintln!(
             "peal-agent: protocol v{} from the CLI, expected v{PROTOCOL_VERSION}",
             envelope.v
         ),
         Err(err) => eprintln!("peal-agent: unreadable message: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A quick command's end can arrive with its start.
+    #[test]
+    fn a_second_message_is_read_however_it_arrives() {
+        use peal_proto::{CommandDone, CommandStarted};
+        let line = |message| serde_json::to_string(&Envelope::new(message)).unwrap() + "\n";
+        let done = || {
+            Message::Command(CommandDone {
+                command: "true".into(),
+                code: 0,
+                seconds: 0.1,
+                cwd: None,
+                tty: None,
+                host: None,
+                watched: true,
+            })
+        };
+        let start = line(Message::Run(CommandStarted {
+            command: "true".into(),
+            cwd: None,
+            tty: None,
+            host: None,
+        }));
+        static NEXT: std::sync::Mutex<Vec<Option<Message>>> = std::sync::Mutex::new(Vec::new());
+        let keep = |_, connection: Connection| NEXT.lock().unwrap().push(connection.next());
+
+        let (mut cli, agent) = UnixStream::pair().unwrap();
+        cli.write_all((start.clone() + &line(done())).as_bytes())
+            .unwrap();
+        read_one(agent, keep);
+
+        let (mut cli, agent) = UnixStream::pair().unwrap();
+        cli.write_all(start.as_bytes()).unwrap();
+        let later = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cli.write_all(line(done()).as_bytes()).unwrap();
+        });
+        read_one(agent, keep);
+        later.join().unwrap();
+
+        let (mut cli, agent) = UnixStream::pair().unwrap();
+        cli.write_all(start.as_bytes()).unwrap();
+        drop(cli);
+        read_one(agent, keep);
+        assert_eq!(*NEXT.lock().unwrap(), [Some(done()), Some(done()), None]);
     }
 }

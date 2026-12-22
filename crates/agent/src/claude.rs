@@ -243,6 +243,8 @@ const WHAT: &[&str] = &[
     "url",
     "pattern",
     "path",
+    "questions",
+    "plan",
 ];
 
 impl Call {
@@ -250,8 +252,21 @@ impl Call {
         self.agent == other.agent && self.same_work(other)
     }
 
+    /// The same request in all it would do, whoever asked: what one Allow
+    /// can answer for. Only the words Claude describes it with may differ.
+    pub fn same_request(&self, other: &Call) -> bool {
+        let rest = |input: &Value| {
+            let mut input = input.clone();
+            if let Some(fields) = input.as_object_mut() {
+                fields.remove("description");
+            }
+            input
+        };
+        self.tool == other.tool && rest(&self.input) == rest(&other.input)
+    }
+
     /// The same tool on the same thing, whichever agent asked.
-    pub fn same_work(&self, other: &Call) -> bool {
+    fn same_work(&self, other: &Call) -> bool {
         if self.tool != other.tool {
             return false;
         }
@@ -600,11 +615,18 @@ fn file_name(path: &str) -> String {
 /// The folder a session belongs to: where it was started, which is the
 /// folder its editor window has open. The payload's `cwd` follows every `cd`
 /// in a Bash call, so it is only the fallback. A session in one of Claude
-/// Code's own worktrees belongs to the repository that holds it.
+/// Code's own worktrees belongs to the repository that holds it, or to the
+/// same folder inside it.
 pub fn session_folder(project_dir: Option<&str>, cwd: &str) -> String {
     let folder = project_dir.unwrap_or(cwd).trim_end_matches('/');
     match folder.find("/.claude/worktrees/") {
-        Some(at) => folder[..at].to_string(),
+        Some(at) => {
+            let inside = project_dir.and_then(|_| {
+                let worktree = &folder[at + "/.claude/worktrees/".len()..];
+                worktree.find('/').map(|slash| &worktree[slash..])
+            });
+            format!("{}{}", &folder[..at], inside.unwrap_or_default())
+        }
         None => folder.to_string(),
     }
 }
@@ -674,6 +696,13 @@ mod tests {
                 root
             ),
             root
+        );
+        assert_eq!(
+            session_folder(
+                Some("/Users/me/Projects/peal/.claude/worktrees/dispatch-1/web"),
+                root
+            ),
+            "/Users/me/Projects/peal/web"
         );
         assert_eq!(
             session_folder(

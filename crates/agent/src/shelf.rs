@@ -36,20 +36,33 @@ pub struct Shelf {
     /// removed. From the settings, not the saved shelf.
     #[serde(skip)]
     limits: crate::config::ShelfConfig,
+    /// The saved shelf was there but couldn't be read, so what it held isn't
+    /// known: nothing in `Shelf/` is swept.
+    #[serde(skip)]
+    unread: bool,
 }
 
 impl Shelf {
     /// The shelf as it was saved, without items whose file has gone.
     pub fn load() -> Self {
-        let mut shelf: Shelf = file()
-            .and_then(|path| fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let mut shelf = file().map(|path| Self::read(&path)).unwrap_or_default();
         if shelf.prune() {
             shelf.save();
         }
         shelf.sweep();
         shelf
+    }
+
+    fn read(path: &Path) -> Self {
+        let unread = Shelf {
+            unread: true,
+            ..Default::default()
+        };
+        match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(unread),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Shelf::default(),
+            Err(_) => unread,
+        }
     }
 
     pub fn save(&self) {
@@ -151,6 +164,9 @@ impl Shelf {
     /// once they're old enough that nothing can still be reading them, or
     /// waiting on a promised file to arrive in them.
     pub fn sweep(&self) {
+        if self.unread {
+            return;
+        }
         let Some(shelf) = support().map(|dir| dir.join("Shelf")) else {
             return;
         };
@@ -385,6 +401,17 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+    }
+
+    #[test]
+    fn a_shelf_that_cant_be_read_is_not_an_empty_one() {
+        let (dir, _) = files(0);
+        let path = dir.0.join("shelf.json");
+        assert!(!Shelf::read(&path).unread, "none saved yet");
+        fs::write(&path, "{").unwrap();
+        assert!(Shelf::read(&path).unread);
+        fs::write(&path, r#"{"items":[],"next":3}"#).unwrap();
+        assert!(!Shelf::read(&path).unread);
     }
 
     #[test]

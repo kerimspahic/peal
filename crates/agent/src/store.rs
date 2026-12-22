@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use peal_proto::APPROVAL_WAIT;
+use peal_proto::{APPROVAL_WAIT, CommandStarted};
 
 use crate::claude::{Activity, Ask, Call, Hold, StepState, Subagent, TodoState};
 use crate::config::Rule;
@@ -26,6 +26,12 @@ const FINISHED_STALE: Duration = Duration::from_secs(10 * 60);
 /// its result does; a session quiet this long is assumed to have died with
 /// its task.
 const BACKGROUND_STALE: Duration = Duration::from_secs(60 * 60);
+/// One agent's calls that arrive this close together were made at once. Any
+/// later one means it moved on: refusing the first in the editor and Claude
+/// thinking of the next take longer.
+const AT_ONCE: Duration = Duration::from_secs(2);
+/// Calls a session is remembered to be in, at most.
+const OPEN_CALLS: usize = 64;
 /// A paused track stays in the notch this long, then leaves it and the panel.
 const PAUSED_STALE: Duration = Duration::from_secs(5 * 60);
 /// Async hooks can land after `SessionEnd`; for this long they don't bring
@@ -167,22 +173,29 @@ impl SessionEvent {
         }
     }
 
-    /// Whether this event means the call the session waits on was answered.
-    fn releases(&self, waiting_on: &Call) -> bool {
+    /// Whether this event means a call the session waits on was answered.
+    /// `began` is when the event's own call did. `turn_over` is a turn that
+    /// ended by itself: background subagents go on, and so do their waits.
+    fn releases(&self, wait: &Wait, began: Instant, turn_over: bool) -> bool {
+        let Some(waiting_on) = &wait.call else {
+            return true;
+        };
+        let at_once = began.saturating_duration_since(wait.since) < AT_ONCE;
         match self.hold {
-            // An agent waits on one call at a time, so its new request
-            // replaces its old one; another agent's waits beside it.
-            Hold::Request { .. } => self
-                .call
-                .as_ref()
-                .is_none_or(|call| call.agent == waiting_on.agent),
-            Hold::Release => true,
+            // An agent asking again has its old answer, unless it made both
+            // calls at once; another agent's request waits beside it.
+            Hold::Request { .. } => self.call.as_ref().is_none_or(|call| {
+                call.agent == waiting_on.agent && (call.same(waiting_on) || !at_once)
+            }),
+            Hold::Release => !turn_over || waiting_on.agent.is_none(),
             Hold::Reminder => false,
-            Hold::ToolStart => self
-                .call
-                .as_ref()
-                .is_some_and(|call| call.agent == waiting_on.agent && !call.same(waiting_on)),
-            Hold::ToolEnd => self.call.as_ref().is_some_and(|call| call.same(waiting_on)),
+            Hold::ToolStart => self.call.as_ref().is_some_and(|call| {
+                call.agent == waiting_on.agent && !call.same(waiting_on) && !at_once
+            }),
+            Hold::ToolEnd => match (&self.tool_use, &wait.tool_use) {
+                (Some(ended), Some(waiting)) => ended == waiting,
+                _ => self.call.as_ref().is_some_and(|call| call.same(waiting_on)),
+            },
         }
     }
 }
@@ -220,9 +233,74 @@ struct Session {
     changed: (usize, usize),
     /// The turn ended because you interrupted it.
     stopped: bool,
+    /// Calls started and not yet ended, by every agent.
+    open: Vec<Open>,
+    /// The main agent's turn is over, and only a background subagent waits.
+    turn_over: bool,
+}
+
+/// A call between its `PreToolUse` and its `PostToolUse`.
+#[derive(Debug, Clone, PartialEq)]
+struct Open {
+    call: Call,
+    id: Option<String>,
+    at: Instant,
 }
 
 impl Session {
+    /// Nothing waits any more: the main agent goes on, or, with its turn
+    /// over, only its subagents do.
+    fn carry_on(&mut self, now: Instant) {
+        self.state = if self.turn_over {
+            SessionState::Finished
+        } else {
+            SessionState::Working
+        };
+        self.turn_over = false;
+        self.since = now;
+    }
+
+    /// Follows which calls are running, and which of them each wait is for.
+    fn track(&mut self, hold: Hold, call: Option<Call>, id: Option<String>, now: Instant) {
+        let Some(call) = call else { return };
+        match hold {
+            Hold::ToolStart => {
+                if let Some(wait) = self.waits.iter_mut().find(|wait| {
+                    wait.tool_use.is_none() && wait.call.as_ref().is_some_and(|w| w.same(&call))
+                }) {
+                    wait.tool_use = id.clone();
+                }
+                self.open.push(Open { call, id, at: now });
+                if self.open.len() > OPEN_CALLS {
+                    self.open.remove(0);
+                }
+            }
+            Hold::ToolEnd => {
+                let ended = self
+                    .open
+                    .iter()
+                    .position(|open| id.is_some() && open.id == id)
+                    .or_else(|| self.open.iter().position(|open| open.call.same(&call)));
+                if let Some(at) = ended {
+                    self.open.remove(at);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The running call a new request is for: the latest like it that no
+    /// other wait has.
+    fn opened(&self, call: &Call) -> Option<&Open> {
+        self.open.iter().rev().find(|open| {
+            open.call.same(call)
+                && !self
+                    .waits
+                    .iter()
+                    .any(|wait| wait.tool_use.is_some() && wait.tool_use == open.id)
+        })
+    }
+
     fn hear(&mut self, heard: Heard, now: Instant) {
         self.model = heard.model.or(self.model.take());
         self.background = heard.background.unwrap_or(self.background);
@@ -265,6 +343,10 @@ impl Session {
 
     fn stale_after(&self) -> Duration {
         match self.state {
+            // A long build sends nothing until it ends.
+            SessionState::Working | SessionState::Finished if !self.open.is_empty() => {
+                BACKGROUND_STALE
+            }
             SessionState::Finished if self.background > 0 => BACKGROUND_STALE,
             state => stale_after(state),
         }
@@ -278,8 +360,20 @@ impl Session {
 
     fn helpers(&self, now: Instant) -> impl Iterator<Item = &Helper> {
         self.subagents
-            .values()
-            .filter(move |helper| now.duration_since(helper.heard) < WORKING_STALE)
+            .iter()
+            .filter(move |(id, helper)| {
+                let in_a_call = self
+                    .open
+                    .iter()
+                    .any(|open| open.call.agent.as_ref() == Some(id));
+                let limit = if in_a_call {
+                    BACKGROUND_STALE
+                } else {
+                    WORKING_STALE
+                };
+                now.duration_since(helper.heard) < limit
+            })
+            .map(|(_, helper)| helper)
     }
 
     /// The wait the row shows and Allow answers: the oldest the notch can
@@ -307,6 +401,10 @@ struct Wait {
     /// A new request is a new decision: an answer meant for an old one
     /// mustn't reach it.
     request: u64,
+    since: Instant,
+    /// The call's `tool_use_id`, from its `PreToolUse`: the request itself
+    /// carries none.
+    tool_use: Option<String>,
 }
 
 impl Wait {
@@ -370,6 +468,10 @@ pub struct SessionRow {
     pub stopped: bool,
     /// Finished since the panel was last open.
     pub unseen: bool,
+    /// Not a session but a terminal command, under `peal run`.
+    pub command: bool,
+    /// That command's terminal.
+    pub tty: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -382,6 +484,18 @@ pub struct Track {
     /// Where playback was when Spotify last said so.
     pub position: Duration,
     pub playing: bool,
+}
+
+impl Track {
+    /// Where playback is `since` after `position` was true.
+    pub fn play_on(&mut self, since: Duration) {
+        if self.playing {
+            self.position += since;
+            if let Some(duration) = self.duration {
+                self.position = self.position.min(duration);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -424,6 +538,8 @@ pub enum Left {
     /// The shelf's tray and how many items are in transit. The notch adds
     /// it: only it holds the shelf.
     Shelf(usize),
+    /// A terminal command under `peal run`.
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,6 +550,8 @@ pub enum Right {
     Claude(Status),
     /// Keep awake's minutes left; `None` when it has no end.
     Awake(Option<u64>),
+    /// Minutes a terminal command has run.
+    Command(u64),
     /// Nothing: only the left wing has something to say.
     Empty,
 }
@@ -577,9 +695,31 @@ pub struct Store {
     /// Wake me: the session whose news alone comes through, and how many
     /// arrivals have been held back meanwhile.
     wake: Option<(String, usize)>,
+    /// Commands under `peal run`, oldest first.
+    commands: Vec<RunningCommand>,
+}
+
+/// A terminal command `peal run` started and is waiting on.
+#[derive(Debug, Clone)]
+struct RunningCommand {
+    id: u64,
+    what: CommandStarted,
+    since: Instant,
 }
 
 impl Store {
+    pub fn command_started(&mut self, id: u64, what: CommandStarted, now: Instant) {
+        self.commands.push(RunningCommand {
+            id,
+            what,
+            since: now,
+        });
+    }
+
+    pub fn command_ended(&mut self, id: u64) {
+        self.commands.retain(|command| command.id != id);
+    }
+
     /// The new request the notch can answer, if the event made one.
     pub fn apply(&mut self, event: SessionEvent, activity: Activity, now: Instant) -> Option<u64> {
         let id = event.id.clone();
@@ -589,10 +729,18 @@ impl Store {
         let changed = event.changed;
         let prompt = event.prompt;
         let plan = event.plan.clone();
+        let (hold, call) = (event.hold, event.call.clone());
         let held = self.apply_state(event, activity, now);
         if let Some(session) = self.sessions.get_mut(&id) {
             // A call that was refused or cut short never reports its end.
-            if prompt || matches!(activity, Activity::Finished | Activity::Stopped) {
+            let turn_ends = prompt || matches!(activity, Activity::Finished | Activity::Stopped);
+            let subagents = &session.subagents;
+            session.open.retain(|open| match &open.call.agent {
+                Some(agent) => subagents.contains_key(agent),
+                None => !turn_ends,
+            });
+            session.track(hold, call, tool_use.clone(), now);
+            if turn_ends {
                 for step in &mut session.trail {
                     if step.state == StepState::Running {
                         step.state = StepState::Done;
@@ -655,6 +803,7 @@ impl Store {
                     session.last_event = now;
                     session.waits.clear();
                     session.subagents.clear();
+                    session.open.clear();
                     session.background = 0;
                 }
                 return None;
@@ -679,6 +828,16 @@ impl Store {
             Activity::Subagent => {
                 if let Some(session) = self.sessions.get_mut(&event.id) {
                     session.last_event = now;
+                    // A subagent that has stopped waits on nothing.
+                    if let Some(Subagent::Stopped(agent)) = &heard.subagent {
+                        let before = session.waits.len();
+                        session.waits.retain(|wait| {
+                            wait.call.as_ref().and_then(|call| call.agent.as_ref()) != Some(agent)
+                        });
+                        if session.waits.len() < before && session.waits.is_empty() {
+                            session.carry_on(now);
+                        }
+                    }
                     session.hear(heard, now);
                 }
                 return None;
@@ -712,16 +871,36 @@ impl Store {
             Hold::Request { answerable: true } => Some(now + APPROVAL_WAIT),
             _ => None,
         };
+        let opened = event
+            .call
+            .as_ref()
+            .and_then(|call| self.sessions.get(&event.id)?.opened(call))
+            .map(|open| (open.id.clone(), open.at));
+        let (tool_use, began) = opened.unwrap_or((None, now));
         if let Some(waiting) = self.sessions.get_mut(&event.id)
             && waiting.state == SessionState::Waiting
             && waiting.waits.iter().any(|wait| wait.call.is_some())
         {
+            // The idle prompt alone ends a turn you interrupted, and its
+            // subagents with it; after a Stop it only repeats that.
+            let turn_over =
+                activity == Activity::Finished && (!event.idle_prompt || waiting.turn_over);
+            // Nor does your next prompt answer what a background one asks.
+            let spares = turn_over || event.prompt && waiting.turn_over;
             waiting
                 .waits
-                .retain(|wait| wait.call.as_ref().is_some_and(|call| !event.releases(call)));
+                .retain(|wait| !event.releases(wait, began, spares));
             if !waiting.waits.is_empty() {
                 let mut held = None;
-                if state == SessionState::Waiting && event.call.is_some() {
+                // A question's own PreToolUse can land after its request.
+                let repeats = event.hold == Hold::ToolStart
+                    && event.call.as_ref().is_some_and(|call| {
+                        waiting
+                            .waits
+                            .iter()
+                            .any(|wait| wait.call.as_ref().is_some_and(|w| w.same(call)))
+                    });
+                if state == SessionState::Waiting && event.call.is_some() && !repeats {
                     self.requests += 1;
                     waiting.waits.push(Wait {
                         call: event.call,
@@ -730,13 +909,27 @@ impl Store {
                         ask: event.ask,
                         approval,
                         request: self.requests,
+                        since: now,
+                        tool_use,
                     });
                     held = approval.map(|_| self.requests);
                 }
+                waiting.turn_over = turn_over || waiting.turn_over && !event.prompt;
                 waiting.last_event = now;
                 waiting.title = event.title.or(waiting.title.take());
                 waiting.hear(heard, now);
                 return held;
+            }
+            // Answered in the editor, for a subagent whose session's own
+            // turn is over.
+            if waiting.turn_over
+                && state == SessionState::Working
+                && event.call.as_ref().is_some_and(|call| call.agent.is_some())
+            {
+                waiting.carry_on(now);
+                waiting.last_event = now;
+                waiting.hear(heard, now);
+                return None;
             }
         }
         let mut previous = self.sessions.remove(&event.id);
@@ -754,6 +947,16 @@ impl Store {
         let stopped = activity == Activity::Stopped
             || state == SessionState::Finished && previous.as_ref().is_some_and(|p| p.stopped);
         let changed = previous.as_ref().map_or((0, 0), |p| p.changed);
+        let open = previous
+            .as_mut()
+            .map(|p| std::mem::take(&mut p.open))
+            .unwrap_or_default();
+        // A background subagent asking after its session's turn ended.
+        let turn_over = state == SessionState::Waiting
+            && event.call.as_ref().is_some_and(|call| call.agent.is_some())
+            && previous
+                .as_ref()
+                .is_some_and(|p| p.turn_over || p.state == SessionState::Finished);
         if interrupted && let Some(previous) = previous.as_mut() {
             previous.subagents.clear();
         }
@@ -792,6 +995,8 @@ impl Store {
                 ask: event.ask,
                 approval,
                 request: self.requests,
+                since: now,
+                tool_use,
             }]
         } else {
             Vec::new()
@@ -822,6 +1027,8 @@ impl Store {
                 guarded,
                 changed,
                 stopped,
+                open,
+                turn_over,
             },
         );
         let session = self.sessions.get_mut(&id).expect("just inserted");
@@ -891,11 +1098,13 @@ impl Store {
         over
     }
 
-    /// Whether the request the session's row shows needs Touch ID to allow.
+    /// Whether the session's newest request, the one an arrival is for, needs
+    /// Touch ID to allow. Its row may still show an older one.
     pub fn needs_touch_id(&self, id: &str, now: Instant) -> bool {
         self.sessions
             .get(id)
-            .and_then(|s| s.front(now))
+            .and_then(|s| s.waits.last())
+            .filter(|wait| wait.approval_left(now).is_some())
             .and_then(|wait| wait.guard.as_ref())
             .is_some_and(|guard| guard.rule == Rule::TouchId)
     }
@@ -986,13 +1195,15 @@ impl Store {
         let Some(session) = self.sessions.get_mut(id) else {
             return;
         };
-        let Some(call) = session
-            .wait(request)
-            .and_then(|wait| wait.call.as_ref())
-            .filter(|call| call.agent.is_none())
-        else {
+        let Some(call) = session.wait(request).and_then(|wait| wait.call.clone()) else {
             return;
         };
+        if let Some(at) = session.open.iter().position(|open| open.call.same(&call)) {
+            session.open.remove(at);
+        }
+        if call.agent.is_some() {
+            return;
+        }
         let (tool, argument) = crate::claude::named(&call.tool, &call.input);
         if let Some(step) = session.trail.iter_mut().find(|step| {
             step.state == StepState::Running && step.tool == tool && step.argument == argument
@@ -1015,8 +1226,7 @@ impl Store {
         session.waits.retain(|wait| wait.request != request);
         session.last_event = now;
         if session.waits.is_empty() {
-            session.state = SessionState::Working;
-            session.since = now;
+            session.carry_on(now);
         }
         true
     }
@@ -1059,11 +1269,23 @@ impl Store {
     /// The wings, each showing one thing. The left, in order: something
     /// needs you, wake me, music, keep awake, then Claude working (the
     /// notch puts the shelf before that). The right: Claude while a session
-    /// is live, else the music's meter, else keep awake's minutes.
+    /// is live, else the music's meter, else keep awake's minutes. A command
+    /// under `peal run` has both when no session or music does: its minutes
+    /// beside keep awake's cup would read as minutes left.
     pub fn model(&self, now: Instant) -> NotchModel {
         let status = self.status(now);
         let music = self.music.as_ref().filter(|m| m.visible(now));
         let awake = self.awake(now);
+        if let Some(command) = self.commands.first()
+            && !status.any()
+            && music.is_none()
+        {
+            let ran = now.duration_since(command.since);
+            return NotchModel::Wings {
+                left: Left::Command,
+                right: Right::Command(ran.as_secs() / 60),
+            };
+        }
         let left = if status.waiting > 0 {
             Some(Left::Claude { needs_you: true })
         } else if self.wake.is_some() && status.any() {
@@ -1325,7 +1547,14 @@ impl Store {
                 stopped: s.stopped,
                 unseen: s.shown_state(now) == SessionState::Finished
                     && self.left.is_none_or(|left| s.since > left),
+                command: false,
+                tty: None,
             })
+            .chain(
+                self.commands
+                    .iter()
+                    .map(|command| command_row(command, now)),
+            )
             .collect();
         let rank = |state| match state {
             SessionState::Waiting => 0,
@@ -1342,12 +1571,7 @@ impl Store {
         });
         let music = self.music.as_ref().filter(|m| m.visible(now)).map(|m| {
             let mut track = m.track.clone();
-            if track.playing {
-                track.position += now.duration_since(m.reported_at);
-                if let Some(duration) = track.duration {
-                    track.position = track.position.min(duration);
-                }
-            }
+            track.play_on(now.duration_since(m.reported_at));
             MusicRow {
                 track,
                 art: m.art.clone(),
@@ -1389,7 +1613,7 @@ impl Store {
     }
 
     /// The largest set of sessions whose answerable request is the same
-    /// tool with the same input, if two or more are. A question or a plan
+    /// tool with all the same input, if two or more are. A question or a plan
     /// needs its own answer, and a request Guard wants Touch ID for gets its
     /// own look, so neither joins one.
     fn alike(&self, rows: &[SessionRow], now: Instant) -> Option<Alike> {
@@ -1410,13 +1634,13 @@ impl Store {
             // Each set is found once, from its first row.
             let earlier = fronts[..at]
                 .iter()
-                .any(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_work(call)));
+                .any(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_request(call)));
             if earlier {
                 continue;
             }
             let group: Vec<_> = fronts[at..]
                 .iter()
-                .filter(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_work(call)))
+                .filter(|(_, other)| other.call.as_ref().is_some_and(|c| c.same_request(call)))
                 .collect();
             if group.len() > best.as_ref().map_or(1, Vec::len) {
                 best = Some(group);
@@ -1473,8 +1697,14 @@ impl Store {
             }
             _ => None,
         };
+        // Each minute a command has run shows in the wings.
+        let commands = self.commands.iter().map(|command| {
+            let ran = now.duration_since(command.since);
+            Duration::from_secs(60) - Duration::from_nanos((ran.as_nanos() % 60_000_000_000) as u64)
+        });
         self.live(now)
             .map(|(_, s)| (s.last_event + s.stale_after()).duration_since(now))
+            .chain(commands)
             .chain(paused)
             .chain(approvals)
             .chain(done)
@@ -1540,6 +1770,47 @@ pub fn session_name(folder: &str, title: Option<&str>, id: &str) -> String {
         Some(title) => format!("{project} · {title}"),
         None if id.is_empty() => project,
         None => format!("{project} · {}", id.chars().take(8).collect::<String>()),
+    }
+}
+
+fn command_row(command: &RunningCommand, now: Instant) -> SessionRow {
+    let folder = command.what.cwd.clone().unwrap_or_default();
+    SessionRow {
+        id: format!("command-{}", command.id),
+        project: if folder.is_empty() {
+            "Terminal".into()
+        } else {
+            project_name(&folder)
+        },
+        title: Some(crate::banner::first_line(&command.what.command)),
+        detail: None,
+        state: SessionState::Working,
+        age: now.duration_since(command.since),
+        host: command.what.host.clone(),
+        in_extension: false,
+        folder,
+        model: None,
+        subagents: 0,
+        background: 0,
+        context: None,
+        approval: None,
+        request: None,
+        waits: 0,
+        guard: None,
+        ask: None,
+        covers: 0,
+        allowed: None,
+        trail: Vec::new(),
+        plan: Vec::new(),
+        run: None,
+        helpers: Vec::new(),
+        mid_turn: false,
+        guarded: Vec::new(),
+        changed: (0, 0),
+        stopped: false,
+        unseen: false,
+        command: true,
+        tty: command.what.tty.clone(),
     }
 }
 
@@ -2395,8 +2666,8 @@ mod tests {
         // Denied in the editor: no PostToolUse, the agent just carries on.
         store.apply(held("b"), Activity::Waiting, t0);
         let next = tool("b", Hold::ToolStart, bash("git status", None));
-        store.apply(next, Activity::Working, t0);
-        assert!(!holds(&store, "b", t0));
+        store.apply(next, Activity::Working, t0 + AT_ONCE);
+        assert!(!holds(&store, "b", t0 + AT_ONCE));
     }
 
     #[test]
@@ -2455,6 +2726,7 @@ mod tests {
             .unwrap();
         // The subagent was denied in the editor and moved on.
         let moved_on = tool("a", Hold::ToolStart, bash("ls", Some("agent-1")));
+        let t0 = t0 + AT_ONCE;
         store.apply(moved_on, Activity::Working, t0);
         assert!(!store.holds("a", sub, t0));
         assert!(store.holds("a", main, t0));
@@ -2466,6 +2738,248 @@ mod tests {
         store.apply(event("a", "/p/peal"), Activity::Working, t0);
         assert!(!store.holds("a", main, t0) && !store.holds("a", again, t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+    }
+
+    fn started(id: &str, call: Option<Call>, tool_use: &str) -> SessionEvent {
+        let running = call
+            .as_ref()
+            .and_then(|call| call.agent.clone())
+            .map(Subagent::Running);
+        SessionEvent {
+            tool_use: Some(tool_use.into()),
+            subagent: running,
+            ..tool(id, Hold::ToolStart, call)
+        }
+    }
+
+    fn ended(id: &str, call: Option<Call>, tool_use: &str) -> SessionEvent {
+        SessionEvent {
+            tool_use: Some(tool_use.into()),
+            ..tool(id, Hold::ToolEnd, call)
+        }
+    }
+
+    #[test]
+    fn calls_one_agent_makes_at_once_wait_beside_each_other() {
+        // The order and gaps of a real Claude Code 2.1.352 session.
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let ask = |command| held_by("a", command, None);
+        store.apply(started("a", bash("one", None), "t1"), Activity::Working, t0);
+        let one = store.apply(ask("one"), Activity::Waiting, at(29)).unwrap();
+        store.apply(
+            started("a", bash("two", None), "t2"),
+            Activity::Working,
+            at(87),
+        );
+        let two = store.apply(ask("two"), Activity::Waiting, at(110)).unwrap();
+        assert!(store.holds("a", one, at(110)) && store.holds("a", two, at(110)));
+        // Its request can come long after its call began: still at once.
+        store.apply(
+            ended("a", bash("one", None), "t1"),
+            Activity::Working,
+            at(4000),
+        );
+        assert!(!store.holds("a", one, at(4000)) && store.holds("a", two, at(4000)));
+        // Refused in the editor, and Claude's next call comes later.
+        store.apply(
+            started("a", bash("three", None), "t3"),
+            Activity::Working,
+            at(9000),
+        );
+        assert!(!store.holds("a", two, at(9000)));
+        assert_eq!(
+            store.panel(at(9000)).sessions[0].state,
+            SessionState::Working
+        );
+    }
+
+    #[test]
+    fn a_calls_end_releases_that_call_and_not_the_next_like_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let edit = |text: &str| {
+            Some(Call {
+                agent: None,
+                tool: "Edit".into(),
+                input: serde_json::json!({ "file_path": "/p/a.rs", "old_string": text }),
+            })
+        };
+        store.apply(started("a", edit("x"), "t1"), Activity::Working, t0);
+        store.apply(started("a", edit("y"), "t2"), Activity::Working, t0);
+        let ask = tool("a", Hold::Request { answerable: true }, edit("y"));
+        let second = store.apply(ask, Activity::Waiting, t0).unwrap();
+        store.apply(ended("a", edit("x"), "t1"), Activity::Working, t0);
+        assert!(store.holds("a", second, t0));
+        store.apply(ended("a", edit("y"), "t2"), Activity::Working, t0);
+        assert!(!store.holds("a", second, t0));
+    }
+
+    #[test]
+    fn a_turns_end_leaves_a_background_subagents_request_waiting() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let ask = || held_by("a", "npm test", Some("g"));
+        let finish = |idle_prompt| SessionEvent {
+            idle_prompt,
+            ..event("a", "/p/peal")
+        };
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        store.apply(
+            started("a", bash("npm test", Some("g")), "t1"),
+            Activity::Working,
+            t0,
+        );
+        let main = store.apply(held("a"), Activity::Waiting, t0).unwrap();
+        let sub = store.apply(ask(), Activity::Waiting, t0).unwrap();
+        store.apply(finish(false), Activity::Finished, t0);
+        assert!(!store.holds("a", main, t0) && store.holds("a", sub, t0));
+        // The idle prompt a minute later says nothing new.
+        store.apply(finish(true), Activity::Finished, t0);
+        assert!(store.holds("a", sub, t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
+        // Answered, only the subagent is left working.
+        assert!(store.answer("a", sub, t0));
+        let row = &store.panel(t0).sessions[0];
+        assert_eq!((row.state, row.mid_turn), (SessionState::Working, false));
+
+        // Asking after the turn ended is the same, and your next prompt
+        // isn't an answer to it.
+        let again = store.apply(ask(), Activity::Waiting, t0).unwrap();
+        let prompt = SessionEvent {
+            prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(prompt, Activity::Working, t0);
+        assert!(store.holds("a", again, t0));
+        assert!(store.answer("a", again, t0));
+        assert!(store.panel(t0).sessions[0].mid_turn);
+    }
+
+    #[test]
+    fn an_interrupt_with_no_stop_takes_every_request_with_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        let sub = store
+            .apply(held_by("a", "npm test", Some("g")), Activity::Waiting, t0)
+            .unwrap();
+        let idle = SessionEvent {
+            idle_prompt: true,
+            ..event("a", "/p/peal")
+        };
+        store.apply(idle, Activity::Finished, t0);
+        assert!(!store.holds("a", sub, t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Finished);
+    }
+
+    #[test]
+    fn a_subagent_that_stops_takes_its_request_with_it() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(event("a", "/p/peal"), Activity::Working, t0);
+        let sub = store
+            .apply(held_by("a", "npm test", Some("g")), Activity::Waiting, t0)
+            .unwrap();
+        store.apply(subagent("g", Subagent::Stopped), Activity::Subagent, t0);
+        assert!(!store.holds("a", sub, t0));
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+    }
+
+    #[test]
+    fn a_long_call_keeps_its_session_and_keep_awake() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(
+            started("a", bash("cargo build", None), "t1"),
+            Activity::Working,
+            t0,
+        );
+        store.keep_awake(Some(KeepAwake::Session("a".into())));
+        let later = t0 + WORKING_STALE * 3;
+        store.prune(later);
+        assert!(store.awake(later).is_some());
+        store.apply(
+            ended("a", bash("cargo build", None), "t1"),
+            Activity::Working,
+            later,
+        );
+        let quiet = later + WORKING_STALE;
+        store.prune(quiet);
+        assert!(store.awake(quiet).is_none());
+        assert!(store.panel(quiet).sessions.is_empty());
+    }
+
+    #[test]
+    fn a_questions_late_pre_tool_use_is_not_a_second_request() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let question = |extra: serde_json::Value| {
+            let mut input = serde_json::json!({ "questions": [{ "question": "Which?" }] });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Some(Call {
+                agent: None,
+                tool: "AskUserQuestion".into(),
+                input,
+            })
+        };
+        let none = serde_json::json!({});
+        let ask = tool(
+            "a",
+            Hold::Request { answerable: true },
+            question(none.clone()),
+        );
+        store.apply(ask, Activity::Waiting, t0);
+        store.apply(started("a", question(none), "t1"), Activity::Waiting, t0);
+        assert_eq!(store.panel(t0).sessions[0].waits, 1);
+        // Answered in the editor: the call ends with the answers added.
+        let answered = question(serde_json::json!({ "answers": { "Which?": "A" } }));
+        store.apply(ended("a", answered, "t1"), Activity::Working, t0);
+        assert_eq!(store.panel(t0).sessions[0].state, SessionState::Working);
+    }
+
+    #[test]
+    fn one_allow_never_covers_what_it_did_not_show() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        let write = |id: &str, content: &str, description: &str| {
+            let call = Call {
+                agent: None,
+                tool: "mcp__x__write_file".into(),
+                input: serde_json::json!({
+                    "path": "README.md", "content": content, "description": description,
+                }),
+            };
+            tool(id, Hold::Request { answerable: true }, Some(call))
+        };
+        store.apply(write("a", "A", "one"), Activity::Waiting, t0);
+        store.apply(write("b", "B", "one"), Activity::Waiting, t0);
+        assert_eq!(store.panel(t0).alike, None);
+        store.apply(write("c", "A", "in other words"), Activity::Waiting, t0);
+        assert_eq!(store.panel(t0).alike.unwrap().members.len(), 2);
+    }
+
+    #[test]
+    fn a_new_request_behind_an_older_one_still_needs_touch_id() {
+        let mut store = Store::default();
+        let t0 = Instant::now();
+        store.apply(held("a"), Activity::Waiting, t0);
+        assert!(!store.needs_touch_id("a", t0));
+        let touch = SessionEvent {
+            guard: Some(GuardNote {
+                lane: Some(Lane::CantUndo),
+                loses: None,
+                rule: Rule::TouchId,
+                always: None,
+            }),
+            ..held_by("a", "rm x", Some("g"))
+        };
+        store.apply(touch, Activity::Waiting, t0);
+        assert!(store.needs_touch_id("a", t0));
     }
 
     #[test]
@@ -2820,6 +3334,42 @@ mod tests {
         store.let_go("a", request("a", &store));
         assert!(!holds(&store, "a", t0));
         assert_eq!(store.panel(t0).sessions[0].state, SessionState::Waiting);
+    }
+
+    #[test]
+    fn a_command_has_a_row_and_the_wings_until_something_else_needs_them() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        store.command_started(
+            7,
+            CommandStarted {
+                command: "cargo build\n--release".into(),
+                cwd: Some("/p/peal".into()),
+                tty: Some("/dev/ttys004".into()),
+                host: Some("com.apple.Terminal".into()),
+            },
+            t0,
+        );
+        // Beside keep awake's cup its minutes would read as minutes left.
+        store.keep_awake(Some(KeepAwake::Always));
+        assert_eq!(store.model(t0), wings(Left::Command, Right::Command(0)));
+        assert_eq!(store.next_expiry(t0), Some(Duration::from_secs(60)));
+        let later = t0 + Duration::from_secs(150);
+        assert_eq!(store.model(later), wings(Left::Command, Right::Command(2)));
+        assert_eq!(store.next_expiry(later), Some(Duration::from_secs(30)));
+
+        let panel = store.panel(later);
+        let row = &panel.sessions[0];
+        assert_eq!((row.project.as_str(), row.command), ("peal", true));
+        assert_eq!(row.title.as_deref(), Some("cargo build"));
+        assert_eq!(row.tty.as_deref(), Some("/dev/ttys004"));
+
+        store.set_track(track("t", true), later);
+        assert_eq!(store.model(later), wings(Left::Art(None), Right::Meter));
+        store.command_ended(7);
+        assert!(store.panel(later).sessions.is_empty());
+        store.clear_music();
+        assert_eq!(store.model(later), wings(Left::Awake, Right::Awake(None)));
     }
 
     #[test]
