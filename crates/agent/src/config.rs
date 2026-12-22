@@ -89,8 +89,8 @@ impl Event {
             Origin::Claude(Kind::Finished) => Event::Finished,
             Origin::Claude(Kind::Subagent) => Event::Helper,
             Origin::Spotify => Event::Track,
-            Origin::Command { passed: true } => Event::CommandPassed,
-            Origin::Command { passed: false } => Event::CommandFailed,
+            Origin::Command { passed: true, .. } => Event::CommandPassed,
+            Origin::Command { passed: false, .. } => Event::CommandFailed,
             Origin::Script => Event::Notify,
             Origin::Peal => Event::Peal,
         }
@@ -893,7 +893,8 @@ impl Config {
             Origin::Claude(_) => self.claude.enabled,
             Origin::Spotify => self.spotify.enabled,
             Origin::Script => self.scripts.enabled,
-            Origin::Command { .. } => self.commands.enabled,
+            // Asked for by name, `peal run` isn't one of the slow commands.
+            Origin::Command { watched, .. } => watched || self.commands.enabled,
             Origin::Peal => true,
         }
     }
@@ -1338,7 +1339,15 @@ mod tests {
             Route::Arrival(Sound::Silent)
         );
         assert_eq!(
-            config.route(Origin::Command { passed: false }, true, false, false),
+            config.route(
+                Origin::Command {
+                    passed: false,
+                    watched: false
+                },
+                true,
+                false,
+                false
+            ),
             Route::Arrival(Sound::Named("Basso"))
         );
 
@@ -1358,7 +1367,15 @@ mod tests {
         ));
         assert_eq!(ruled.route(finished, true, false, false), Route::Nothing);
         assert_eq!(
-            ruled.route(Origin::Command { passed: true }, true, false, false),
+            ruled.route(
+                Origin::Command {
+                    passed: true,
+                    watched: false
+                },
+                true,
+                false,
+                false
+            ),
             Route::Banner(glass)
         );
 

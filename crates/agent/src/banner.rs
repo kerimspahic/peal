@@ -49,9 +49,10 @@ pub enum Origin {
     Spotify,
     /// `peal notify`.
     Script,
-    /// A slow terminal command that ended.
+    /// A terminal command that ended: a slow one, or `watched` by `peal run`.
     Command {
         passed: bool,
+        watched: bool,
     },
     /// Peal's own word about the account, such as usage near a limit: its
     /// own switches decide it, not a source's.
@@ -178,16 +179,13 @@ impl Banner {
     pub fn from_command(done: CommandDone) -> Self {
         let passed = done.code == 0;
         let length = length(Duration::try_from_secs_f64(done.seconds).unwrap_or_default());
-        let command = done
-            .command
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .unwrap_or_default()
-            .to_string();
+        let command = first_line(&done.command);
         Self {
             thread: "command".into(),
-            origin: Origin::Command { passed },
+            origin: Origin::Command {
+                passed,
+                watched: done.watched,
+            },
             title: command,
             subtitle: Some(if passed {
                 format!("Passed · {length}")
@@ -207,6 +205,15 @@ impl Banner {
             passive: false,
         }
     }
+}
+
+pub fn first_line(command: &str) -> String {
+    command
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// `45 s`, `2 min 14 s`, `1 h 3 min`.
@@ -265,18 +272,31 @@ mod tests {
             cwd: Some("/Users/me/Projects/web".into()),
             tty: Some("/dev/ttys004".into()),
             host: Some("com.apple.Terminal".into()),
+            watched: false,
         };
         let passed = Banner::from_command(done(0));
         assert_eq!(passed.title, "cargo build --release");
         assert_eq!(passed.line(), "Passed · 2 min 14 s · web");
-        assert_eq!(passed.origin, Origin::Command { passed: true });
+        assert_eq!(
+            passed.origin,
+            Origin::Command {
+                passed: true,
+                watched: false
+            }
+        );
         assert_eq!(
             passed.activate.and_then(|a| a.tty).as_deref(),
             Some("/dev/ttys004")
         );
         let failed = Banner::from_command(done(2));
         assert_eq!(failed.line(), "Failed · exit 2 · 2 min 14 s · web");
-        assert_eq!(failed.origin, Origin::Command { passed: false });
+        assert_eq!(
+            failed.origin,
+            Origin::Command {
+                passed: false,
+                watched: false
+            }
+        );
         assert!(failed.urgent());
         assert_eq!(length(Duration::from_secs(45)), "45 s");
         assert_eq!(length(Duration::from_secs(300)), "5 min");

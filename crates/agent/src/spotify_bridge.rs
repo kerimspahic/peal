@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::ptr::NonNull;
 use std::thread;
@@ -154,7 +154,7 @@ fn on_playback(playback: Playback) {
     .is_empty();
     thread::spawn(move || {
         let art = spotify_running
-            .then(artwork_url)
+            .then(|| artwork_url(&playback.track_id))
             .flatten()
             .and_then(|url| cached_art(&playback.track_id, &url));
         if let Some(art) = art.clone() {
@@ -170,15 +170,19 @@ fn on_playback(playback: Playback) {
 /// per track change, and the only reason Peal needs Automation permission.
 /// It runs as `osascript` rather than NSAppleScript, which is main-thread
 /// only. It's skipped when Spotify isn't running, because `tell` would launch
-/// it; the script checks again, since Spotify can quit after that check.
-fn artwork_url() -> Option<String> {
+/// it; the script checks again, since Spotify can quit after that check. By
+/// the time it answers another track may be playing, whose art isn't this
+/// one's.
+fn artwork_url(track_id: &str) -> Option<String> {
     let id = spotify::BUNDLE_ID;
     let mut child = Command::new("/usr/bin/osascript")
         .args([
             "-e",
             &format!("if application id \"{id}\" is running then"),
             "-e",
-            &format!("tell application id \"{id}\" to artwork url of current track"),
+            &format!(
+                "tell application id \"{id}\" to (id of current track) & linefeed & (artwork url of current track)"
+            ),
             "-e",
             "end if",
         ])
@@ -193,15 +197,20 @@ fn artwork_url() -> Option<String> {
             Some(_) => return None,
             None if started.elapsed() > ART_TIMEOUT => {
                 let _ = child.kill();
+                let _ = child.wait();
                 return None;
             }
             None => thread::sleep(Duration::from_millis(20)),
         }
     }
-    let mut url = String::new();
-    child.stdout?.read_to_string(&mut url).ok()?;
-    let url = url.trim();
-    (!url.is_empty()).then(|| url.to_string())
+    let mut said = String::new();
+    child.stdout?.read_to_string(&mut said).ok()?;
+    artwork_of(track_id, &said)
+}
+
+fn artwork_of(track_id: &str, said: &str) -> Option<String> {
+    let (playing, url) = said.trim().split_once('\n')?;
+    (playing == track_id && !url.is_empty()).then(|| url.to_string())
 }
 
 /// Play/pause, next and previous from the open player, through the same
@@ -233,5 +242,39 @@ fn cached_art(track_id: &str, url: &str) -> Option<PathBuf> {
     let url = NSURL::URLWithString(&NSString::from_str(url))?;
     let data = NSData::dataWithContentsOfURL(&url)?;
     std::fs::write(&path, data.to_vec()).ok()?;
+    prune_art(&dir);
     Some(path)
+}
+
+/// Covers kept, newest first: one for every track ever played adds up.
+const ART_KEPT: usize = 200;
+
+fn prune_art(dir: &Path) {
+    let mut covers: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|cover| Some((cover.metadata().ok()?.modified().ok()?, cover.path())))
+        .collect();
+    covers.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, cover) in covers.into_iter().skip(ART_KEPT) {
+        let _ = std::fs::remove_file(cover);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_track_asked_for_gets_the_art() {
+        let said = "spotify:track:1\nhttps://i.scdn.co/image/a\n";
+        assert_eq!(
+            artwork_of("spotify:track:1", said).as_deref(),
+            Some("https://i.scdn.co/image/a")
+        );
+        assert_eq!(artwork_of("spotify:track:2", said), None);
+        assert_eq!(artwork_of("spotify:track:1", "spotify:track:1\n"), None);
+        assert_eq!(artwork_of("spotify:track:1", ""), None);
+    }
 }

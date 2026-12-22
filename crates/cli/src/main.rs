@@ -1,4 +1,5 @@
 mod install;
+mod run;
 mod update;
 
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -10,11 +11,12 @@ use std::time::Duration;
 
 use peal_proto::{
     APPROVAL_WAIT, BUNDLE_ID, CommandDone, Decision, Envelope, Message, Notify, PROTOCOL_VERSION,
-    Reply, always_suggestion, socket_path,
+    Reply, always_suggestion, quit_marker, socket_path,
 };
 
 const USAGE: &str = "usage:
   peal notify --title <text> [--source <name>] [--subtitle <text>] [--body <text>]
+  peal run <command> [<arg>...]
   peal hook < hook.json
   peal install-hooks
   peal uninstall-hooks
@@ -54,11 +56,12 @@ fn main() -> ExitCode {
         Some("uninstall-hooks") => report(install::uninstall()),
         Some("install-shell") => report(install::shell()),
         Some("uninstall-shell") => report(install::unshell()),
+        Some("run") => run::run(std::env::args_os().skip(2).collect()),
         // Sent from the shell after a command, in the background: it never
         // starts Peal, and says nothing if Peal isn't running.
         Some("command") => match parse_command(&args[1..]) {
             Ok(done) => {
-                let _ = send_to_running(Message::Command(done));
+                let _ = send_to_running(&Message::Command(done));
                 ExitCode::SUCCESS
             }
             Err(err) => {
@@ -143,18 +146,25 @@ fn parse_command(args: &[String]) -> Result<CommandDone, String> {
         cwd,
         tty,
         host: std::env::var("__CFBundleIdentifier").ok(),
+        watched: false,
     })
 }
 
 /// Only to an agent already running: a shell command finishing must not
 /// start Peal.
-fn send_to_running(message: Message) -> io::Result<()> {
+fn send_to_running(message: &Message) -> io::Result<UnixStream> {
     let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
-    let mut line = serde_json::to_vec(&Envelope::new(message))?;
-    line.push(b'\n');
+    let line = line(message)?;
     let mut stream = UnixStream::connect(path)?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    stream.write_all(&line)
+    stream.write_all(&line)?;
+    Ok(stream)
+}
+
+fn line(message: &Message) -> io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&Envelope::new(message))?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 fn read_hook() -> io::Result<Message> {
@@ -370,8 +380,7 @@ fn decision_output(decision: Decision, payload: &serde_json::Value) -> String {
 
 fn send(message: Message) -> io::Result<UnixStream> {
     let path = socket_path().ok_or_else(|| io::Error::other("HOME is not set"))?;
-    let mut line = serde_json::to_vec(&Envelope::new(message))?;
-    line.push(b'\n');
+    let line = line(&message)?;
     let mut stream = connect(&path)?;
     // An agent that has stopped reading must not hold the hook, and so the
     // Claude Code session, until Claude Code's own timeout.
@@ -383,6 +392,9 @@ fn send(message: Message) -> io::Result<UnixStream> {
 fn connect(path: &Path) -> io::Result<UnixStream> {
     if let Ok(stream) = UnixStream::connect(path) {
         return Ok(stream);
+    }
+    if quit_marker().is_some_and(|quit| quit.exists()) {
+        return Err(io::Error::other("Peal was quit. Open it to start it again"));
     }
     let launched = Command::new("/usr/bin/open")
         .args(["-g", "-b", BUNDLE_ID])

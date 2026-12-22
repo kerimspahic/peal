@@ -387,24 +387,16 @@ pub fn first_selection(model: &PanelModel) -> Option<String> {
         .map(|s| s.id.clone())
 }
 
-/// One row up or down from the selected session. If it has gone, the
-/// keyboard starts again where it would on opening.
-pub fn step(
-    model: &PanelModel,
-    selected: &str,
-    up: bool,
-    limits: Option<PanelConfig>,
-) -> Option<String> {
-    let shown = shown(model, limits);
-    let Some(at) = shown.iter().position(|s| s.id == selected) else {
-        return first_selection(model);
-    };
+/// One row up or down from the selected session among those drawn; `None` if
+/// it isn't one of them.
+pub fn step(rows: &[&str], selected: &str, up: bool) -> Option<String> {
+    let at = rows.iter().position(|id| *id == selected)?;
     let next = if up {
         at.saturating_sub(1)
     } else {
-        (at + 1).min(shown.len() - 1)
+        (at + 1).min(rows.len() - 1)
     };
-    Some(shown[next].id.clone())
+    Some(rows[next].to_string())
 }
 
 fn row(session: &SessionRow) -> RowView {
@@ -432,6 +424,7 @@ fn row(session: &SessionRow) -> RowView {
         ),
         SessionState::Working => (
             match &session.detail {
+                _ if session.command => format!("Running · {age}"),
                 _ if !session.mid_turn && session.background > 0 => {
                     format!("{} in background · {age}", session.background)
                 }
@@ -439,7 +432,7 @@ fn row(session: &SessionRow) -> RowView {
                 Some(detail) => detail.clone(),
                 None => format!("Working · {age}"),
             },
-            if session.mid_turn {
+            if session.mid_turn || session.command {
                 Tone::Green
             } else {
                 Tone::Background
@@ -468,6 +461,12 @@ fn row(session: &SessionRow) -> RowView {
             Group::Finished,
         ),
     };
+    let always = session
+        .guard
+        .as_ref()
+        .filter(|note| note.rule != Rule::TouchId && note.lane != Some(Lane::CantUndo))
+        .filter(|_| session.ask.is_none())
+        .and_then(|note| note.always.clone());
     let plan = (!session.plan.is_empty()).then(|| {
         let done = session
             .plan
@@ -504,9 +503,9 @@ fn row(session: &SessionRow) -> RowView {
             stopped: run.stopped,
             branch: run.branch.clone(),
         }),
-        covers: (session.covers > 0)
-            .then(|| session.guard.as_ref()?.always.clone())
-            .flatten()
+        covers: always
+            .as_ref()
+            .filter(|_| session.covers > 0)
             .map(|rule| match session.covers {
                 1 => format!("Always would also allow 1 other waiting request: {rule}"),
                 n => format!("Always would also allow {n} other waiting requests: {rule}"),
@@ -523,12 +522,7 @@ fn row(session: &SessionRow) -> RowView {
                 }
             }),
         loses: session.guard.as_ref().and_then(|note| note.loses.clone()),
-        always: session
-            .guard
-            .as_ref()
-            .filter(|note| note.rule != Rule::TouchId && note.lane != Some(Lane::CantUndo))
-            .filter(|_| session.ask.is_none())
-            .and_then(|note| note.always.clone()),
+        always,
         approval: session.approval.map(|left| ApprovalView {
             left: if left.as_secs() < 60 {
                 "under a minute left".into()
@@ -978,6 +972,8 @@ mod tests {
             request: None,
             waits: 1,
             guard: None,
+            command: false,
+            tty: None,
         }
     }
 
@@ -993,6 +989,19 @@ mod tests {
         assert_eq!(row.tone, Tone::Clay);
         assert_eq!(row.detail.as_deref(), Some("Bash: git push"));
         assert_eq!(row.open_label, Some("Open in VS Code"));
+    }
+
+    #[test]
+    fn a_terminal_command_reads_as_running() {
+        let mut s = session(SessionState::Working, 130);
+        s.command = true;
+        s.mid_turn = false;
+        s.title = Some("cargo build --release".into());
+        let row = row(&s);
+        assert_eq!(row.status, "Running · 2 min");
+        assert_eq!(row.title, "cargo build --release");
+        assert_eq!((row.group, row.tone), (Group::Working, Tone::Green));
+        assert!(!row.expandable());
     }
 
     #[test]
@@ -1202,31 +1211,15 @@ mod tests {
         );
         assert_eq!(view(&model, at(Tab::Music, Some("held"))).selected, None);
         assert_eq!(first_selection(&PanelModel::default()), None);
-        assert_eq!(
-            step(&model, "plain", false, Some(PanelConfig::default())).as_deref(),
-            Some("held")
-        );
-        assert_eq!(
-            step(&model, "held", false, Some(PanelConfig::default())).as_deref(),
-            Some("held")
-        );
-        assert_eq!(
-            step(&model, "plain", true, Some(PanelConfig::default())).as_deref(),
-            Some("plain")
-        );
-        assert_eq!(
-            step(&model, "gone", true, Some(PanelConfig::default())).as_deref(),
-            Some("held")
-        );
-        assert_eq!(
-            step(
-                &PanelModel::default(),
-                "x",
-                false,
-                Some(PanelConfig::default())
-            ),
-            None
-        );
+        let rows = ["plain", "held"];
+        assert_eq!(step(&rows, "plain", false).as_deref(), Some("held"));
+        assert_eq!(step(&rows, "held", false).as_deref(), Some("held"));
+        assert_eq!(step(&rows, "plain", true).as_deref(), Some("plain"));
+        assert_eq!(step(&rows, "gone", true), None);
+        // The rest ran past the canvas: Return must not answer what the
+        // arrows can't show.
+        assert_eq!(step(&rows[..1], "plain", false).as_deref(), Some("plain"));
+        assert_eq!(step(&[], "plain", false), None);
     }
 
     #[test]

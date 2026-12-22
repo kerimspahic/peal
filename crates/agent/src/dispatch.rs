@@ -3,9 +3,9 @@
 //! notch like any other session, approvals included.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -141,6 +141,25 @@ pub fn save_history(runs: &[Run]) {
     }
 }
 
+/// Deletes the logs of runs the history no longer has. At launch, when no
+/// run is about to write one.
+pub fn sweep_logs(runs: &[Run]) {
+    let Some(logs) = logs() else { return };
+    for log in fs::read_dir(logs).into_iter().flatten().flatten() {
+        let log = log.path();
+        let kept = log
+            .file_stem()
+            .is_some_and(|name| runs.iter().any(|run| name == run.session.as_str()));
+        if !kept && log.extension().is_some_and(|ext| ext == "log") {
+            let _ = fs::remove_file(log);
+        }
+    }
+}
+
+fn logs() -> Option<PathBuf> {
+    Some(crate::cache_dir()?.join("dispatch"))
+}
+
 /// The running dispatches' processes, by session, for Stop.
 static RUNNING: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
 
@@ -176,12 +195,16 @@ fn git(dir: &str, args: &[&str]) -> io::Result<String> {
 
 /// A worktree of the project on a new branch from its current commit,
 /// under `.claude/worktrees`, where Peal already maps sessions back to
-/// their repo. `None` outside a git repository.
+/// their repo. A project inside its repository starts in the same folder of
+/// the worktree, if it's committed there. `None` outside a git repository.
 fn worktree(folder: &str, prompt: &str) -> io::Result<Option<(String, String)>> {
     let Ok(top) = git(folder, &["rev-parse", "--show-toplevel"]) else {
         return Ok(None);
     };
-    let stamp = now();
+    let stamp = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
     let base = branch_for(prompt);
     let branch = match git(&top, &["rev-parse", "--verify", "--quiet", &base]) {
         Ok(_) => format!("{base}-{stamp}"),
@@ -190,45 +213,53 @@ fn worktree(folder: &str, prompt: &str) -> io::Result<Option<(String, String)>> 
     let dir = format!("{top}/.claude/worktrees/dispatch-{stamp}");
     git(&top, &["worktree", "add", "-b", &branch, &dir, "HEAD"])
         .map_err(|err| io::Error::other(format!("no worktree: {err}")))?;
+    let inside = git(folder, &["rev-parse", "--show-prefix"])
+        .map(|prefix| Path::new(&dir).join(prefix.trim_end_matches('/')))
+        .ok()
+        .filter(|inside| inside.is_dir());
     // Keep the worktree out of the project's own `git status`.
     if let Ok(exclude) = git(&top, &["rev-parse", "--git-path", "info/exclude"]) {
-        let exclude = Path::new(&top).join(exclude);
-        let listed = fs::read_to_string(&exclude).unwrap_or_default();
-        if !listed
-            .lines()
-            .any(|line| line.trim() == ".claude/worktrees/")
-        {
-            let _ = fs::write(
-                &exclude,
-                format!(
-                    "{listed}{}.claude/worktrees/\n",
-                    if listed.is_empty() || listed.ends_with('\n') {
-                        ""
-                    } else {
-                        "\n"
-                    }
-                ),
-            );
-        }
+        let _ = exclude_worktrees(&Path::new(&top).join(exclude));
     }
+    let dir = inside.map_or(dir, |inside| inside.to_string_lossy().into_owned());
     Ok(Some((dir, branch)))
 }
 
-/// Starts the session and returns once it's running; `ended` is called on
-/// the main thread when it exits. Its output goes to a log in Peal's cache;
-/// everything worth seeing arrives through the hooks.
-pub fn start(
-    folder: &str,
-    prompt: &str,
-    mode: &str,
-    separate: bool,
-    ended: fn(String),
-) -> io::Result<Run> {
+/// Adds to the file, never rewrites it: its lines are the user's, in
+/// whatever encoding their file names have.
+fn exclude_worktrees(exclude: &Path) -> io::Result<()> {
+    const LINE: &[u8] = b".claude/worktrees/";
+    let listed = fs::read(exclude).unwrap_or_default();
+    if listed
+        .split(|b| *b == b'\n')
+        .any(|line| line.trim_ascii() == LINE)
+    {
+        return Ok(());
+    }
+    if let Some(info) = exclude.parent() {
+        fs::create_dir_all(info)?;
+    }
+    let mut added = Vec::new();
+    if listed.last().is_some_and(|last| *last != b'\n') {
+        added.push(b'\n');
+    }
+    added.extend_from_slice(LINE);
+    added.push(b'\n');
+    File::options()
+        .append(true)
+        .create(true)
+        .open(exclude)?
+        .write_all(&added)
+}
+
+/// Starts the session and returns once it's running, for the caller to
+/// [`follow`]. Off the main thread: adding a worktree checks out the whole
+/// repository. Its output goes to a log in Peal's cache; everything worth
+/// seeing arrives through the hooks.
+pub fn start(folder: &str, prompt: &str, mode: &str, separate: bool) -> io::Result<(Run, Child)> {
     let claude =
         peal_proto::claude().ok_or_else(|| io::Error::other("Claude Code's CLI wasn't found"))?;
-    let logs = crate::cache_dir()
-        .ok_or_else(|| io::Error::other("no cache folder"))?
-        .join("dispatch");
+    let logs = logs().ok_or_else(|| io::Error::other("no cache folder"))?;
     fs::create_dir_all(&logs)?;
     let (dir, branch) = match separate
         .then(|| worktree(folder, prompt))
@@ -242,17 +273,12 @@ pub fn start(
     let log = File::create(logs.join(format!("{session}.log")))?;
     // A login shell, for the PATH the session's own commands will need.
     // The prompt is an argument, never part of the script.
-    let mut child = Command::new("/bin/zsh")
+    let child = Command::new("/bin/zsh")
         .args(["-lc", r#"exec "$0" "$@""#])
         .arg(&claude)
-        .args([
-            "-p",
-            prompt,
-            "--permission-mode",
-            mode,
-            "--session-id",
-            &session,
-        ])
+        .args(["-p", "--permission-mode", mode, "--session-id", &session])
+        // A prompt can start with a dash and still be no option.
+        .args(["--", prompt])
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
@@ -261,15 +287,7 @@ pub fn start(
     if let Ok(mut running) = RUNNING.lock() {
         running.push((session.clone(), child.id()));
     }
-    let id = session.clone();
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        if let Ok(mut running) = RUNNING.lock() {
-            running.retain(|(session, _)| *session != id);
-        }
-        DispatchQueue::main().exec_async(move || ended(id));
-    });
-    Ok(Run {
+    let run = Run {
         session,
         project: crate::claude::session_folder(None, folder),
         dir,
@@ -279,7 +297,20 @@ pub fn start(
         started: now(),
         ended: None,
         stopped: false,
-    })
+    };
+    Ok((run, child))
+}
+
+/// Calls `ended` on the main thread when the run exits. Once the run is in
+/// the history: one that fails at once would otherwise end before it began.
+pub fn follow(session: String, mut child: Child, ended: fn(String)) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        if let Ok(mut running) = RUNNING.lock() {
+            running.retain(|(id, _)| *id != session);
+        }
+        DispatchQueue::main().exec_async(move || ended(session));
+    });
 }
 
 /// Interrupts a running dispatch the way Esc does in the terminal: the
@@ -311,31 +342,36 @@ pub fn continue_in_terminal(run: &Run) -> io::Result<()> {
         quote(&run.session)
     );
     // The command goes in as an argument, so nothing in it is AppleScript.
-    Command::new("/usr/bin/osascript")
-        .args([
-            "-e",
-            "on run argv",
-            "-e",
-            "tell application \"Terminal\"",
-            "-e",
-            "do script (item 1 of argv)",
-            "-e",
-            "activate",
-            "-e",
-            "end tell",
-            "-e",
-            "end run",
-            &command,
-        ])
+    run_aside(Command::new("/usr/bin/osascript").args([
+        "-e",
+        "on run argv",
+        "-e",
+        "tell application \"Terminal\"",
+        "-e",
+        "do script (item 1 of argv)",
+        "-e",
+        "activate",
+        "-e",
+        "end tell",
+        "-e",
+        "end run",
+        &command,
+    ]))
+}
+
+/// Runs it without waiting here, and reaps it once it's done.
+fn run_aside(command: &mut Command) -> io::Result<()> {
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    std::thread::spawn(move || child.wait());
     Ok(())
 }
 
 /// Shows the run's folder, its worktree when it has one, in Finder.
 pub fn reveal(run: &Run) {
-    let _ = Command::new("/usr/bin/open").arg(&run.dir).spawn();
+    let _ = run_aside(Command::new("/usr/bin/open").arg(&run.dir));
 }
 
 #[cfg(test)]
@@ -353,6 +389,50 @@ mod tests {
             "peal/review-what-s-uncommitted"
         );
         assert_eq!(branch_for("¿?"), "peal/dispatch");
+    }
+
+    #[test]
+    fn a_project_inside_its_repository_keeps_its_folder_in_the_worktree() {
+        let repo = std::env::temp_dir().join(format!("peal-worktree-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(repo.join("web")).unwrap();
+        fs::write(repo.join("web/a"), "a").unwrap();
+        let repo = fs::canonicalize(&repo).unwrap();
+        let top = repo.to_str().unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["add", "."],
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "a",
+            ],
+        ] {
+            git(top, args).unwrap();
+        }
+        // Latin-1, as an old file name might be: not UTF-8.
+        let exclude = repo.join(".git/info/exclude");
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, b"caf\xe9").unwrap();
+
+        let (dir, _) = worktree(&format!("{top}/web"), "one").unwrap().unwrap();
+        assert!(dir.ends_with("/web"), "{dir}");
+        assert!(Path::new(&dir).join("a").exists());
+        // Never committed, so the worktree doesn't have it.
+        fs::create_dir_all(repo.join("new")).unwrap();
+        let (dir, _) = worktree(&format!("{top}/new"), "two").unwrap().unwrap();
+        assert!(!dir.ends_with("/new"), "{dir}");
+        assert_eq!(
+            fs::read(&exclude).unwrap(),
+            b"caf\xe9\n.claude/worktrees/\n"
+        );
+        fs::remove_dir_all(repo).unwrap();
     }
 
     #[test]
