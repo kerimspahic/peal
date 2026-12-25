@@ -122,6 +122,18 @@ reopens that app, and VS Code also gets the session's folder so the right window
 comes forward. Command hooks default to a 600 s timeout; `async: true` hooks
 never block the session.
 
+**The Claude desktop app.** Verified 2026-12-25 with app 20.3155 (Claude Code
+2.1.358). Its local Code sessions run the hooks in `~/.claude/settings.json`,
+with `CLAUDE_CODE_ENTRYPOINT=claude-desktop` and the app's bundle ID as
+`__CFBundleIdentifier`. A held approval races the app's prompt as it does the
+editor's: Allow, Deny and an answered question from the notch each closed it.
+A draft that was never sent runs no hook. `claude://code/continue?session=`
+opens a session, but takes the app's own `local_…` ID, which `desktop.rs` looks
+up in the record the app keeps per session
+(`~/Library/Application Support/Claude/claude-code-sessions`).
+`claude://resume?session=` takes Claude Code's ID, but imports a terminal
+session instead of opening the one that's there.
+
 **A held approval races the editor's prompt, and the first answer wins.**
 Verified 2026-11-29 in the terminal (Claude Code 2.1.291), in two runs:
 
@@ -596,6 +608,9 @@ development friction only.
 
 **Spotify's event is undocumented.** It has been stable for years and is widely
 relied on, but it isn't an API. The fallback is polling.
+
+**The desktop app's session link and records are undocumented.** If either
+changes, Open in Claude brings the app forward without picking the session.
 
 **The notch sits in a private SkyLight space.** Swiping between Spaces slides
 even all-Spaces windows out and back, so the notch blinked while the camera stayed

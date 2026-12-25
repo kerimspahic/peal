@@ -12,7 +12,8 @@ written in Rust on AppKit.
 - **Claude Code, at a glance.** Every running session in one place: which are
   working, which have finished, and which are waiting on you. Approve or deny a
   tool call from the notch without switching to the editor. It works the same
-  for the terminal and the VS Code extension, because both run the same hooks.
+  for the terminal, the VS Code extension and the Claude desktop app, because
+  all three run the same hooks.
 - **Now Playing for Spotify.** Spotify's macOS client no longer shows
   track-change notifications. Peal shows the current track's art in the notch,
   opens into a small player on hover, and drops down when the track changes.
@@ -55,12 +56,17 @@ art and a level meter share the left one.
 Hover over the wings and it opens. The Sessions tab lists every session in
 three groups: Needs you, oldest at the top, then Working, then Finished. A permission
 request shows the whole command, and Allow or Deny answers it from here while
-the editor's own prompt stays open; whichever you answer first wins. When
+the session's own prompt stays open; whichever you answer first wins. When
 Claude Code offers a "don't ask again" rule, **Always** allows the call and
 saves that rule to the project, so the same command stops asking. Subagents
 can wait at the same time as the main agent: the row shows the oldest request
 and counts the rest, and answering one brings up the next. Finished sessions
 fold into one-line rows, so a busy day still fits.
+
+Opening a row brings its session back: the window and tab in VS Code, or the
+session itself in the Claude desktop app. From the desktop app, Peal sees the
+Code sessions that run on this Mac. Cloud and SSH sessions run their hooks on
+another machine, and Cowork doesn't read `~/.claude`, so none of those show.
 
 Only a request is drawn as a card; everything else lies flat and lights up
 under the pointer. Each row leads with a mark for its state: a clay dot with a

@@ -104,8 +104,13 @@ Past the phases, each release adds to what's built:
   can run another, and about writes into `.claude` and `.mcp.json`. Starting a
   session no longer freezes the notch, and keeps to the project's folder in a
   worktree. Quit stays quit, and switches lid-closed sleep back on.
+- **0.13:** the Claude desktop app. Its Code sessions on this Mac open from
+  the notch into the session itself (**Open in Claude**), and their requests
+  and questions are answered from the notch like any other. Cloud, SSH and
+  Cowork sessions stay out: their hooks don't run on this Mac or don't read
+  `~/.claude`, and there is no supported way to list them.
 
-Next: **0.13**.
+Next: **0.14**.
 
 ## 0. Skeleton (done)
 
