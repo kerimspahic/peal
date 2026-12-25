@@ -83,8 +83,8 @@ pub struct Banner {
 pub struct Activate {
     pub bundle_id: String,
     pub folder: Option<String>,
-    /// A session in the VS Code extension's own panel, whose tab can be
-    /// brought up by ID once its window is in front.
+    /// A session in the VS Code extension's own panel or the Claude desktop
+    /// app, which can be brought up by ID.
     pub session: Option<String>,
     /// A terminal's device: the tab in Terminal or iTerm that runs it.
     pub tty: Option<String>,
@@ -149,7 +149,7 @@ impl Banner {
         folder: &str,
         session_title: Option<String>,
         host: Option<String>,
-        in_extension: bool,
+        in_app: bool,
     ) -> Self {
         let title = crate::store::session_name(folder, session_title.as_deref(), &alert.session_id);
         Self {
@@ -163,7 +163,7 @@ impl Banner {
             activate: host.map(|bundle_id| Activate {
                 bundle_id,
                 folder: (!folder.is_empty()).then(|| folder.to_string()),
-                session: in_extension.then(|| alert.session_id.clone()),
+                session: in_app.then(|| alert.session_id.clone()),
                 tty: None,
             }),
             passive: false,

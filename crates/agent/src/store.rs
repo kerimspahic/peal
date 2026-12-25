@@ -55,8 +55,9 @@ pub struct SessionEvent {
     /// Where the session was started; see [`crate::claude::session_folder`].
     pub folder: String,
     pub host: Option<String>,
-    /// Started from the VS Code extension's panel, not a terminal.
-    pub in_extension: bool,
+    /// Started from the VS Code extension's panel or the Claude desktop app,
+    /// not a terminal.
+    pub in_app: bool,
     /// Only worked out for the events where it can change; `None` keeps the
     /// last one.
     pub title: Option<String>,
@@ -204,7 +205,7 @@ impl SessionEvent {
 struct Session {
     folder: String,
     host: Option<String>,
-    in_extension: bool,
+    in_app: bool,
     title: Option<String>,
     detail: Option<String>,
     state: SessionState,
@@ -425,7 +426,7 @@ pub struct SessionRow {
     pub state: SessionState,
     pub age: Duration,
     pub host: Option<String>,
-    pub in_extension: bool,
+    pub in_app: bool,
     pub folder: String,
     /// As the API names it, such as `claude-opus-5-5`.
     pub model: Option<String>,
@@ -1009,8 +1010,7 @@ impl Store {
                 host: event
                     .host
                     .or_else(|| previous.as_ref().and_then(|p| p.host.clone())),
-                in_extension: event.in_extension
-                    || previous.as_ref().is_some_and(|p| p.in_extension),
+                in_app: event.in_app || previous.as_ref().is_some_and(|p| p.in_app),
                 title: event.title.or_else(|| previous.and_then(|p| p.title)),
                 detail: event.detail,
                 state,
@@ -1494,7 +1494,7 @@ impl Store {
                 mid_turn: s.state == SessionState::Working,
                 age: now.duration_since(s.since),
                 host: s.host.clone(),
-                in_extension: s.in_extension,
+                in_app: s.in_app,
                 folder: s.folder.clone(),
                 model: s.model.clone(),
                 subagents: s.subagents(now),
@@ -1787,7 +1787,7 @@ fn command_row(command: &RunningCommand, now: Instant) -> SessionRow {
         state: SessionState::Working,
         age: now.duration_since(command.since),
         host: command.what.host.clone(),
-        in_extension: false,
+        in_app: false,
         folder,
         model: None,
         subagents: 0,

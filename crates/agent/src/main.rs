@@ -3,6 +3,7 @@ mod banner;
 mod claude;
 mod compact;
 mod config;
+mod desktop;
 mod dispatch;
 mod guard;
 mod hotkey;
@@ -1135,7 +1136,7 @@ struct Pending {
     notify: Option<Banner>,
     folder: String,
     host: Option<String>,
-    in_extension: bool,
+    in_app: bool,
     /// From the payload, when the user named the session.
     title: Option<String>,
     transcript: Option<String>,
@@ -1270,7 +1271,7 @@ fn on_message(message: Message, connection: socket::Connection) {
                             &pending.folder,
                             title,
                             pending.host,
-                            pending.in_extension,
+                            pending.in_app,
                         );
                         (banner, dedupe, always)
                     }
@@ -1372,7 +1373,7 @@ fn prepare(message: Message) -> Prepared {
                     notify: Some(Banner::from_notify(notify)),
                     folder: String::new(),
                     host: None,
-                    in_extension: false,
+                    in_app: false,
                     title: None,
                     transcript: None,
                     idle: false,
@@ -1397,7 +1398,10 @@ fn prepare(message: Message) -> Prepared {
     let alert = claude::alert(&payload);
     let activity = claude::activity(&payload);
     let id = field("session_id").unwrap_or_default();
-    let in_extension = entrypoint.as_deref() == Some("claude-vscode");
+    let in_app = matches!(
+        entrypoint.as_deref(),
+        Some("claude-vscode" | "claude-desktop")
+    );
 
     // Reading the transcript costs a file read, so only the events where the
     // title can be new or a banner needs it pay for it; tool events reuse the
@@ -1434,7 +1438,7 @@ fn prepare(message: Message) -> Prepared {
             id: id.into(),
             folder: folder.clone(),
             host: host.clone(),
-            in_extension,
+            in_app,
             title: field("session_title").map(String::from),
             detail,
             hold: claude::hold(&payload),
@@ -1488,7 +1492,7 @@ fn prepare(message: Message) -> Prepared {
         notify: None,
         folder,
         host,
-        in_extension,
+        in_app,
         title: field("session_title").map(String::from),
         transcript: field("transcript_path").map(String::from),
         idle: field("notification_type") == Some("idle_prompt"),
