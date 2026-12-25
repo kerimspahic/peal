@@ -2574,7 +2574,7 @@ impl Notch {
                 return Some(Effect::Activate(Activate {
                     bundle_id: row.host?,
                     folder: Some(row.folder),
-                    session: row.in_extension.then_some(row.id),
+                    session: row.in_app.then_some(row.id),
                     tty: row.tty,
                 }));
             }
@@ -6046,7 +6046,7 @@ impl Notch {
             rect(0.0, top, width, 18.0),
         ));
         for line in [
-            "Start Claude Code in a terminal or VS Code and it appears here.",
+            "Start Claude Code in a terminal, VS Code or the Claude app and it appears here.",
             "Or start one from here.",
         ] {
             top -= if line.starts_with("Or") {
@@ -6676,7 +6676,7 @@ impl Notch {
         );
         ask_box.addSubview(&ring);
         let text = if cut {
-            format!("{} · too long to show, allow in the editor", approval.left)
+            format!("{} · too long to show, allow in the session", approval.left)
         } else {
             approval.left.clone()
         };
@@ -6878,7 +6878,7 @@ impl Notch {
                     rect(8.0, b + 7.0, 14.0, 14.0),
                 ));
                 let hint = match (questions.len(), question.multi) {
-                    (1, false) => format!("{} · or answer in the editor", approval.left),
+                    (1, false) => format!("{} · or answer in the session", approval.left),
                     (1, true) => format!("{} · pick any, then send", approval.left),
                     (n, multi) => {
                         let mut hint = format!("{} of {n}", state.step + 1);
@@ -6960,7 +6960,7 @@ impl Notch {
                         sel!(keepPlanning:),
                         None,
                         p.secondary,
-                        "Send it back to plan more. Say what to change in the editor.",
+                        "Send it back to plan more. Say what to change in the session.",
                     ),
                 ];
                 // Keep planning is safe whatever the plan says; approve only
@@ -7783,9 +7783,9 @@ impl Notch {
             (
                 Switch::Claude,
                 "Claude Code",
-                "Terminal and VS Code",
+                "Terminal, VS Code, desktop",
                 self.claude_glyph.clone(),
-                "Sessions in any terminal or VS Code: their requests, questions and plans.",
+                "Sessions in any terminal, VS Code or the Claude desktop app: their requests, questions and plans.",
             ),
             (
                 Switch::Spotify,
@@ -8353,9 +8353,9 @@ impl Notch {
                 vec![
                     (
                         "Allow and Deny here",
-                        "The editor's prompt stays up too",
+                        "The session's own prompt stays up too",
                         switch(Switch::ApproveFromNotch, "Allow and Deny here"),
-                        "Requests can be answered from the notch. Whichever answer comes first, here or in the editor, wins.",
+                        "Requests can be answered from the notch. Whichever answer comes first, here or in the session, wins.",
                     ),
                     (
                         "Quiet when it's in front",

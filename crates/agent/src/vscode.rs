@@ -248,7 +248,7 @@ fn file_path(uri: &str) -> Option<PathBuf> {
 }
 
 /// Claude Code's session IDs are UUIDs; nothing else goes into a link.
-fn is_session_id(id: &str) -> bool {
+pub fn is_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 

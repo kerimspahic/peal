@@ -180,8 +180,9 @@ pub fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
 
 /// Brings the session's app forward. In VS Code that's the session's own
 /// window, which takes macOS to its Space, then, for a session in the
-/// extension's panel, its tab. Off the main thread: it reads VS Code's state
-/// and waits for the window before asking for the tab.
+/// extension's panel, its tab. In the Claude desktop app it's the session.
+/// Off the main thread: it reads those apps' state, and waits for VS Code's
+/// window before asking for the tab.
 pub fn activate(target: &Activate) {
     let target = target.clone();
     std::thread::spawn(move || {
@@ -197,6 +198,14 @@ pub fn activate(target: &Activate) {
         if let Some(tty) = &target.tty
             && select_tab(&target.bundle_id, tty)
         {
+            return;
+        }
+        if target.bundle_id == crate::desktop::BUNDLE_ID {
+            let link = target
+                .session
+                .as_deref()
+                .and_then(crate::desktop::session_link);
+            open(link.as_deref());
             return;
         }
         // Terminals would open a new window for a folder, so they're only

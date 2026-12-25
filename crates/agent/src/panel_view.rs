@@ -742,6 +742,7 @@ pub fn model_name(id: &str) -> String {
 fn open_label(bundle_id: &str) -> &'static str {
     match bundle_id {
         "com.microsoft.VSCode" | "com.microsoft.VSCodeInsiders" => "Open in VS Code",
+        crate::desktop::BUNDLE_ID => "Open in Claude",
         "com.apple.Terminal" => "Open Terminal",
         "com.googlecode.iterm2" => "Open iTerm",
         _ => "Open",
@@ -950,7 +951,7 @@ mod tests {
             state,
             age: Duration::from_secs(age_secs),
             host: Some("com.microsoft.VSCode".into()),
-            in_extension: false,
+            in_app: false,
             folder: "/p/peal".into(),
             model: Some("claude-opus-5-5".into()),
             subagents: 0,
@@ -1068,6 +1069,8 @@ mod tests {
         let row = row(&s);
         assert_eq!(row.title, "a");
         assert_eq!(row.open_label, Some("Open"));
+        s.host = Some("com.anthropic.claudefordesktop".into());
+        assert_eq!(self::row(&s).open_label, Some("Open in Claude"));
     }
 
     #[test]
