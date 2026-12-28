@@ -132,6 +132,12 @@ impl Event {
             seconds: Some(seconds),
             sound: Some(sound.into()),
             through_quiet_hours: Some(through),
+            seconds_to_answer: match self {
+                Event::Approval => Some(10.0),
+                // More to read, and choices to weigh.
+                Event::Question => Some(15.0),
+                _ => None,
+            },
         }
     }
 }
@@ -160,6 +166,9 @@ pub struct EventRule {
     /// How long a drop-down stays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds: Option<f64>,
+    /// How long it stays when the notch can answer it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds_to_answer: Option<f64>,
     /// A system sound by name, or "None".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sound: Option<String>,
@@ -171,6 +180,7 @@ impl EventRule {
     fn fill(&mut self, from: EventRule) {
         self.show = self.show.or(from.show);
         self.seconds = self.seconds.or(from.seconds);
+        self.seconds_to_answer = self.seconds_to_answer.or(from.seconds_to_answer);
         self.through_quiet_hours = self.through_quiet_hours.or(from.through_quiet_hours);
         if self.sound.is_none() {
             self.sound = from.sound;
@@ -212,6 +222,8 @@ impl Default for Rules {
 
 /// The lengths Settings offers; the file takes any.
 pub const RULE_SECONDS: [f64; 5] = [1.0, 2.0, 4.0, 6.0, 8.0];
+/// The same, for a request with its buttons: time to read it first.
+pub const ANSWER_SECONDS: [f64; 6] = [5.0, 8.0, 10.0, 15.0, 20.0, 30.0];
 
 impl Rules {
     pub fn get(&self, event: Event) -> &EventRule {
@@ -259,6 +271,13 @@ impl Rules {
         clamp_seconds(self.get(event).seconds)
             .or(event.default_rule().seconds)
             .unwrap_or(4.0)
+    }
+
+    /// `seconds`, for a request with its buttons.
+    pub fn seconds_to_answer(&self, event: Event) -> f64 {
+        clamp_seconds(self.get(event).seconds_to_answer)
+            .or(event.default_rule().seconds_to_answer)
+            .unwrap_or(10.0)
     }
 
     pub fn sound_name(&self, event: Event) -> String {
@@ -357,6 +376,11 @@ impl Config {
         let seconds = clamp_seconds(self.arrivals.pill_seconds.filter(|_| pill))
             .unwrap_or_else(|| self.rules.seconds(event));
         std::time::Duration::from_secs_f64(seconds)
+    }
+
+    /// Whether an event drops down with its buttons, where there's a notch.
+    pub fn answers(&self, event: Event) -> bool {
+        matches!(event, Event::Approval | Event::Question) && self.claude.approve_from_notch
     }
 }
 
@@ -813,6 +837,7 @@ pub enum Change {
 pub enum RuleChange {
     Show(Show),
     Seconds(f64),
+    SecondsToAnswer(f64),
     Sound(String),
     ThroughQuietHours(bool),
 }
@@ -863,6 +888,7 @@ impl Config {
                 match cell {
                     RuleChange::Show(show) => rule.show = Some(show),
                     RuleChange::Seconds(s) => rule.seconds = Some(s),
+                    RuleChange::SecondsToAnswer(s) => rule.seconds_to_answer = Some(s),
                     RuleChange::Sound(name) => rule.sound = Some(name),
                     RuleChange::ThroughQuietHours(on) => rule.through_quiet_hours = Some(on),
                 }
@@ -1092,8 +1118,8 @@ pub fn save(config: &Config, path: &Path) -> io::Result<()> {
     {
         let kept = path.with_extension("json.invalid");
         std::fs::copy(&path, &kept)?;
-        eprintln!(
-            "peal-agent: {} didn't parse; kept as {}",
+        peal_proto::log!(
+            "{} didn't parse; kept as {}",
             path.display(),
             kept.display()
         );
@@ -1290,6 +1316,10 @@ mod tests {
         let rules = &config.rules;
         assert_eq!(rules.sound(Event::Approval), Sound::Named("Hero"));
         assert_eq!(rules.seconds(Event::Approval), 4.0);
+        // A file from before requests came with their buttons.
+        assert_eq!(rules.seconds_to_answer(Event::Approval), 10.0);
+        assert_eq!(config.rules.approval.seconds_to_answer, Some(10.0));
+        assert_eq!(config.rules.finished.seconds_to_answer, None);
         assert!(rules.through_quiet_hours(Event::Approval));
         assert_eq!(rules.show(Event::Finished), Show::Banner);
         assert_eq!(rules.seconds(Event::Finished), 0.5);

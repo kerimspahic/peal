@@ -36,7 +36,7 @@ static SPACE: OnceLock<Option<Space>> = OnceLock::new();
 /// the life of the process, since the notch is rebuilt when displays change.
 pub fn pin(window: &NSWindow) {
     let Some(space) = SPACE.get_or_init(create).as_ref() else {
-        eprintln!("peal-agent: no SkyLight spaces; the notch will blink on Space switches");
+        peal_proto::log!("no SkyLight spaces; the notch will blink on Space switches");
         return;
     };
     let windows = NSArray::from_retained_slice(&[NSNumber::new_isize(window.windowNumber())]);

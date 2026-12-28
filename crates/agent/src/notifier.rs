@@ -61,13 +61,13 @@ pub fn start() {
 
     let on_answer = RcBlock::new(|granted: Bool, error: *mut NSError| {
         if granted.as_bool() {
-            eprintln!("peal-agent: banners allowed");
+            peal_proto::log!("banners allowed");
             return;
         }
         let reason = unsafe { error.as_ref() }
             .map(|e| e.localizedDescription().to_string())
             .unwrap_or_else(|| "turned off in System Settings › Notifications".into());
-        eprintln!("peal-agent: banners are not allowed: {reason}");
+        peal_proto::log!("banners are not allowed: {reason}");
     });
     center.requestAuthorizationWithOptions_completionHandler(
         UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
@@ -130,10 +130,7 @@ pub fn post(banner: &Banner) {
     let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
     let on_added = RcBlock::new(|error: *mut NSError| {
         if let Some(error) = unsafe { error.as_ref() } {
-            eprintln!(
-                "peal-agent: banner not posted: {}",
-                error.localizedDescription()
-            );
+            peal_proto::log!("banner not posted: {}", error.localizedDescription());
         }
     });
     UNUserNotificationCenter::currentNotificationCenter()
@@ -157,12 +154,7 @@ fn attachment(source: &Path) -> Option<Retained<UNNotificationAttachment>> {
             None,
         )
     }
-    .inspect_err(|e| {
-        eprintln!(
-            "peal-agent: attachment failed: {}",
-            e.localizedDescription()
-        )
-    })
+    .inspect_err(|e| peal_proto::log!("attachment failed: {}", e.localizedDescription()))
     .ok()
 }
 
@@ -184,6 +176,11 @@ pub fn string_for(info: &NSDictionary, key: &str) -> Option<String> {
 /// Off the main thread: it reads those apps' state, and waits for VS Code's
 /// window before asking for the tab.
 pub fn activate(target: &Activate) {
+    peal_proto::log!(
+        "open {}, session {}",
+        target.bundle_id,
+        target.session.as_deref().map_or("none", crate::short)
+    );
     let target = target.clone();
     std::thread::spawn(move || {
         let open = |what: Option<&str>| {
@@ -192,7 +189,7 @@ pub fn activate(target: &Activate) {
                 .args(what)
                 .status();
             if let Err(err) = status {
-                eprintln!("peal-agent: could not open {}: {err}", target.bundle_id);
+                peal_proto::log!("could not open {}: {err}", target.bundle_id);
             }
         };
         if let Some(tty) = &target.tty

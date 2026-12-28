@@ -247,6 +247,11 @@ impl Deduper {
         self.last.insert(thread.to_string(), now);
         true
     }
+
+    /// You answered: whatever the thread says next is news.
+    pub fn forget(&mut self, thread: &str) {
+        self.last.remove(thread);
+    }
 }
 
 #[cfg(test)]
@@ -390,5 +395,7 @@ mod tests {
         assert!(dedupe.admit("claude-a", false, t0 + Duration::from_secs(4)));
         assert!(dedupe.admit("claude-a", true, t0 + Duration::from_secs(5)));
         assert!(!dedupe.admit("claude-a", false, t0 + Duration::from_secs(6)));
+        dedupe.forget("claude-a");
+        assert!(dedupe.admit("claude-a", false, t0 + Duration::from_secs(6)));
     }
 }

@@ -118,6 +118,17 @@ fn with_app(f: impl FnOnce(&mut App)) {
 }
 
 fn main() {
+    peal_proto::log!(
+        "started {}, pid {}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+    // Where, not what: a panic's message can quote a prompt or a command.
+    std::panic::set_hook(Box::new(|panic| {
+        if let Some(at) = panic.location() {
+            peal_proto::log!("panicked at {at}");
+        }
+    }));
     let mtm = MainThreadMarker::new().expect("peal-agent must start on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -196,7 +207,7 @@ fn main() {
         with_app(|app| {
             build_surfaces(app, mtm);
             if app.notch.is_none() {
-                eprintln!("peal-agent: no screen with a notch");
+                peal_proto::log!("no screen with a notch");
             }
             refresh(app);
             note_version(app);
@@ -211,7 +222,7 @@ fn main() {
     login::register_if_installed();
     update::watch(update_found);
     if let Err(err) = socket::listen(on_message) {
-        eprintln!("peal-agent: {err}");
+        peal_proto::log!("{err}");
         std::process::exit(1);
     }
     app.run();
@@ -298,7 +309,7 @@ fn note_version(app: &mut App) {
 fn load_config() -> Option<Config> {
     let path = config::path()?;
     config::load(&path)
-        .inspect_err(|err| eprintln!("peal-agent: {} not read: {err}", path.display()))
+        .inspect_err(|err| peal_proto::log!("{} not read: {err}", path.display()))
         .ok()
 }
 
@@ -316,7 +327,7 @@ fn launch_config() -> Config {
             config
         }
         Err(err) => {
-            eprintln!("peal-agent: {} not read: {err}", path.display());
+            peal_proto::log!("{} not read: {err}", path.display());
             Config::default()
         }
     }
@@ -349,6 +360,7 @@ fn set_config(app: &mut App, config: Config) {
     if !config.claude.approve_from_notch {
         app.store.let_go_all();
     }
+    peal_proto::log!("settings changed");
     hotkey::register(&config.shortcuts);
     app.store.set_lid_floor(config.warnings.lid_floor());
     app.config = config;
@@ -370,7 +382,7 @@ fn save_config(config: &Config) {
         return;
     };
     if let Err(err) = config::save(config, &path) {
-        eprintln!("peal-agent: {} not saved: {err}", path.display());
+        peal_proto::log!("{} not saved: {err}", path.display());
     }
 }
 
@@ -382,8 +394,12 @@ fn reveal_config(config: &Config) {
     if !path.exists() {
         save_config(config);
     }
-    // Off the main thread: `open` can take a while, and the notch must not
-    // freeze for it.
+    reveal(path);
+}
+
+/// Off the main thread: `open` can take a while, and the notch must not
+/// freeze for it.
+fn reveal(path: PathBuf) {
     std::thread::spawn(move || {
         let _ = std::process::Command::new("/usr/bin/open")
             .arg("-R")
@@ -553,8 +569,16 @@ fn refresh(app: &mut App) {
     app.store.wake_over(now);
     // The store decides what is still held; a hook it let go of, answered
     // elsewhere, timed out or ended, is released here and nowhere else.
-    app.held
-        .retain(|(id, request), _| app.store.holds(id, *request, now));
+    app.held.retain(|(id, request), _| {
+        let holds = app.store.holds(id, *request, now);
+        if !holds {
+            peal_proto::log!(
+                "request {request} let go: answered in its session, timed out or ended, session {}",
+                short(id)
+            );
+        }
+        holds
+    });
     // Keeping awake for a set time is for using the Mac, so the screen stays
     // on; until a session finishes is for leaving it, so only the Mac does.
     let display = app.store.awake(now).map(|awake| {
@@ -583,7 +607,7 @@ fn refresh(app: &mut App) {
                 .filter(|_| app.config.claude.enabled)
                 .map(|usage| usage::view(&usage, usage::Clock::local(), app.usage_trouble));
             notch.render(&app.store.model(now), &panel);
-            notch.is_open()
+            notch.shows_ages()
         }
         None => false,
     };
@@ -673,6 +697,8 @@ pub fn notch_event(event: notch::Event) {
                     touch_id::confirm("allow what Claude Code asked for", move |ok| {
                         if ok {
                             with_app(|app| answer(app, &session, request, decision));
+                        } else {
+                            peal_proto::log!("request {request}: Touch ID not given");
                         }
                     });
                 } else {
@@ -776,6 +802,11 @@ pub fn notch_event(event: notch::Event) {
                 refresh(app);
             }),
             Some(notch::Effect::RevealConfig) => with_app(|app| reveal_config(&app.config)),
+            Some(notch::Effect::RevealLog) => {
+                if let Some(path) = peal_proto::log::path() {
+                    reveal(path);
+                }
+            }
             Some(notch::Effect::Wake(session)) => with_app(|app| {
                 app.store.set_wake(session);
                 refresh(app);
@@ -798,6 +829,7 @@ pub fn notch_event(event: notch::Event) {
                         let _ = lid::set(false);
                     }
                 });
+                peal_proto::log!("quit by hand");
                 // Hooks start Peal when it isn't running: not after this.
                 if let Some(quit) = peal_proto::quit_marker() {
                     let _ = std::fs::write(quit, "");
@@ -814,8 +846,21 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
     let now = Instant::now();
     // A click on a request answered meanwhile saves no rule.
     if !app.store.holds(session, request, now) {
+        peal_proto::log!("request {request}: answered too late");
         return;
     }
+    peal_proto::log!(
+        "request {request} answered {}, session {}",
+        match decision {
+            Decision::Allow => "Allow",
+            Decision::AllowAlways => "Always",
+            Decision::Deny => "Deny",
+            Decision::Answer(_) => "a question",
+            Decision::AllowAcceptEdits => "Approve, accept edits",
+            Decision::KeepPlanning => "Keep planning",
+        },
+        short(session)
+    );
     // Before the answer, which takes the wait the rule is read from.
     if decision == Decision::AllowAlways {
         app.store.note_always(session, request, now);
@@ -827,6 +872,7 @@ fn answer(app: &mut App, session: &str, request: u64, decision: Decision) {
     if let Some((_, sender)) = app.held.remove(&(session.to_string(), request)) {
         let _ = sender.send(decision);
     }
+    app.deduper.forget(&format!("claude-{session}"));
     refresh(app);
 }
 
@@ -940,6 +986,7 @@ fn hook_gone(session: String, request: u64) {
             .find(|((id, _), (connection, _))| *id == session && *connection == request)
             .map(|((_, held), _)| *held);
         if let Some(held) = gone {
+            peal_proto::log!("request {held}: its hook went away");
             app.store.let_go(&session, held);
             refresh(app);
         }
@@ -991,6 +1038,7 @@ fn announce_in(app: &mut App, mut banner: Banner) {
     let touch_id = banner.origin == banner::Origin::Claude(claude::Kind::Approval)
         && session.is_some_and(|id| app.store.needs_touch_id(id, Instant::now()));
     if app.config.enabled(banner.origin) && !touch_id && app.store.hush(session) {
+        peal_proto::log!("alert {:?} held back by wake me", banner.origin);
         refresh(app);
         return;
     }
@@ -1007,10 +1055,17 @@ fn announce_in(app: &mut App, mut banner: Banner) {
         .config
         .quiet_hours
         .active(usage::Clock::local().minute_of_day());
-    match app
+    let route = app
         .config
-        .route(banner.origin, surfaces.any(), in_front, quiet)
-    {
+        .route(banner.origin, surfaces.any(), in_front, quiet);
+    peal_proto::log!(
+        "alert {:?}, session {}: {route:?}{}{}",
+        banner.origin,
+        session.map_or("none", short),
+        if in_front { ", its app in front" } else { "" },
+        if quiet { ", quiet hours" } else { "" }
+    );
+    match route {
         Route::Arrival(sound) => {
             notch::play(sound);
             notch::speak(&banner);
@@ -1146,6 +1201,32 @@ struct Pending {
 
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
+/// Enough of a session's ID to follow it through the log.
+fn short(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn log_hook(message: &Message) {
+    let Message::Hook {
+        payload,
+        host,
+        entrypoint,
+        ..
+    } = message
+    else {
+        return;
+    };
+    let field = |key: &str| payload[key].as_str().unwrap_or("-");
+    peal_proto::log!(
+        "hook {}, session {}, tool {}, from {} in {}",
+        field("hook_event_name"),
+        short(field("session_id")),
+        field("tool_name"),
+        entrypoint.as_deref().unwrap_or("-"),
+        host.as_deref().unwrap_or("-")
+    );
+}
+
 /// Runs on the connection's thread. The state change goes to the main
 /// thread at once, so a slow transcript read never lets a later event
 /// overtake this one; the title follows, then the banner that shows it. A
@@ -1166,6 +1247,7 @@ fn on_message(message: Message, connection: socket::Connection) {
         DispatchQueue::main().exec_async(move || command_ended(id, done));
         return;
     }
+    log_hook(&message);
     let prepared = prepare(message);
     let request = REQUESTS.fetch_add(1, Ordering::Relaxed);
     let session_id = prepared.session.as_ref().map(|(event, _)| event.id.clone());
@@ -1229,6 +1311,11 @@ fn on_message(message: Message, connection: socket::Connection) {
                     .is_some_and(|note| note.rule == config::Rule::Allow);
                 let id = event.id.clone();
                 if let Some(held) = app.store.apply(event, activity, now) {
+                    peal_proto::log!(
+                        "request {held} held{}, session {}",
+                        if allow_now { ", Guard allows it" } else { "" },
+                        short(&id)
+                    );
                     app.held.insert((id.clone(), held), (request, answer));
                     // Guard allows this lane unasked: no drop-down, no sound.
                     if allow_now {
@@ -1279,6 +1366,8 @@ fn on_message(message: Message, connection: socket::Connection) {
                 };
                 if !dedupe || app.deduper.admit(&banner.thread, always, Instant::now()) {
                     announce_in(app, banner);
+                } else {
+                    peal_proto::log!("alert {:?} is a repeat", banner.origin);
                 }
             });
         });

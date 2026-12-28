@@ -1,6 +1,8 @@
 //! Messages from the `peal` CLI to `peal-agent`: one JSON [`Envelope`] per line
 //! over the Unix socket at [`socket_path`].
 
+pub mod log;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -185,6 +187,37 @@ pub fn socket_path() -> Option<PathBuf> {
 /// removes it as it starts, however it was started.
 pub fn quit_marker() -> Option<PathBuf> {
     Some(socket_path()?.with_file_name("quit"))
+}
+
+#[repr(C)]
+struct Tm {
+    sec: i32,
+    min: i32,
+    hour: i32,
+    mday: i32,
+    mon: i32,
+    year: i32,
+    wday: i32,
+    yday: i32,
+    isdst: i32,
+    gmtoff: std::ffi::c_long,
+    zone: *const std::ffi::c_char,
+}
+
+unsafe extern "C" {
+    fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
+}
+
+/// The local zone's offset from UTC at that moment, summer time included.
+pub fn local_offset(at: i64) -> i64 {
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    // SAFETY: localtime_r fills the struct it's given, and the pointers live
+    // for the call.
+    let filled = unsafe { localtime_r(&at, tm.as_mut_ptr()) };
+    if filled.is_null() {
+        return 0;
+    }
+    unsafe { tm.assume_init() }.gmtoff
 }
 
 #[cfg(test)]
