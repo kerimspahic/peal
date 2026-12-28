@@ -28,7 +28,7 @@ impl Connection {
         line.push(b'\n');
         let _ = self.stream.set_write_timeout(Some(Duration::from_secs(2)));
         if let Err(err) = self.stream.write_all(&line) {
-            eprintln!("peal-agent: answer not delivered: {err}");
+            peal_proto::log!("answer not delivered: {err}");
         }
     }
 
@@ -99,7 +99,7 @@ fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
     let mut line = String::new();
     let mut reader = BufReader::new((&stream).take(MAX_LINE));
     if let Err(err) = reader.read_line(&mut line) {
-        eprintln!("peal-agent: read failed: {err}");
+        peal_proto::log!("read failed: {err}");
         return;
     }
     // A second agent probing whether this one is alive connects and sends nothing.
@@ -107,7 +107,7 @@ fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
         return;
     }
     if !line.ends_with('\n') && line.len() as u64 >= MAX_LINE {
-        eprintln!("peal-agent: message over {MAX_LINE} bytes dropped");
+        peal_proto::log!("message over {MAX_LINE} bytes dropped");
         return;
     }
     match serde_json::from_str::<Envelope>(&line) {
@@ -115,11 +115,11 @@ fn read_one(stream: UnixStream, on_message: fn(Message, Connection)) {
             let ahead = reader.buffer().to_vec();
             on_message(envelope.message, Connection { stream, ahead });
         }
-        Ok(envelope) => eprintln!(
-            "peal-agent: protocol v{} from the CLI, expected v{PROTOCOL_VERSION}",
+        Ok(envelope) => peal_proto::log!(
+            "protocol v{} from the CLI, expected v{PROTOCOL_VERSION}",
             envelope.v
         ),
-        Err(err) => eprintln!("peal-agent: unreadable message: {err}"),
+        Err(err) => peal_proto::log!("unreadable message: {err}"),
     }
 }
 

@@ -75,7 +75,7 @@ pub fn watch(changed: fn()) {
     unsafe {
         let source = IOPSNotificationCreateRunLoopSource(on_change, changed as *mut c_void);
         if source.is_null() {
-            eprintln!("peal-agent: no power notifications");
+            peal_proto::log!("no power notifications");
             return;
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);

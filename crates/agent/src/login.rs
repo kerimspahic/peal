@@ -18,9 +18,6 @@ pub fn register_if_installed() {
         return;
     }
     if let Err(err) = unsafe { service.registerAndReturnError() } {
-        eprintln!(
-            "peal-agent: not added as a login item: {}",
-            err.localizedDescription()
-        );
+        peal_proto::log!("not added as a login item: {}", err.localizedDescription());
     }
 }

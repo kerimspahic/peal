@@ -43,8 +43,12 @@ fn main() -> ExitCode {
         // so every error is swallowed and Claude Code carries on as if Peal
         // weren't installed. Only an answer from the notch prints anything.
         Some("hook") => {
-            if let Ok(Some((decision, payload))) = hook() {
-                println!("{}", decision_output(decision, &payload));
+            match hook() {
+                Ok(Some((decision, payload))) => {
+                    println!("{}", decision_output(decision, &payload));
+                }
+                Ok(None) => {}
+                Err(err) => peal_proto::log!("hook didn't reach Peal: {err}"),
             }
             ExitCode::SUCCESS
         }

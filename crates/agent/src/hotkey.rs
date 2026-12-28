@@ -219,7 +219,7 @@ pub fn register(shortcuts: &Shortcuts) {
                 let status =
                     InstallEventHandler(target, on_pressed, 1, &pressed, null_mut(), &mut handler);
                 if status != 0 {
-                    eprintln!("peal-agent: no shortcut handler ({status})");
+                    peal_proto::log!("no shortcut handler ({status})");
                     return;
                 }
             }
@@ -232,7 +232,7 @@ pub fn register(shortcuts: &Shortcuts) {
         ] {
             let Some(combo) = parse(text) else {
                 if !text.trim().is_empty() {
-                    eprintln!("peal-agent: can't read the shortcut {text:?}");
+                    peal_proto::log!("can't read the shortcut {text:?}");
                 }
                 continue;
             };
@@ -246,7 +246,7 @@ pub fn register(shortcuts: &Shortcuts) {
             if status == 0 {
                 hot_keys.push(hot_key);
             } else {
-                eprintln!("peal-agent: {} is taken ({status})", display(text));
+                peal_proto::log!("{} is taken ({status})", display(text));
             }
         }
         *registered = Some((shortcuts.clone(), hot_keys));

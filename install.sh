@@ -82,7 +82,7 @@ uninstall() {
 		sudo /usr/bin/pmset -a disablesleep 0 || true
 		sudo rm -f /etc/sudoers.d/peal-lid
 	fi
-	rm -rf "$app" "$HOME/.config/peal" "$HOME/Library/Caches/Peal" "$HOME/Library/Application Support/Peal"
+	rm -rf "$app" "$HOME/.config/peal" "$HOME/Library/Caches/Peal" "$HOME/Library/Logs/Peal" "$HOME/Library/Application Support/Peal"
 	if [ -L "$cli" ]; then
 		rm "$cli"
 	fi

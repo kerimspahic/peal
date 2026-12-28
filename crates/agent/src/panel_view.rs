@@ -399,6 +399,26 @@ pub fn step(rows: &[&str], selected: &str, up: bool) -> Option<String> {
     Some(rows[next].to_string())
 }
 
+/// A request that dropped down by itself: who asks, and what. The rest of
+/// the session is in the panel.
+pub fn ask(session: &SessionRow) -> RowView {
+    let row = row(session);
+    RowView {
+        quiet: Vec::new(),
+        plan: None,
+        trail: Vec::new(),
+        helpers: Vec::new(),
+        guarded: Vec::new(),
+        guarded_total: 0,
+        // Its own timer is the one on screen.
+        approval: row.approval.map(|approval| ApprovalView {
+            left: String::new(),
+            ..approval
+        }),
+        ..row
+    }
+}
+
 fn row(session: &SessionRow) -> RowView {
     let title = session
         .title

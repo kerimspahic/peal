@@ -46,7 +46,7 @@ impl Assertion {
             )
         };
         if status != 0 {
-            eprintln!("peal-agent: can't keep the Mac awake ({status})");
+            peal_proto::log!("can't keep the Mac awake ({status})");
             return None;
         }
         Some(Self { id, display })

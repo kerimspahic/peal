@@ -56,7 +56,7 @@ use objc2_quartz_core::{
 
 use peal_proto::Decision;
 
-use crate::banner::{Activate, Banner, Glyph, Image, Sound};
+use crate::banner::{Activate, Banner, Glyph, Image, Origin, Sound};
 use crate::claude::{self, Ask, StepState, TodoState};
 use crate::config::{
     self, Accent, Change, Config, Event as RuleEvent, NoNotch, OpenOn, Rule, RuleChange, Show,
@@ -139,6 +139,12 @@ const RUN_BAR: CGFloat = 34.0;
 /// The model and subagent chips beside a row's name.
 const CHIP_HEIGHT: CGFloat = 18.0;
 pub const ARRIVAL_WIDTH: CGFloat = 360.0;
+/// A request dropped down with its answers: narrower than the panel, so it
+/// covers less of what you were doing.
+const ASK_WIDTH: CGFloat = 500.0;
+/// A click already under way as a request drops down, or as the next one
+/// takes its place, must not answer it unread.
+const ASK_SETTLE: Duration = Duration::from_millis(500);
 const ARRIVAL_DEPTH: CGFloat = 52.0;
 const ARRIVAL_RADIUS: CGFloat = 22.0;
 /// The countdown along an arrival's bottom edge.
@@ -293,6 +299,7 @@ pub enum Action {
     /// A lane, and the rule picked for it.
     Guard(usize, usize),
     Reveal,
+    RevealLog,
     Quit,
     Update,
     CheckUpdate,
@@ -451,6 +458,7 @@ pub enum Effect {
     AnswerAll(Vec<(String, u64)>),
     Configure(Change),
     RevealConfig,
+    RevealLog,
     Quit,
     Update,
     ReleaseNotes(String),
@@ -488,10 +496,23 @@ fn rule_shows(event: RuleEvent) -> &'static [(Show, &'static str)] {
     }
 }
 
+/// How long an event stays down from the notch.
+fn shown_seconds(config: &Config, event: RuleEvent) -> f64 {
+    if config.answers(event) {
+        config.rules.seconds_to_answer(event)
+    } else {
+        config.rules.seconds(event)
+    }
+}
+
 /// Settings' lengths, and the file's own if it's another.
 fn rule_seconds(config: &Config, event: RuleEvent) -> Vec<f64> {
-    let mut choices = config::RULE_SECONDS.to_vec();
-    let current = config.rules.seconds(event);
+    let mut choices = if config.answers(event) {
+        config::ANSWER_SECONDS.to_vec()
+    } else {
+        config::RULE_SECONDS.to_vec()
+    };
+    let current = shown_seconds(config, event);
     if !choices.contains(&current) {
         choices.push(current);
         choices.sort_by(|a, b| a.total_cmp(b));
@@ -1374,6 +1395,11 @@ define_class!(
             crate::notch_event(Event::Action(Action::Reveal));
         }
 
+        #[unsafe(method(revealLog:))]
+        fn reveal_log(&self, _sender: &AnyObject) {
+            crate::notch_event(Event::Action(Action::RevealLog));
+        }
+
         #[unsafe(method(quit:))]
         fn quit(&self, _sender: &AnyObject) {
             crate::notch_event(Event::Action(Action::Quit));
@@ -1399,6 +1425,8 @@ define_class!(
 enum Mode {
     Closed,
     Arrival,
+    /// A request, down with its answers.
+    Asking,
     Open(Tab),
     Settings,
 }
@@ -1513,6 +1541,14 @@ pub struct Notch {
     arrival_held: Option<Instant>,
     /// Where a click on the arrival takes you.
     arrival_target: Option<Activate>,
+    /// The session whose question is dropping down, while its request is
+    /// still on its way.
+    arrival_ask: Option<String>,
+    /// The sessions whose requests dropped down, oldest first.
+    asks: Vec<String>,
+    /// What `Mode::Asking` drew last.
+    asked: Option<Asked>,
+    asked_at: Instant,
     countdown: Option<Retained<CALayer>>,
     /// Bumped on every transition, so a collapse that finishes after the
     /// notch has grown again doesn't shrink or hide it.
@@ -1589,9 +1625,10 @@ impl Notch {
             - screen.auxiliaryTopLeftArea().size.width
             - screen.auxiliaryTopRightArea().size.width;
         let scale = screen.backingScaleFactor();
-        eprintln!(
-            "peal-agent: notch {notch_width}×{height} pt on a {}×{} screen",
-            frame.size.width, frame.size.height
+        peal_proto::log!(
+            "notch {notch_width}×{height} pt on a {}×{} screen",
+            frame.size.width,
+            frame.size.height
         );
         let top_center = CGPoint::new(
             frame.origin.x + frame.size.width / 2.0,
@@ -1754,6 +1791,10 @@ impl Notch {
             arrival_due: Instant::now(),
             arrival_held: None,
             arrival_target: None,
+            arrival_ask: None,
+            asks: Vec::new(),
+            asked: None,
+            asked_at: Instant::now(),
             countdown: None,
             generation: Rc::default(),
             elapsed: None,
@@ -1796,6 +1837,12 @@ impl Notch {
         notch.panel.orderFrontRegardless();
         crate::space::pin(&notch.panel);
         Some(notch)
+    }
+
+    /// Whether what's showing counts minutes, and so needs a redraw now and
+    /// then with no news.
+    pub fn shows_ages(&self) -> bool {
+        self.is_open() || self.mode == Mode::Asking
     }
 
     pub fn is_open(&self) -> bool {
@@ -1876,6 +1923,12 @@ impl Notch {
         match self.mode {
             Mode::Closed if model_changed => self.show_closed(),
             Mode::Open(tab) => self.show_open(tab, false),
+            Mode::Asking => self.show_ask(false),
+            Mode::Arrival => {
+                if let Some(id) = self.arrival_ask.clone() {
+                    self.ask(id);
+                }
+            }
             _ => {}
         }
         if self.panel_model.awake != awake_before {
@@ -1900,7 +1953,7 @@ impl Notch {
                 self.hover_hint();
                 if self.config.notch.open_on == OpenOn::Hover && self.can_open() {
                     self.open(None);
-                } else if self.mode == Mode::Arrival {
+                } else if self.is_down() {
                     self.hold_arrival();
                 }
             }
@@ -1974,10 +2027,15 @@ impl Notch {
                 }
             }
             Event::ArrivalDone(arrival) => {
-                if arrival == self.arrival
-                    && self.mode == Mode::Arrival
-                    && self.arrival_held.is_none()
-                {
+                if arrival != self.arrival || self.arrival_held.is_some() {
+                    return None;
+                }
+                if self.mode == Mode::Asking && !self.asks.is_empty() {
+                    // It still waits, in the panel and in its session.
+                    let id = self.asks.remove(0);
+                    peal_proto::log!("request folded unanswered, session {}", crate::short(&id));
+                    self.show_ask(false);
+                } else if self.mode == Mode::Arrival {
                     self.mode = Mode::Closed;
                     self.show_closed();
                 }
@@ -2168,10 +2226,23 @@ impl Notch {
     /// A new event drops down for a few seconds, then folds into its wing.
     /// With the panel open, the new row is already there. The caller plays
     /// the sound, once for the notch and every pill.
+    ///
+    /// A request the notch can answer drops down with its answers instead,
+    /// for longer; other news leaves it be.
     pub fn arrive(&mut self, banner: &Banner) {
         if self.is_open() {
             return;
         }
+        let asks = matches!(
+            banner.origin,
+            Origin::Claude(claude::Kind::Approval | claude::Kind::Question)
+        );
+        let session = banner.thread.strip_prefix("claude-").filter(|_| asks);
+        if session.is_some_and(|id| self.ask(id.to_string())) || self.mode == Mode::Asking {
+            return;
+        }
+        // A question's tool call is news a moment before its request is.
+        self.arrival_ask = session.map(String::from);
         self.arrival = token();
         self.mode = Mode::Arrival;
         let hold = self.config.arrival_time(banner.origin, false);
@@ -2207,6 +2278,149 @@ impl Notch {
         self.after(hold, Event::ArrivalDone(arrival));
     }
 
+    /// Drops down a session's request, behind any already down. False when
+    /// the notch can't answer it.
+    fn ask(&mut self, id: String) -> bool {
+        if self.row(&id).is_none_or(|row| row.approval.is_none()) {
+            return false;
+        }
+        if !self.asks.contains(&id) {
+            self.asks.push(id);
+        }
+        self.mode = Mode::Asking;
+        self.show_ask(false);
+        true
+    }
+
+    /// The oldest request that dropped down and still waits, as its card in
+    /// the panel. Answered here or in its session, or out of time, the next
+    /// takes its place.
+    fn show_ask(&mut self, force: bool) {
+        let sessions = &self.panel_model.sessions;
+        self.asks
+            .retain(|id| sessions.iter().any(|s| s.id == *id && s.approval.is_some()));
+        let Some(row) = self
+            .asks
+            .first()
+            .and_then(|id| self.row(id))
+            .map(panel_view::ask)
+        else {
+            self.close();
+            return;
+        };
+        let more = self.asks.len() - 1;
+        let asked = Asked {
+            key: request_key(&row.id, row.request),
+            step: self.question_step(&row),
+            row: still(&row),
+            more,
+        };
+        let old = self.asked.replace(asked.clone());
+        let down = matches!(self.content, Some((_, Mode::Asking)));
+        if down && !force && old.as_ref() == Some(&asked) {
+            return;
+        }
+        let same = down
+            && old
+                .as_ref()
+                .is_some_and(|old| old.key == asked.key && old.step == asked.step);
+        let event = if row.ask.is_some() {
+            RuleEvent::Question
+        } else {
+            RuleEvent::Approval
+        };
+        let of = Duration::from_secs_f64(self.config.rules.seconds_to_answer(event));
+        if !same {
+            self.asked_at = Instant::now();
+            self.arrival = token();
+            self.arrival_due = self.asked_at + of;
+            self.arrival_held = None;
+            self.after(of, Event::ArrivalDone(self.arrival));
+            peal_proto::log!(
+                "request dropped down, session {}, {more} more",
+                crate::short(&row.id)
+            );
+        }
+        let place = self
+            .scrolled
+            .iter()
+            .find(|(key, _)| same && *key == asked.key)
+            .map_or(0.0, |(_, scroll)| from_top(scroll));
+
+        let p = self.palette;
+        let content = self.blank_canvas();
+        let (left, width) = ((CANVAS_WIDTH - ASK_WIDTH) / 2.0 + 14.0, ASK_WIDTH - 28.0);
+        let camera_y = CANVAS_HEIGHT - self.height;
+        if more > 0 {
+            content.addSubview(&self.heading(
+                &format!("{more} more after this"),
+                rect(
+                    left + 4.0,
+                    camera_y + (self.height - 14.0) / 2.0,
+                    (width - self.notch_width) / 2.0 - 8.0,
+                    14.0,
+                ),
+            ));
+        }
+        let close = self.symbol_button(
+            "chevron.up",
+            "Not now",
+            sel!(close:),
+            p.secondary,
+            rect(
+                left + width - 28.0,
+                camera_y + (self.height - 26.0) / 2.0,
+                28.0,
+                26.0,
+            ),
+        );
+        rounded(&close, 7.0);
+        self.hint(
+            &close,
+            "Not now. It isn't answered: it waits in the panel and in its session.",
+        );
+        content.addSubview(&close);
+
+        let detail = self.row_detail(&row, width, DETAIL_LINES, place);
+        let height = self.row_height(
+            &row,
+            detail.as_ref().map_or(0.0, |d| d.height),
+            detail.as_ref().is_some_and(|d| d.inline),
+        );
+        self.elapsed = None;
+        self.drawn_rows.clear();
+        self.too_long = detail
+            .iter()
+            .filter(|d| d.too_long)
+            .map(|_| row.id.clone())
+            .collect();
+        self.scrolled = detail
+            .iter()
+            .filter_map(|d| Some((asked.key.clone(), d.scroll.clone()?)))
+            .collect();
+        let y = camera_y - 2.0 - height;
+        content.addSubview(&self.session_row(&row, detail, false, rect(left, y, width, height)));
+        // Another request is a new screen, not a redraw.
+        if down && !same {
+            self.set_content(None);
+        }
+        let body = Body {
+            width: ASK_WIDTH,
+            height: CANVAS_HEIGHT - y + 12.0,
+            radius: PANEL_RADIUS,
+        };
+        let left = self
+            .arrival_due
+            .saturating_duration_since(self.arrival_held.unwrap_or_else(Instant::now));
+        content.addSubview(&self.countdown_line(body, left, of.max(left)));
+        if self.arrival_held.is_some() {
+            self.pause_countdown();
+        }
+        self.set_content(Some((content, Mode::Asking)));
+        self.show_wings(false);
+        self.transition(body);
+    }
+
     /// A subagent finished: one grey ring out from the glyph, and the wings
     /// stay as they are. Open, the row's subagent chip already changed.
     pub fn ripple(&self) {
@@ -2224,6 +2438,10 @@ impl Notch {
             return;
         }
         self.arrival_held = Some(Instant::now());
+        self.pause_countdown();
+    }
+
+    fn pause_countdown(&self) {
         if let Some(bar) = &self.countdown {
             let now = bar.convertTime_fromLayer(CACurrentMediaTime(), None);
             bar.setSpeed(0.0);
@@ -2231,12 +2449,17 @@ impl Notch {
         }
     }
 
+    /// News or a request, down from the notch for its time.
+    fn is_down(&self) -> bool {
+        matches!(self.mode, Mode::Arrival | Mode::Asking)
+    }
+
     /// Picks the countdown up where it stopped.
     fn release_arrival(&mut self) {
         let Some(held) = self.arrival_held.take() else {
             return;
         };
-        if self.mode != Mode::Arrival {
+        if !self.is_down() {
             return;
         }
         let left = self.arrival_due.saturating_duration_since(held);
@@ -2266,7 +2489,10 @@ impl Notch {
     }
 
     fn can_open(&self) -> bool {
-        !self.is_open() && self.wings_model() != NotchModel::Idle && self.over_wings()
+        !self.is_open()
+            && self.mode != Mode::Asking
+            && self.wings_model() != NotchModel::Idle
+            && self.over_wings()
     }
 
     fn is_idle(&self, body: Body) -> bool {
@@ -2311,6 +2537,7 @@ impl Notch {
 
     fn close(&mut self) {
         self.mode = Mode::Closed;
+        self.asks.clear();
         self.drawer = None;
         self.all = false;
         self.release_keyboard();
@@ -2413,8 +2640,10 @@ impl Notch {
 
     /// The open tab again, now: for what only the notch knows changed.
     fn redraw_open(&mut self) {
-        if let Mode::Open(tab) = self.mode {
-            self.show_open(tab, true)
+        match self.mode {
+            Mode::Open(tab) => self.show_open(tab, true),
+            Mode::Asking => self.show_ask(true),
+            _ => {}
         }
         if self.composing() {
             self.focus_prompt();
@@ -2557,6 +2786,13 @@ impl Notch {
     }
 
     fn act(&mut self, action: Action) -> Option<Effect> {
+        if self.mode == Mode::Asking {
+            if matches!(action, Action::Close) {
+                peal_proto::log!("requests put away unanswered: {}", self.asks.len());
+            } else if self.asked_at.elapsed() < ASK_SETTLE {
+                return None;
+            }
+        }
         self.acted = Some(Instant::now());
         self.hide_hint();
         match action {
@@ -2718,7 +2954,12 @@ impl Notch {
             Action::RuleSeconds(event, item) => {
                 let event = *RuleEvent::ALL.get(event)?;
                 let seconds = *rule_seconds(&self.config, event).get(item)?;
-                return self.change(Change::Rule(event, RuleChange::Seconds(seconds)));
+                let change = if self.config.answers(event) {
+                    RuleChange::SecondsToAnswer(seconds)
+                } else {
+                    RuleChange::Seconds(seconds)
+                };
+                return self.change(Change::Rule(event, change));
             }
             Action::RuleSound(event, item) => {
                 let event = *RuleEvent::ALL.get(event)?;
@@ -2781,6 +3022,7 @@ impl Notch {
                 return self.change(Change::Guard(lane, rule));
             }
             Action::Reveal => return Some(Effect::RevealConfig),
+            Action::RevealLog => return Some(Effect::RevealLog),
             Action::Quit => return Some(Effect::Quit),
             Action::Update => {
                 let (_, installing) = self.update.as_mut()?;
@@ -2949,7 +3191,7 @@ impl Notch {
     /// The cursor moved over the open panel: a new hint is shown after a
     /// pause, as a tooltip would be; leaving it takes the bubble away.
     fn hover_hint(&mut self) {
-        if !matches!(self.mode, Mode::Open(_) | Mode::Settings) {
+        if !self.is_open() && self.mode != Mode::Asking {
             return;
         }
         let under = self
@@ -2985,8 +3227,8 @@ impl Notch {
             unsafe { msg_send![&*label, sizeThatFits: CGSize::new(HINT_WIDTH, 1_000.0)] };
         let (w, h) = (size.width.ceil() + 20.0, size.height.ceil() + 12.0);
         let at = view.convertRect_toView(view.bounds(), Some(&self.clip));
-        let panel_left = (CANVAS_WIDTH - PANEL_WIDTH) / 2.0 + 8.0;
-        let panel_right = panel_left + PANEL_WIDTH - 16.0;
+        let panel_left = (CANVAS_WIDTH - self.body.width) / 2.0 + 8.0;
+        let panel_right = panel_left + self.body.width - 16.0;
         let x = (at.origin.x + at.size.width / 2.0 - w / 2.0).clamp(panel_left, panel_right - w);
         let bottom = CANVAS_HEIGHT - self.body.height + 8.0;
         // Under what it explains, unless that runs off the panel.
@@ -3166,8 +3408,10 @@ impl Notch {
         // These change what other controls on the page offer.
         let reaches = matches!(
             change,
-            Change::Rule(_, RuleChange::Show(_) | RuleChange::Seconds(_))
-                | Change::QuietFrom(_)
+            Change::Rule(
+                _,
+                RuleChange::Show(_) | RuleChange::Seconds(_) | RuleChange::SecondsToAnswer(_)
+            ) | Change::QuietFrom(_)
                 | Change::QuietTo(_)
                 | Change::Alert(_)
         );
@@ -3188,6 +3432,7 @@ impl Notch {
         match self.mode {
             Mode::Closed => self.show_closed(),
             Mode::Open(tab) => self.show_open(tab, true),
+            Mode::Asking => self.show_ask(true),
             Mode::Arrival | Mode::Settings => {}
         }
         true
@@ -3345,6 +3590,8 @@ impl Notch {
     /// Rebuilds the panel only when what it says has changed, so a click is
     /// never lost to a button being replaced underneath it.
     fn show_open(&mut self, tab: Tab, force: bool) {
+        // Every request is in the panel.
+        self.asks.clear();
         let since = std::mem::replace(&mut self.modelled, Instant::now()).elapsed();
         if let Some(music) = &mut self.panel_model.music {
             music.track.play_on(since);
@@ -3601,7 +3848,9 @@ impl Notch {
         // While a shape shrinks, the window is still the larger size; clicks
         // there belong to the app underneath, not to a panel that is closing.
         // One that stays open keeps them: the next click is meant for it.
-        let closing = !self.is_open() && (to.width < from.width || to.height < from.height);
+        let closing = !self.is_open()
+            && self.mode != Mode::Asking
+            && (to.width < from.width || to.height < from.height);
         self.panel
             .setIgnoresMouseEvents(closing || self.ignores_mouse(idle));
         if !idle {
@@ -4138,14 +4387,14 @@ impl Notch {
             p.secondary,
             rect(x, top - 37.0, w, 16.0),
         ));
-        view.addSubview(&self.countdown_line(body, hold));
+        view.addSubview(&self.countdown_line(body, hold, hold));
         view
     }
 
     /// The toast's timer: a straight line on the bottom edge, from corner to
     /// corner. It sits inside the shape's mask, so the rounded corners cut
     /// its ends off rather than bending it. It runs out from the right.
-    fn countdown_line(&mut self, body: Body, hold: Duration) -> Retained<NSView> {
+    fn countdown_line(&mut self, body: Body, left: Duration, of: Duration) -> Retained<NSView> {
         let x0 = (CANVAS_WIDTH - body.width) / 2.0;
         let bottom = CANVAS_HEIGHT - body.height;
         let view = NSView::initWithFrame(
@@ -4162,13 +4411,14 @@ impl Notch {
         let run_down =
             CABasicAnimation::animationWithKeyPath(Some(ns_string!("transform.scale.x")));
         unsafe {
-            run_down.setFromValue(Some(NSNumber::new_f64(1.0).as_ref()));
+            let share = left.as_secs_f64() / of.as_secs_f64();
+            run_down.setFromValue(Some(NSNumber::new_f64(share).as_ref()));
             run_down.setToValue(Some(NSNumber::new_f64(0.0).as_ref()));
             run_down.setTimingFunction(Some(&CAMediaTimingFunction::functionWithName(
                 kCAMediaTimingFunctionLinear,
             )));
         }
-        run_down.setDuration(hold.as_secs_f64());
+        run_down.setDuration(left.as_secs_f64());
         bar.setTransform(CATransform3D::new_scale(0.0, 1.0, 1.0));
         bar.addAnimation_forKey(&run_down, Some(ns_string!("countdown")));
         // AppKit owns a view's own layer, so the bar is a sublayer it leaves
@@ -5663,16 +5913,6 @@ impl Notch {
         }
         // Every row at one line of detail, then whatever the canvas has left
         // shared among the rows with a detail.
-        // The lane says what kind of call it is; a command reads as itself.
-        let detail_of = |row: &RowView| {
-            self.question_text(row).or_else(|| {
-                let detail = row.detail.as_deref()?;
-                Some(match detail.strip_prefix("Bash: ") {
-                    Some(command) => format!("{PROMPT}{command}"),
-                    None => detail.to_string(),
-                })
-            })
-        };
         let groups = {
             let mut groups: Vec<Group> = view.rows.iter().map(|row| row.group).collect();
             groups.dedup();
@@ -5682,7 +5922,11 @@ impl Notch {
             .rows
             .iter()
             .map(|row| {
-                let detail = if detail_of(row).is_some() { 17.0 } else { 0.0 };
+                let detail = if self.detail_of(row).is_some() {
+                    17.0
+                } else {
+                    0.0
+                };
                 self.row_height(row, detail, self.inline_answer(row).is_some()) + row_gap(row)
             })
             .sum::<CGFloat>()
@@ -5692,7 +5936,7 @@ impl Notch {
         let with_detail = view
             .rows
             .iter()
-            .filter(|row| detail_of(row).is_some())
+            .filter(|row| self.detail_of(row).is_some())
             .count()
             .max(1);
         let spare = (y - 24.0 - one_line).max(0.0);
@@ -5712,20 +5956,7 @@ impl Notch {
                 .iter()
                 .find(|(read, _)| *read == key)
                 .map_or(0.0, |(_, place)| *place);
-            let detail = detail_of(row).map(|detail| {
-                let prose = row.ask.is_some();
-                let full = self.detail_width(row, width);
-                if let Some(answer) = self.inline_answer(row) {
-                    let narrow = self.detail_text(&detail, full - answer, 1, place, prose);
-                    if narrow.height <= 17.0 && !narrow.too_long && narrow.scroll.is_none() {
-                        return Detail {
-                            inline: true,
-                            ..narrow
-                        };
-                    }
-                }
-                self.detail_text(&detail, full, lines, place, prose)
-            });
+            let detail = self.row_detail(row, width, lines, place);
             let height = self.row_height(
                 row,
                 detail.as_ref().map_or(0.0, |d| d.height),
@@ -6131,6 +6362,42 @@ impl Notch {
             self.drawn_rows[index] = (row, frame);
         }
         true
+    }
+
+    /// What a row waits on, in words. The lane says what kind of call it is;
+    /// a command reads as itself.
+    fn detail_of(&self, row: &RowView) -> Option<String> {
+        self.question_text(row).or_else(|| {
+            let detail = row.detail.as_deref()?;
+            Some(match detail.strip_prefix("Bash: ") {
+                Some(command) => format!("{PROMPT}{command}"),
+                None => detail.to_string(),
+            })
+        })
+    }
+
+    /// `detail_of` laid out in a row of `width`: beside its answers when it
+    /// fits on their line.
+    fn row_detail(
+        &self,
+        row: &RowView,
+        width: CGFloat,
+        lines: isize,
+        place: CGFloat,
+    ) -> Option<Detail> {
+        let detail = self.detail_of(row)?;
+        let prose = row.ask.is_some();
+        let full = self.detail_width(row, width);
+        if let Some(answer) = self.inline_answer(row) {
+            let narrow = self.detail_text(&detail, full - answer, 1, place, prose);
+            if narrow.height <= 17.0 && !narrow.too_long && narrow.scroll.is_none() {
+                return Some(Detail {
+                    inline: true,
+                    ..narrow
+                });
+            }
+        }
+        Some(self.detail_text(&detail, full, lines, place, prose))
     }
 
     /// The command or question a row waits on, wrapped rather than cut to
@@ -6659,6 +6926,18 @@ impl Notch {
         Some(text_width("Deny", &font) + 18.0 + 6.0 + text_width("Allow", &font) + 26.0 + 8.0)
     }
 
+    /// The ring of `time_left`, unless the request dropped down: that has
+    /// the drop-down's own timer.
+    fn answer_ring(&self, ask_box: &NSView, approval: &ApprovalView, b: CGFloat) {
+        if !approval.left.is_empty() {
+            ask_box.addSubview(&self.countdown_ring(
+                approval.fraction,
+                approval.seconds,
+                rect(8.0, b + 7.0, 14.0, 14.0),
+            ));
+        }
+    }
+
     /// How long the notch can still answer: the ring runs down by itself.
     fn time_left(
         &self,
@@ -6669,23 +6948,16 @@ impl Notch {
         end: CGFloat,
     ) {
         let p = self.palette;
-        let ring = self.countdown_ring(
-            approval.fraction,
-            approval.seconds,
-            rect(8.0, b + 7.0, 14.0, 14.0),
-        );
-        ask_box.addSubview(&ring);
-        let text = if cut {
-            format!("{} · too long to show, allow in the session", approval.left)
-        } else {
-            approval.left.clone()
-        };
+        self.answer_ring(ask_box, approval, b);
+        let left = approval.left.as_str();
+        let x = if left.is_empty() { 8.0 } else { 26.0 };
+        let text = join(&[left, if cut { TOO_LONG } else { "" }]);
         let label = self.label(
             &text,
             11.5,
             Weight::Regular,
             p.secondary,
-            rect(26.0, b + 6.0, (end - 26.0).max(0.0), 15.0),
+            rect(x, b + 6.0, (end - x).max(0.0), 15.0),
         );
         self.hint(
             &label,
@@ -6836,11 +7108,16 @@ impl Notch {
                 let state = self.answering_of(&row.id, row.request, questions.len());
                 let question = &questions[state.step];
                 let picked = &state.picked[state.step];
-                let text_x: CGFloat = 26.0;
+                let text_x: CGFloat = if approval.left.is_empty() { 8.0 } else { 26.0 };
                 let mut x = right;
                 if question.multi || !picked.is_empty() {
                     let last = state.step + 1 == questions.len();
-                    let title = if last { "Send  ↩" } else { "Next  ↩" };
+                    let title = match (last, self.keyboard) {
+                        (true, true) => "Send  ↩",
+                        (true, false) => "Send",
+                        (false, true) => "Next  ↩",
+                        (false, false) => "Next",
+                    };
                     let next_w = text_width(title, &font) + 24.0;
                     let ready = !picked.is_empty();
                     x -= next_w;
@@ -6872,23 +7149,15 @@ impl Notch {
                     ask_box.addSubview(&back);
                     x -= 6.0;
                 }
-                ask_box.addSubview(&self.countdown_ring(
-                    approval.fraction,
-                    approval.seconds,
-                    rect(8.0, b + 7.0, 14.0, 14.0),
-                ));
+                self.answer_ring(ask_box, approval, b);
+                let left = approval.left.as_str();
                 let hint = match (questions.len(), question.multi) {
-                    (1, false) => format!("{} · or answer in the session", approval.left),
-                    (1, true) => format!("{} · pick any, then send", approval.left),
+                    (1, false) => join(&[left, "or answer in the session"]),
+                    (1, true) => join(&[left, "pick any, then send"]),
                     (n, multi) => {
-                        let mut hint = format!("{} of {n}", state.step + 1);
-                        if !question.header.is_empty() {
-                            hint += &format!(" · {}", question.header);
-                        }
-                        if multi {
-                            hint += " · pick any";
-                        }
-                        hint + &format!(" · {}", approval.left)
+                        let step = format!("{} of {n}", state.step + 1);
+                        let any = if multi { "pick any" } else { "" };
+                        join(&[&step, &question.header, any, left])
                     }
                 };
                 ask_box.addSubview(&self.label(
@@ -6942,7 +7211,11 @@ impl Notch {
                 let mut x = right;
                 let buttons: [(&str, Sel, Option<Paint>, u32, &str); 3] = [
                     (
-                        "Approve  ↩",
+                        if self.keyboard {
+                            "Approve  ↩"
+                        } else {
+                            "Approve"
+                        },
                         sel!(allow:),
                         Some(p.allow),
                         p.allow_text,
@@ -6983,11 +7256,7 @@ impl Notch {
                 if cut {
                     self.time_left(ask_box, approval, cut, b, x - 8.0);
                 } else {
-                    ask_box.addSubview(&self.countdown_ring(
-                        approval.fraction,
-                        approval.seconds,
-                        rect(8.0, b + 7.0, 14.0, 14.0),
-                    ));
+                    self.answer_ring(ask_box, approval, b);
                 }
             }
         }
@@ -8166,7 +8435,8 @@ impl Notch {
             group.addSubview(&segments);
 
             if event != RuleEvent::Helper {
-                let seconds = rules.seconds(event);
+                let answers = self.config.answers(event);
+                let seconds = shown_seconds(&self.config, event);
                 let titles: Vec<String> = rule_seconds(&self.config, event)
                     .iter()
                     .map(|s| format!("{s} s"))
@@ -8182,7 +8452,11 @@ impl Notch {
                 self.name(&popup, &format!("{name}: stays"));
                 self.hint(
                     &popup,
-                    "How long it stays down from the notch. Hovering holds it.",
+                    if answers {
+                        "How long it stays down with its buttons. Hovering holds it. After that it waits in the panel and in its session."
+                    } else {
+                        "How long it stays down from the notch. Hovering holds it."
+                    },
                 );
                 group.addSubview(&popup);
             }
@@ -8575,7 +8849,7 @@ impl Notch {
         );
         content.addSubview(&keys);
 
-        let peal_height = row_height * 2.0;
+        let peal_height = row_height * 3.0;
         let peal = self.card(rect(right, y - peal_height, column, peal_height));
         for (i, (title, detail, button, action)) in [
             (
@@ -8583,6 +8857,12 @@ impl Notch {
                 "~/.config/peal/config.json",
                 "Reveal",
                 sel!(revealConfig:),
+            ),
+            (
+                "Log",
+                "~/Library/Logs/Peal/peal.log",
+                "Reveal",
+                sel!(revealLog:),
             ),
             ("Quit Peal", "Back at your next login", "Quit", sel!(quit:)),
         ]
@@ -9653,14 +9933,44 @@ fn short_length(minutes: u64) -> String {
     }
 }
 
+const TOO_LONG: &str = "too long to show, allow in the session";
+
+/// The parts there are, dots between them, as one sentence.
+fn join(parts: &[&str]) -> String {
+    let parts: Vec<&str> = parts.iter().copied().filter(|p| !p.is_empty()).collect();
+    let text = parts.join(" · ");
+    let mut letters = text.chars();
+    letters.next().map_or(String::new(), |first| {
+        first.to_uppercase().collect::<String>() + letters.as_str()
+    })
+}
+
+/// A row without its countdown, which runs by itself.
+fn still(row: &RowView) -> RowView {
+    let mut row = row.clone();
+    if let Some(approval) = &mut row.approval {
+        approval.fraction = 0.0;
+        approval.seconds = 0.0;
+    }
+    row
+}
+
+/// A request as it dropped down: what a redraw would have to change.
+#[derive(Clone, PartialEq)]
+struct Asked {
+    key: String,
+    /// Which question of several.
+    step: usize,
+    row: RowView,
+    /// How many wait behind it.
+    more: usize,
+}
+
 /// The parts of the panel that need new views when they change; the progress
 /// and elapsed time move on their own.
 fn structure(view: &PanelView) -> PanelView {
     let mut view = view.clone();
-    for approval in view.rows.iter_mut().filter_map(|row| row.approval.as_mut()) {
-        approval.fraction = 0.0;
-        approval.seconds = 0.0;
-    }
+    view.rows = view.rows.iter().map(still).collect();
     // Other tabs show no rows, but for how many the wake drawer can pick.
     if view.tab != Tab::Sessions && view.drawer != Some(Drawer::Wake) {
         view.rows.clear();

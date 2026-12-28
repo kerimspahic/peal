@@ -46,7 +46,7 @@ impl Clock {
             .map_or(0, |d| d.as_secs() as i64);
         Self {
             now,
-            offset: local_offset,
+            offset: peal_proto::local_offset,
         }
     }
 
@@ -514,37 +514,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let of_era_days = of_era * 365 + of_era / 4 - of_era / 100 + of_year;
     era * 146_097 + of_era_days - 719_468
-}
-
-#[repr(C)]
-struct Tm {
-    sec: i32,
-    min: i32,
-    hour: i32,
-    mday: i32,
-    mon: i32,
-    year: i32,
-    wday: i32,
-    yday: i32,
-    isdst: i32,
-    gmtoff: std::ffi::c_long,
-    zone: *const std::ffi::c_char,
-}
-
-unsafe extern "C" {
-    fn localtime_r(time: *const i64, result: *mut Tm) -> *mut Tm;
-}
-
-/// The local zone's offset from UTC at that moment, summer time included.
-fn local_offset(at: i64) -> i64 {
-    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
-    // SAFETY: localtime_r fills the struct it's given, and the pointers live
-    // for the call.
-    let filled = unsafe { localtime_r(&at, tm.as_mut_ptr()) };
-    if filled.is_null() {
-        return 0;
-    }
-    unsafe { tm.assume_init() }.gmtoff
 }
 
 #[cfg(test)]
