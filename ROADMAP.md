@@ -109,6 +109,9 @@ Past the phases, each release adds to what's built:
   and questions are answered from the notch like any other. Cloud, SSH and
   Cowork sessions stay out: their hooks don't run on this Mac or don't read
   `~/.claude`, and there is no supported way to list them.
+- **0.13.1:** a request drops down as its card, with
+  Allow, Deny and Always, a question's choices or a plan's answers, on a longer
+  clock of its own. And a log, in `~/Library/Logs/Peal`.
 
 Next: **0.14**.
 

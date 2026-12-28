@@ -59,7 +59,8 @@ them separately.
 same news twice, and a Notification Center copy would be a third. While a screen
 has a notch, every event (Claude Code, Spotify, `peal notify`) becomes an
 *arrival*: the notch drops down with the banner's title and text (2 s for a
-finished session, 4 s for anything else, held while the cursor is over it), plays
+finished session, 4 s for anything else, held while the cursor is over it; a
+request has its own card and length, below), plays
 the event's sound itself, then folds back into its wing. Nothing is posted to
 Notification Center; the user asked for the notch alone. With the panel already
 open, the new row appears there and only the sound plays. With no notch (lid
@@ -367,6 +368,22 @@ common ones as segmented pickers, plus any other value the file holds, so an
 edit by hand is shown rather than overwritten. Values are clamped where a bad
 one would hurt: an arrival lasts half a second to a minute, and the lid floor
 stays between 1% and 50%.
+
+**A request drops down as its card (0.13.1).** Four seconds of title and text
+was gone before you could act on it, and answering meant opening the panel. The
+card is the panel's own row, so what you approve looks the same in both places
+and the same checks hold: a command too long to show can't be allowed, Touch ID
+still asks. It has its own length (`secondsToAnswer`), since reading a command
+takes longer than reading news, and folding never answers. Clicks in its first
+half second are dropped: one already under way, or the second of a double-click
+as the next request takes its place, would answer something unread. Other news
+while a card is down only sounds. Pills stay text.
+
+**A log, without content (0.13.1).** The agent's stderr goes nowhere once it
+runs as an app, so nothing could say afterwards whether a hook had arrived. The
+CLI writes to the same file, for the hooks that never reach the agent. Prompts,
+commands and answers stay out, since they can hold secrets, and a panic logs
+only its place for the same reason.
 
 **One rule per event, not per source (0.10).** A source's switch was all or
 nothing, and one length covered nearly every arrival. Now each kind of event
