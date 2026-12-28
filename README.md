@@ -7,7 +7,7 @@ A live strip around the MacBook notch for the things you're waiting on: the
 track that's playing, and the Claude Code session that needs you. Native macOS,
 written in Rust on AppKit.
 
-![An approval request dropping down from the notch](docs/screenshots/arrival-approval.png)
+![An approval request dropped down from the notch, with Deny, Always and Allow](docs/screenshots/arrival-approval.png)
 
 - **Claude Code, at a glance.** Every running session in one place: which are
   working, which have finished, and which are waiting on you. Approve or deny a
@@ -37,6 +37,13 @@ When something happens, the notch drops down with what it was and plays the
 event's sound: two seconds for a finished session, four for anything that may
 need you, with a line along its bottom edge counting down. Nothing is posted to
 Notification Center. Anything that needs you, or failed, has its title in clay.
+
+A request drops down differently: as its own card, with the whole command and
+**Allow**, **Deny** and **Always** on it, or a question's choices, or a plan to
+approve. An approval stays 10 seconds and a question 15, both set in
+**Settings › Alerts**, and pointing at the card stops its clock. Out of time, or put away with the chevron, it isn't
+answered: it waits in the panel and in its session. With several waiting, the
+next takes its place.
 
 **Settings › Alerts** is one table with a row per kind of event: approvals,
 questions, waiting, finished, a helper finishing, a Spotify track, a slow
@@ -356,6 +363,15 @@ peal notify --source backup --title "Backup finished" --body "nightly-backup.sh"
 `--source` picks the glyph and how arrivals group. An unknown source gets a
 default glyph rather than an error.
 
+### The log
+
+Peal writes what it did to `~/Library/Logs/Peal/peal.log`: each hook that
+arrived, each alert and where it went, each answer, and anything that failed,
+including a hook that couldn't reach Peal. It holds names of events, tools and
+apps and the start of a session's ID, never a prompt, a command or an answer.
+At 4 MB it starts over and keeps the last one as `peal.1.log`. **Settings ›
+About** shows it in Finder.
+
 ## How approvals stay safe
 
 Every hook runs async except `PermissionRequest`, which waits up to four minutes
@@ -463,8 +479,8 @@ every setting is there to find (keys Peal doesn't know are dropped then).
   "scripts": { "enabled": true },
   "usage":   { "fetch": true },
   "rules": {
-    "approval":      { "show": "dropDown", "seconds": 4, "sound": "Funk",      "throughQuietHours": true },
-    "question":      { "show": "dropDown", "seconds": 4, "sound": "Submarine", "throughQuietHours": true },
+    "approval":      { "show": "dropDown", "seconds": 4, "secondsToAnswer": 10, "sound": "Funk", "throughQuietHours": true },
+    "question":      { "show": "dropDown", "seconds": 4, "secondsToAnswer": 15, "sound": "Submarine", "throughQuietHours": true },
     "waiting":       { "show": "dropDown", "seconds": 4, "sound": "Ping",      "throughQuietHours": false },
     "finished":      { "show": "dropDown", "seconds": 2, "sound": "Glass",     "throughQuietHours": false },
     "helper":        { "show": "dropDown", "seconds": 2, "sound": "Tink",      "throughQuietHours": false },
@@ -513,7 +529,8 @@ every setting is there to find (keys Peal doesn't know are dropped then).
 - `usage`: `fetch` asks Anthropic for the numbers with Claude Code's sign-in.
 - `rules`: one per kind of event. `show` is `dropDown`, `banner` (Notification
   Center, even with a notch) or `quiet` (no drop-down, no sound). `seconds` is
-  how long a drop-down stays, half a second to a minute. `sound` is any name
+  how long a drop-down stays, half a second to a minute, and
+  `secondsToAnswer` the same for a request with its buttons. `sound` is any name
   in `/System/Library/Sounds`, or `None`; an unknown name is the event's own.
   A field left out is the event's default. `helper` is a subagent finishing:
   it ripples out from the Claude glyph instead of dropping down, and never
